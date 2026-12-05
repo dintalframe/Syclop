@@ -306,12 +306,13 @@ internal fun ExpressMedia.acceptsMovieReleaseTitles(row: ExpressRow): Boolean {
 /** Only an explicit year immediately after a known title is evidence of another edition. */
 internal fun ExpressMedia.acceptsInternationalYearHints(row: ExpressRow): Boolean {
     val premiere = year ?: return true
-    if (anime || queryTitles().none { it != expressQueryTitle(title) }) return true
+    if (anime || (type != "movie" && queryTitles().none { it != expressQueryTitle(title) })) return true
     fun normalized(value: String) = foldExpressTitle(value).lowercase(Locale.ROOT)
         .replace(Regex("[\\s._:–—-]+"), " ").trim()
     val titles = queryTitles().map(::normalized).distinct()
-    return listOfNotNull(row.title, row.filename).all { name ->
-        val text = normalized(name.replace('\\', '/').substringAfterLast('/'))
+    return listOfNotNull(row.title, row.filename).all { field ->
+        val name = field.lineSequence().firstOrNull { it.isNotBlank() } ?: return@all true
+        val text = normalized(name.replace('\\', '/').substringAfterLast('/').trim().replace(releaseGroupPrefix, ""))
         titles.all { known ->
             if (!text.startsWith("$known ") && !text.startsWith("$known(") && !text.startsWith("$known[")) true
             else {

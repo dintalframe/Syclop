@@ -120,8 +120,8 @@ internal fun StreamSourcesSidePanel(
     var closeButtonHasFocus by remember { mutableStateOf(false) }
     var chipsHasFocus by remember { mutableStateOf(false) }
 
-    LaunchedEffect(streamKeys, focusedStreamKey, userMovedFromFirstResult) {
-        if (!userMovedFromFirstResult) return@LaunchedEffect
+    LaunchedEffect(streamKeys, focusedStreamKey, listHasFocus, closeButtonHasFocus, chipsHasFocus) {
+        if (!listHasFocus || closeButtonHasFocus || chipsHasFocus) return@LaunchedEffect
         val key = focusedStreamKey ?: return@LaunchedEffect
         val newIndex = streamKeys.indexOf(key)
         if (newIndex < 0) return@LaunchedEffect
@@ -130,48 +130,34 @@ internal fun StreamSourcesSidePanel(
         if (newIndex < firstVisible || newIndex > lastVisible) {
             streamListState.scrollToItem(newIndex)
         }
-        if (closeButtonHasFocus || chipsHasFocus) return@LaunchedEffect
         val requester = streamFocusRequesters[key]
         if (requester != null) {
             withFrameNanos { }
+            if (!listHasFocus || closeButtonHasFocus || chipsHasFocus || focusedStreamKey != key) return@LaunchedEffect
             runCatching { requester.requestFocus() }
         }
     }
 
     // Request initial focus when loading finishes and streams are available,
     // only if the user has not navigated away or focused the chips row.
-    LaunchedEffect(uiState.isLoadingSourceStreams, firstStreamKey, userMovedFromFirstResult, firstResultFocusAssigned) {
+    LaunchedEffect(uiState.isLoadingSourceStreams, firstStreamKey, userMovedFromFirstResult, firstResultFocusAssigned, closeButtonHasFocus, chipsHasFocus) {
         if (!uiState.isLoadingSourceStreams && firstStreamKey != null &&
-            !userMovedFromFirstResult && !firstResultFocusAssigned
+            !userMovedFromFirstResult && !firstResultFocusAssigned && !closeButtonHasFocus && !chipsHasFocus
         ) {
             firstResultFocusAssigned = true
             firstStreamFocusRequestId += 1
         }
     }
 
-    // When on "All" tab and new results arrive above the focused stream, move focus to the new first item.
-    var trackedFirstStreamKey by remember { mutableStateOf<String?>(null) }
-    LaunchedEffect(firstStreamKey, uiState.sourceSelectedAddonFilter, listHasFocus) {
-        if (uiState.sourceSelectedAddonFilter != null) {
-            trackedFirstStreamKey = firstStreamKey
-            return@LaunchedEffect
-        }
-        if (firstStreamKey != null && trackedFirstStreamKey != null &&
-            firstStreamKey != trackedFirstStreamKey &&
-            listHasFocus && !userMovedFromFirstResult
-        ) {
-            firstStreamFocusRequestId += 1
-        }
-        trackedFirstStreamKey = firstStreamKey
-    }
-
-    LaunchedEffect(firstStreamFocusRequestId) {
+    LaunchedEffect(firstStreamFocusRequestId, userMovedFromFirstResult, closeButtonHasFocus, chipsHasFocus) {
         val requestedKey = firstStreamKey
-        if (firstStreamFocusRequestId <= 0 || requestedKey == null) return@LaunchedEffect
+        if (firstStreamFocusRequestId <= 0 || requestedKey == null ||
+            userMovedFromFirstResult || closeButtonHasFocus || chipsHasFocus
+        ) return@LaunchedEffect
         streamListState.scrollToItem(0)
         repeat(30) {
             withFrameNanos { }
-            if (firstCardHasFocus) return@LaunchedEffect
+            if (firstCardHasFocus || userMovedFromFirstResult || closeButtonHasFocus || chipsHasFocus) return@LaunchedEffect
             runCatching { streamFocusRequesters.getValue(requestedKey).requestFocus() }
         }
     }
@@ -232,7 +218,10 @@ internal fun StreamSourcesSidePanel(
                     isPrimary = false,
                     modifier = Modifier
                         .focusRequester(closeButtonFocusRequester)
-                        .onFocusChanged { closeButtonHasFocus = it.isFocused }
+                        .onFocusChanged {
+                            closeButtonHasFocus = it.isFocused
+                            if (it.isFocused) userMovedFromFirstResult = true
+                        }
                         .onKeyEvent { event ->
                             if (event.nativeKeyEvent.action == KeyEvent.ACTION_DOWN &&
                                 event.key == Key.DirectionDown
@@ -291,7 +280,10 @@ internal fun StreamSourcesSidePanel(
                 enter = fadeIn(animationSpec = tween(200)),
                 exit = fadeOut(animationSpec = tween(120))
             ) {
-                Box(modifier = Modifier.onFocusChanged { chipsHasFocus = it.hasFocus }) {
+                Box(modifier = Modifier.onFocusChanged {
+                    chipsHasFocus = it.hasFocus
+                    if (it.hasFocus) userMovedFromFirstResult = true
+                }) {
                     AddonFilterChips(
                         addons = uiState.sourceAvailableAddons,
                         sourceChips = uiState.sourceChips,
@@ -303,7 +295,7 @@ internal fun StreamSourcesSidePanel(
                             firstResultFocusAssigned = false
                             onReload()
                         },
-                        onAddonSelected = { onAddonFilterSelected(it) },
+                        onAddonSelected = { onAddonFilterSelectedGuarded(it) },
                         externalFocusRequesters = chipFocusRequesters,
                         externalOrderedNames = orderedAddonNames,
                         onUpKey = {

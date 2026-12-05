@@ -1901,6 +1901,7 @@ fun PlayerRuntimeController.onEvent(event: PlayerEvent) {
             dismissEpisodesPanel()
         }
         PlayerEvent.OnBackFromEpisodeStreams -> {
+            cancelStreamResolution(StreamResolutionOwner.EPISODE_SOURCES)
             _uiState.update {
                 it.copy(
                     showEpisodeStreams = false,

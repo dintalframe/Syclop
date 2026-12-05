@@ -70,6 +70,7 @@ internal fun PlayerRuntimeController.releasePlayer(
     cancelNextEpisodePreload()
     debridResolveJob?.cancel()
     debridResolveJob = null
+    streamResolutionOwner = null
     stillWatchingPromptJob?.cancel()
     stillWatchingPromptJob = null
     errorRetryJob?.cancel()

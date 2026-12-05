@@ -485,7 +485,7 @@ class StreamScreenViewModel @Inject constructor(
             }
             StreamScreenEvent.OnRetry -> {
                 dismissSourceResolutionFailure()
-                loadStreams()
+                loadStreams(forceRefresh = true)
             }
             StreamScreenEvent.OnBackPress -> { /* Handle in screen */ }
             StreamScreenEvent.OnResume -> {

@@ -230,6 +230,48 @@ class ExpressInternationalTitleTest {
         }
     }
 
+    @Test
+    fun `single spelling movie search rejects conflicting premiere years in either release field`() = runTest {
+        Fixture(type = "movie", canonical = "Dune", original = "Dune", year = 2021).use { fixture ->
+            assertEquals(listOf("Dune"), fixture.resolver.resolve(ExpressMediaRequest("movie", "tt1286677")).queryTitles())
+            fixture.rows = """{"streams":[
+              {"infoHash":"${hash('1')}","title":"Dune.1984.1080p.mkv"},
+              {"infoHash":"${hash('2')}","title":"Dune 2021 1080p","behaviorHints":{"filename":"Dune.1984.1080p.mkv"}},
+              {"infoHash":"${hash('3')}","title":"Dune 1984 1080p","behaviorHints":{"filename":"Dune.2021.1080p.mkv"}},
+              {"infoHash":"${hash('4')}","title":"[YTS.MX] Dune(1984).1080p"},
+              {"infoHash":"${hash('5')}","title":"Dune 2021 1080p","behaviorHints":{"filename":"/movies/[Group] Dune.[1984].1080p.mkv"}},
+              {"infoHash":"${hash('6')}","title":"Dune 2019 1080p"},
+              {"infoHash":"${hash('7')}","title":"Dune 2023 1080p"},
+              {"infoHash":"${hash('8')}","title":"Dune [2020] 1080p"},
+              {"infoHash":"${hash('9')}","title":"Dune 2021 1080p"},
+              {"infoHash":"${hash('a')}","title":"Dune 2022 1080p"},
+              {"infoHash":"${hash('b')}","title":"Dune 1080p","behaviorHints":{"filename":"Dune.Remastered.1984.1080p.mkv"}},
+              {"infoHash":"${hash('c')}","title":"[1984] [Group] Dune.2021.1080p.mkv"},
+              {"infoHash":"${hash('d')}","title":"Dune.1984.1080p.mkv\nSeeds/Peers: 20/8"},
+              {"infoHash":"${hash('e')}","title":"\n[Group] Dune.2021.1080p.mkv\nSeeds/Peers: 20/8"}
+            ]}"""
+            val adapter = fixture.adapter()
+            val addon = (adapter.discover(fixture.server.url("/config").toString()) as NetworkResult.Success).data
+            val result = withContext(Dispatchers.IO) {
+                adapter.search(addon, ExpressMediaRequest("movie", "tt1286677"))
+            }
+            assertTrue("Search failed: $result", result is NetworkResult.Success)
+            assertEquals(setOf(hash('8'), hash('9'), hash('a'), hash('b'), hash('c'), hash('e')),
+                (result as NetworkResult.Success).data.mapNotNull { it.infoHash }.toSet())
+        }
+    }
+
+    @Test
+    fun `movie year hints retain missing and ambiguous years and anime admission`() {
+        val media = ExpressMedia("movie", "Dune", "tt1286677", 2021, null, null)
+        for (name in listOf("Dune.1080p.mkv", "Dune.Remastered.1984.1080p.mkv", "Dune [1984?] 1080p")) {
+            assertTrue(name, media.acceptsInternationalYearHints(ExpressRow(name, null, null, null)))
+        }
+        val oldRelease = ExpressRow("Dune.1984.1080p.mkv", null, null, null)
+        assertTrue(media.copy(year = null).acceptsInternationalYearHints(oldRelease))
+        assertTrue(media.copy(anime = true).acceptsInternationalYearHints(oldRelease))
+    }
+
     private class Fixture(
         type: String = "series",
         original: String = "Aşk-ı Memnu",

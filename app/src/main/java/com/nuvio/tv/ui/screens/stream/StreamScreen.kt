@@ -71,6 +71,7 @@ import android.view.KeyEvent
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.input.key.key
 import androidx.compose.ui.input.key.onKeyEvent
+import androidx.compose.ui.input.key.onPreviewKeyEvent
 import coil3.request.ImageRequest
 import coil3.request.crossfade
 import androidx.compose.ui.platform.LocalContext
@@ -912,6 +913,16 @@ internal fun RightStreamSection(
 
     Column(
         modifier = modifier
+            .onPreviewKeyEvent { event ->
+                if (event.nativeKeyEvent.action == KeyEvent.ACTION_DOWN) {
+                    when (event.key) {
+                        Key.DirectionUp, Key.DirectionDown, Key.DirectionLeft, Key.DirectionRight,
+                        Key.DirectionCenter, Key.Enter -> userMovedFromFirstResult = true
+                        else -> Unit
+                    }
+                }
+                false
+            }
             .padding(top = NuvioTheme.spacing.xxxl, end = NuvioTheme.spacing.xxxl, bottom = NuvioTheme.spacing.xxxl)
     ) {
         androidx.compose.animation.AnimatedVisibility(
@@ -1003,7 +1014,7 @@ internal fun RightStreamSection(
                                 firstResultFocusAssigned = false
                                 onRefresh()
                             },
-                            onAddonSelected = { onAddonFilterSelected(it) },
+                            onAddonSelected = { onAddonFilterSelectedGuarded(it) },
                             externalFocusRequesters = chipFocusRequesters,
                             externalOrderedNames = orderedAddonNames,
                             debugTag = "StreamScreen"
@@ -1012,7 +1023,10 @@ internal fun RightStreamSection(
                 }
 
                 androidx.tv.material3.Button(
-                    onClick = { showSearchDetails = !showSearchDetails },
+                    onClick = {
+                        userMovedFromFirstResult = true
+                        showSearchDetails = !showSearchDetails
+                    },
                     modifier = Modifier.padding(horizontal = NuvioTheme.spacing.sm, vertical = NuvioTheme.spacing.xs),
                     colors = androidx.tv.material3.ButtonDefaults.colors(
                         containerColor = Color(0xFF245C9C), contentColor = Color.White,
@@ -1049,7 +1063,12 @@ internal fun RightStreamSection(
                         sharedStream == null && sourceListError != null -> {
                             ErrorState(
                                 message = sourceListError,
-                                onRetry = onRetry
+                                onRetry = {
+                                    focusJob?.cancel()
+                                    userMovedFromFirstResult = false
+                                    firstResultFocusAssigned = false
+                                    onRetry()
+                                }
                             )
                         }
                         sharedStream == null && streams.isEmpty() -> {

@@ -36,6 +36,96 @@ class ProgressiveSourcesTvTest {
     @get:Rule val compose = createComposeRule()
     private val instrumentation get() = InstrumentationRegistry.getInstrumentation()
 
+    @Test fun firstResultDoesNotStealFocusFromTheSourceFilterBeingBrowsed() {
+        val streams = mutableStateOf(emptyList<Stream>())
+        val status = mutableStateOf(SourceChipStatus.LOADING)
+        val selectedAddon = mutableStateOf<String?>(null)
+        val allLabel = instrumentation.targetContext.getString(R.string.stream_filter_all)
+        compose.mainClock.autoAdvance = false
+        show(
+            streams = { streams.value },
+            sourceChips = { listOf(SourceChipItem("Synthetic sources", status.value)) },
+            selectedAddonFilter = { selectedAddon.value },
+            onAddonFilterSelected = { selectedAddon.value = it }
+        )
+        compose.mainClock.advanceTimeBy(350)
+        compose.onNodeWithText(allLabel).performSemanticsAction(SemanticsActions.RequestFocus) { it() }
+        instrumentation.sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_RIGHT)
+        compose.mainClock.advanceTimeByFrame()
+        compose.mainClock.advanceTimeByFrame()
+        compose.onNodeWithText("Synthetic sources").assertIsFocused()
+        compose.runOnIdle {
+            assertEquals("Synthetic sources", selectedAddon.value)
+            streams.value = listOf(source("First discovered source", 'c'))
+            status.value = SourceChipStatus.SUCCESS
+        }
+        compose.mainClock.autoAdvance = true
+
+        compose.onNodeWithText("First discovered source").assertIsDisplayed()
+        compose.onNodeWithText("Synthetic sources").assertIsFocused()
+    }
+
+    @Test fun firstResultDoesNotStealFocusFromSearchDetails() {
+        val streams = mutableStateOf(emptyList<Stream>())
+        val status = mutableStateOf(SourceChipStatus.LOADING)
+        val allLabel = instrumentation.targetContext.getString(R.string.stream_filter_all)
+        val detailsLabel = instrumentation.targetContext.getString(R.string.source_search_details)
+        compose.mainClock.autoAdvance = false
+        show(streams = { streams.value },
+            sourceChips = { listOf(SourceChipItem("Synthetic sources", status.value)) })
+        compose.mainClock.advanceTimeBy(350)
+        compose.onNodeWithText(allLabel).performSemanticsAction(SemanticsActions.RequestFocus) { it() }
+        instrumentation.sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_DOWN)
+        compose.mainClock.advanceTimeByFrame()
+        compose.mainClock.advanceTimeByFrame()
+        compose.onNodeWithText(detailsLabel).assertIsFocused()
+        compose.runOnIdle {
+            streams.value = listOf(source("First discovered source", 'c'))
+            status.value = SourceChipStatus.SUCCESS
+        }
+        compose.mainClock.autoAdvance = true
+
+        compose.onNodeWithText("First discovered source").assertIsDisplayed()
+        compose.onNodeWithText(detailsLabel).assertIsFocused()
+    }
+
+    @Test fun firstResultReceivesFocusWhenTheUserHasNotNavigated() {
+        val streams = mutableStateOf(emptyList<Stream>())
+        val status = mutableStateOf(SourceChipStatus.LOADING)
+        compose.mainClock.autoAdvance = false
+        show(streams = { streams.value },
+            sourceChips = { listOf(SourceChipItem("Synthetic sources", status.value)) })
+        compose.mainClock.advanceTimeBy(350)
+        compose.runOnIdle {
+            streams.value = listOf(source("First discovered source", 'c'))
+            status.value = SourceChipStatus.SUCCESS
+        }
+        compose.mainClock.autoAdvance = true
+
+        compose.onNodeWithText("First discovered source").assertIsFocused()
+    }
+
+    @Test fun remoteRetryFocusesTheFirstRecoveredSource() {
+        val streams = mutableStateOf(emptyList<Stream>())
+        val diagnostic = SourceSearchDiagnostics(providers = 1, failed = 1, complete = true,
+            counts = mapOf(SourceSearchReason.TIMEOUT to 1))
+        val retryLabel = instrumentation.targetContext.getString(R.string.stream_retry)
+        var retries = 0
+        show(streams = { streams.value }, diagnostics = listOf(diagnostic), onRetry = { retries++ })
+        compose.onNodeWithText(retryLabel)
+            .performSemanticsAction(SemanticsActions.RequestFocus) { it() }
+        compose.onNodeWithText(retryLabel).assertIsFocused()
+
+        instrumentation.sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_CENTER)
+        compose.runOnIdle {
+            assertEquals(1, retries)
+            streams.value = listOf(source("Recovered source", 'd'))
+        }
+
+        compose.onNodeWithText(retryLabel).assertDoesNotExist()
+        compose.onNodeWithText("Recovered source").assertIsFocused()
+    }
+
     @Test fun laterBetterResultDoesNotStealTheSelectedSourceFocus() {
         val first = source("Selected source", 'a')
         val later = source("Later higher bitrate source", 'b')
@@ -134,6 +224,8 @@ class ProgressiveSourcesTvTest {
         streams: () -> List<Stream>,
         diagnostics: List<SourceSearchDiagnostics> = emptyList(),
         sourceChips: () -> List<SourceChipItem> = { listOf(SourceChipItem("Synthetic sources", SourceChipStatus.SUCCESS)) },
+        selectedAddonFilter: () -> String? = { null },
+        onAddonFilterSelected: (String?) -> Unit = {},
         focusedStreamIndex: () -> Int = { 0 },
         selectedStreamKey: () -> String? = { null },
         shouldRestoreFocusedStream: () -> Boolean = { false },
@@ -148,8 +240,8 @@ class ProgressiveSourcesTvTest {
                     RightStreamSection(isLoading = false, resumeText = null, error = null,
                         searchDiagnostics = diagnostics, streams = streams(), availableAddons = listOf("Synthetic sources"),
                         sourceChips = sourceChips(),
-                        selectedAddonFilter = null, showFileSizeBadges = false, showAddonLogo = false,
-                        badgePlacement = StreamBadgePlacement.BOTTOM, onAddonFilterSelected = {}, onRefresh = {},
+                        selectedAddonFilter = selectedAddonFilter(), showFileSizeBadges = false, showAddonLogo = false,
+                        badgePlacement = StreamBadgePlacement.BOTTOM, onAddonFilterSelected = onAddonFilterSelected, onRefresh = {},
                         sharedStream = null, partySource = null, onSharedStreamSelected = {}, onStreamSelected = onSelected,
                         focusedStreamIndex = focusedStreamIndex(), selectedStreamKey = selectedStreamKey(),
                         shouldRestoreFocusedStream = restoring,
