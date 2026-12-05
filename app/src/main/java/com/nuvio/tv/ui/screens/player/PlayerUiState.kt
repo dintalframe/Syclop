@@ -176,6 +176,7 @@ data class PlayerUiState(
     val sourceStreamsError: String? = null,
     val sourceResolutionFailure: DirectDebridFailure? = null,
     val sourceFailedStreamKey: String? = null,
+    val sourceStreamsRequestKey: String? = null,
     val sourceAllStreams: List<Stream> = emptyList(),
     val sourceSelectedAddonFilter: String? = null, // null means "All"
     val sourceFilteredStreams: List<Stream> = emptyList(),

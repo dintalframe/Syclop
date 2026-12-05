@@ -54,14 +54,18 @@ private const val CLOUD_LIBRARY_AUTO_NEXT_TIMEOUT_MS = 65_000L
  */
 internal fun PlayerRuntimeController.scheduleSourceBadgeApplication() {
     val state = _uiState.value
+    val requestKey = state.sourceStreamsRequestKey
     val newAddons = state.sourceAvailableAddons.filter { it !in sourceBadgedAddonNames }
     if (newAddons.isEmpty()) return
 
     sourceBadgeJob = scope.launch(kotlinx.coroutines.Dispatchers.Default) {
         val allNewStreams = newAddons.flatMap { addonName ->
-            _uiState.value.sourceAllStreams.filter { it.addonName == addonName }
+            state.sourceAllStreams.filter { it.addonName == addonName }
         }
+        if (_uiState.value.sourceStreamsRequestKey != requestKey) return@launch
         if (allNewStreams.isEmpty() || !streamBadgePresentation.hasActiveFilters()) {
+            currentCoroutineContext().ensureActive()
+            if (_uiState.value.sourceStreamsRequestKey != requestKey) return@launch
             sourceBadgedAddonNames = sourceBadgedAddonNames + newAddons.toSet()
             return@launch
         }
@@ -70,8 +74,10 @@ internal fun PlayerRuntimeController.scheduleSourceBadgeApplication() {
             val chunkGroup = com.nuvio.tv.domain.model.AddonStreams(addonName = "", addonLogo = null, streams = chunk)
             val badgedChunk = streamBadgePresentation.apply(listOf(chunkGroup))
                 .firstOrNull()?.streams ?: chunk
+            currentCoroutineContext().ensureActive()
             val badgedByKey = badgedChunk.associateBy { it.sourceBadgeMergeKey() }
             _uiState.update { current ->
+                if (!isActive || current.sourceStreamsRequestKey != requestKey) return@update current
                 val updatedAll = current.sourceAllStreams.map { s ->
                     badgedByKey[s.sourceBadgeMergeKey()] ?: s
                 }
@@ -86,6 +92,7 @@ internal fun PlayerRuntimeController.scheduleSourceBadgeApplication() {
                         else fullFiltered.subList(0, pageEnd)
                 )
             }
+            if (_uiState.value.sourceStreamsRequestKey != requestKey) return@launch
             val coveredAddons = chunk.map { it.addonName }.toSet()
             sourceBadgedAddonNames = sourceBadgedAddonNames + coveredAddons
         }
@@ -206,6 +213,7 @@ internal fun PlayerRuntimeController.currentSourceStreamsRequest(): SourceStream
 internal fun PlayerRuntimeController.loadSourceStreams(forceRefresh: Boolean) {
     streamRepository.setLocalPluginSearchPaused(false)
     val request = currentSourceStreamsRequest() ?: return
+    val nativeVideoId = currentVideoId
     val type = request.type
     val vid = request.videoId
     val seasonArg = request.season
@@ -236,13 +244,17 @@ internal fun PlayerRuntimeController.loadSourceStreams(forceRefresh: Boolean) {
     sourceStreamsScope = newScope
     sourceChipErrorDismissJob?.cancel()
     sourceStreamsJob = newScope.launch {
-        sourceStreamsCacheRequestKey = requestKey
         sourceStreamsFetchCompleted = false
-        if (forceRefresh || targetChanged) sourceBadgedAddonNames = emptySet()
+        if (forceRefresh || targetChanged) {
+            sourceBadgedAddonNames = emptySet()
+            sourceBadgeJob?.cancel()
+            sourceFilterFullList = emptyList()
+        }
         _uiState.update {
             it.copy(
                 isLoadingSourceStreams = true,
                 sourceStreamsError = null,
+                sourceStreamsRequestKey = requestKey,
                 sourceAllStreams = if (forceRefresh || targetChanged) emptyList() else it.sourceAllStreams,
                 sourceSelectedAddonFilter = if (forceRefresh || targetChanged) null else it.sourceSelectedAddonFilter,
                 sourceFilteredStreams = if (forceRefresh || targetChanged) emptyList() else it.sourceFilteredStreams,
@@ -259,7 +271,7 @@ internal fun PlayerRuntimeController.loadSourceStreams(forceRefresh: Boolean) {
 
         // On resume, skip chip reset — keep existing chip statuses
         if (!isResume) {
-            updateSourceChipsForFetchStart(type, vid, installedAddons)
+            updateSourceChipsForFetchStart(type, vid, installedAddons, requestKey)
         }
 
         streamRepository.getStreamsFromAllAddons(
@@ -269,12 +281,15 @@ internal fun PlayerRuntimeController.loadSourceStreams(forceRefresh: Boolean) {
             episode = episodeArg,
             forceRefresh = forceRefresh
         ).collect { result ->
+            currentCoroutineContext().ensureActive()
+            if (_uiState.value.sourceStreamsRequestKey != requestKey) return@collect
             when (result) {
                 is NetworkResult.Success -> {
                     val addonStreams = StreamAutoPlaySelector.orderAddonStreams(result.data, installedAddonOrder, preferredServerNames)
                     val allStreams = addonStreams.flatMap { it.streams }
                     val availableAddons = addonStreams.map { it.addonName }
                     _uiState.update {
+                        if (!newScope.isActive || it.sourceStreamsRequestKey != requestKey) return@update it
                         // On resume, merge fresh results with any previously cached streams
                         val mergedAllStreams = if (isResume && it.sourceAllStreams.isNotEmpty()) {
                             mergeSourceStreams(it.sourceAllStreams, allStreams)
@@ -322,18 +337,22 @@ internal fun PlayerRuntimeController.loadSourceStreams(forceRefresh: Boolean) {
                             sourceStreamsError = null
                         )
                     }
+                    if (!newScope.isActive || _uiState.value.sourceStreamsRequestKey != requestKey) return@collect
                     launchSourceDebridPreparationIfNeeded(
                         launched = debridPreparationLaunched,
                         streams = allStreams,
                         season = seasonArg,
                         episode = episodeArg,
                         installedAddonNames = installedAddonNames,
+                        requestKey = requestKey,
+                        nativeVideoId = nativeVideoId,
                     ) { debridPreparationLaunched = true }
                     scheduleSourceBadgeApplication()
                 }
 
                 is NetworkResult.Error -> {
                     _uiState.update {
+                        if (!newScope.isActive || it.sourceStreamsRequestKey != requestKey) return@update it
                         it.copy(
                             isLoadingSourceStreams = false,
                             sourceStreamsError = result.message
@@ -342,12 +361,17 @@ internal fun PlayerRuntimeController.loadSourceStreams(forceRefresh: Boolean) {
                 }
 
                 NetworkResult.Loading -> {
-                    _uiState.update { it.copy(isLoadingSourceStreams = true) }
+                    _uiState.update {
+                        if (!newScope.isActive || it.sourceStreamsRequestKey != requestKey) it
+                        else it.copy(isLoadingSourceStreams = true)
+                    }
                 }
             }
         }
+        currentCoroutineContext().ensureActive()
+        if (_uiState.value.sourceStreamsRequestKey != requestKey) return@launch
         sourceStreamsFetchCompleted = true
-        markRemainingSourceChipsAsError()
+        markRemainingSourceChipsAsError(requestKey)
     }
 }
 
@@ -374,6 +398,8 @@ private fun PlayerRuntimeController.launchSourceDebridPreparationIfNeeded(
     season: Int?,
     episode: Int?,
     installedAddonNames: Set<String>,
+    requestKey: String,
+    nativeVideoId: String?,
     markLaunched: () -> Unit
 ) {
     if (launched || streams.none { it.isReadyForDebridPreparation() }) {
@@ -382,24 +408,27 @@ private fun PlayerRuntimeController.launchSourceDebridPreparationIfNeeded(
     markLaunched()
     scope.launch {
         val playerSettings = playerSettingsDataStore.playerSettings.first()
+        if (_uiState.value.sourceStreamsRequestKey != requestKey) return@launch
         directDebridStreamPreparer.prepare(
             streams = streams,
             season = season,
             episode = episode,
             playerSettings = playerSettings,
             installedAddonNames = installedAddonNames,
-            nativeVideoId = currentVideoId
+            nativeVideoId = nativeVideoId
         ) { original, prepared ->
-            replacePreparedSourceStream(original, prepared)
+            replacePreparedSourceStream(original, prepared, requestKey)
         }
     }
 }
 
 private fun PlayerRuntimeController.replacePreparedSourceStream(
     original: Stream,
-    prepared: Stream
+    prepared: Stream,
+    requestKey: String
 ) {
     _uiState.update { state ->
+        if (state.sourceStreamsRequestKey != requestKey) return@update state
         val updatedStreams = replacePreparedFlatStreams(
             streams = state.sourceAllStreams,
             original = original,
@@ -474,7 +503,8 @@ private const val SOURCE_FILTER_PAGE_SIZE = 100
 private suspend fun PlayerRuntimeController.updateSourceChipsForFetchStart(
     type: String,
     videoId: String,
-    installedAddons: List<com.nuvio.tv.domain.model.Addon>
+    installedAddons: List<com.nuvio.tv.domain.model.Addon>,
+    requestKey: String
 ) {
     val addonNames = installedAddons
         .filter { it.supportsStreamResourceForChip(type, videoId) }
@@ -509,7 +539,10 @@ private suspend fun PlayerRuntimeController.updateSourceChipsForFetchStart(
     }
 
     val ordered = (serverSourceNames(type, videoId) + addonNames + pluginNames).distinct()
+    val work = currentCoroutineContext()
+    work.ensureActive()
     _uiState.update {
+        if (!work.isActive || it.sourceStreamsRequestKey != requestKey) return@update it
         it.copy(
             sourceChips = ordered.map { name -> SourceChipItem(name, SourceChipStatus.LOADING) }
         )
@@ -537,9 +570,10 @@ private fun PlayerRuntimeController.mergeSourceChipStatuses(
     return updated
 }
 
-private fun PlayerRuntimeController.markRemainingSourceChipsAsError() {
+private fun PlayerRuntimeController.markRemainingSourceChipsAsError(requestKey: String) {
     var markedAnyError = false
     _uiState.update { state ->
+        if (state.sourceStreamsRequestKey != requestKey) return@update state
         if (!state.sourceChips.any { it.status == SourceChipStatus.LOADING }) return@update state
         markedAnyError = true
         state.copy(
@@ -558,6 +592,7 @@ private fun PlayerRuntimeController.markRemainingSourceChipsAsError() {
     sourceChipErrorDismissJob = scope.launch {
         delay(1600L)
         _uiState.update { state ->
+            if (state.sourceStreamsRequestKey != requestKey) return@update state
             state.copy(
                 sourceChips = state.sourceChips.filterNot { it.status == SourceChipStatus.ERROR }
             )

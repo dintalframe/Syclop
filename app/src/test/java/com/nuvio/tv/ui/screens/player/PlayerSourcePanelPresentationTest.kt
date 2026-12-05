@@ -128,6 +128,7 @@ class PlayerSourcePanelPresentationTest {
     private fun source(addon: String, hash: String) = Stream(null, "Movie", null, null, null,
         hash.repeat(40), 0, null, null, addon, null)
     private fun state(streams: List<Stream>, pageSize: Int) = PlayerUiState(
+        showSourcesPanel = true, showEpisodesPanel = true, showEpisodeStreams = true,
         sourceAllStreams = streams, sourceFilteredStreams = streams.take(pageSize),
         sourceAvailableAddons = streams.map { it.addonName }.distinct())
 }

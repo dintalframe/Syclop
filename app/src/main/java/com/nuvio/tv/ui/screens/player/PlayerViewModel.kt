@@ -251,7 +251,7 @@ class PlayerViewModel @Inject constructor(
             controller.uiState.value !== state) return null
         val selected = controller.currentSourceStreamsRequest() ?: return null
         val sourceKey = controller.buildSourceRequestKey(selected.type, selected.videoId, selected.season, selected.episode)
-        if (controller.sourceStreamsCacheRequestKey != sourceKey) return null
+        if (state.sourceStreamsRequestKey != sourceKey) return null
         val credentialRevision = sourcePanelDebridSettings.activeCredentialRevision
         if (credentialRevision < 0L) return null
         val cached = controller.contentId?.let { metaRepository.getCachedMeta(selected.type, it) }
@@ -293,13 +293,34 @@ class PlayerViewModel @Inject constructor(
         sourcePanelDebridSettings.settings,
         sourceMetadataFacts
     ) { state, settings, facts ->
-        val request = sourceMetadataRequest(state)
-        val shown = if (request != null && sourceMetadataCurrent(request)) state.copy(sourceAllStreams =
-            sourcePanelMetadata.displayStreams(request, facts.takeIf { it.request == request } ?: PlayerSourceMetadataSnapshot())) else state
-        sourcePanelPresentation.apply(shown, settings) {
-            profileManager.activeProfileId.value == sourcePanelProfileId &&
-                profileManager.activeProfileSelectionRevision == sourcePanelSelectionRevision
+        val scope = sourcePanelDebridSettings.activeCredentialRevision.takeIf { it >= 0L }?.let {
+            com.nuvio.tv.domain.model.StreamAvailabilityScope(sourcePanelProfileId, sourcePanelSelectionRevision, it)
         }
+        val sourceRequestKey = controller.currentSourceStreamsRequest()?.let {
+            controller.buildSourceRequestKey(it.type, it.videoId, it.season, it.episode)
+        }
+        val sourceCurrent = {
+            sourceRequestKey != null && state.sourceStreamsRequestKey == sourceRequestKey &&
+                sourceRequestKey == controller.sourceStreamsCacheRequestKey &&
+                controller.currentSourceStreamsRequest()?.let {
+                    controller.buildSourceRequestKey(it.type, it.videoId, it.season, it.episode)
+                } == sourceRequestKey
+        }
+        val shown = if (sourceCurrent()) state else sourcePanelPresentation.withoutCurrentSources(state)
+        val request = sourceMetadataRequest(shown)?.takeIf {
+            scope != null && it.profileId == scope.profileId && it.selectionRevision == scope.selectionRevision &&
+                it.credentialRevision == scope.credentialRevision && it.sourceRequestKey == sourceRequestKey &&
+                sourceMetadataCurrent(it)
+        }
+        val metadata = request?.let {
+            PlayerSourceMetadataSnapshot(it, facts.metadata.takeIf { facts.request == it }.orEmpty())
+        }
+        val presented = sourcePanelPresentation.apply(shown, settings, scope, metadata, sourceRequestKey) {
+            sourcePanelScopeCurrent() && scope != null &&
+                sourcePanelDebridSettings.activeProfileSelectionRevision == scope.selectionRevision &&
+                sourcePanelDebridSettings.activeCredentialRevision == scope.credentialRevision
+        }
+        if (sourceCurrent()) presented else sourcePanelPresentation.withoutCurrentSources(presented)
     }.flowOn(Dispatchers.Default).stateIn(
         viewModelScope,
         SharingStarted.Eagerly,

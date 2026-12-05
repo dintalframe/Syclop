@@ -61,19 +61,19 @@ internal class PlayerSourcePanelMetadata(
         return PlayerSourceMetadataSnapshot(request, facts)
     }
 
-    fun displayStreams(request: PlayerSourceMetadataRequest, snapshot: PlayerSourceMetadataSnapshot): List<Stream> {
-        val facts = snapshot.metadata.takeIf { snapshot.request == request }.orEmpty()
-        val movieRuntime = request.context.durationMillis?.takeIf {
-            request.context.durationOrigin == StreamDurationOrigin.CATALOG_MOVIE &&
-                request.context.mediaType == "movie" && request.context.season == null && request.context.episode == null
-        }
-        return request.streams.map { original ->
-            original.copy(nativeFileMetadata = facts[original.stableKey(0)] ?: original.nativeFileMetadata,
-                reportedMovieRuntimeMillis = movieRuntime)
-        }
-    }
-
     companion object {
+        fun displayStreams(request: PlayerSourceMetadataRequest, snapshot: PlayerSourceMetadataSnapshot): List<Stream> {
+            val facts = snapshot.metadata.takeIf { snapshot.request == request }.orEmpty()
+            val movieRuntime = request.context.durationMillis?.takeIf {
+                request.context.durationOrigin == StreamDurationOrigin.CATALOG_MOVIE &&
+                    request.context.mediaType == "movie" && request.context.season == null && request.context.episode == null
+            }
+            return request.streams.map { original ->
+                original.copy(nativeFileMetadata = facts[original.stableKey(0)] ?: original.nativeFileMetadata,
+                    reportedMovieRuntimeMillis = movieRuntime)
+            }
+        }
+
         /** Identification only; native URL/authorization still must match before duration is used. */
         fun currentSourceKey(state: PlayerUiState): String? {
             val hash = state.currentStreamInfoHash?.takeIf { it.isNotBlank() }

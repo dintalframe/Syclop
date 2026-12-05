@@ -30,8 +30,7 @@ class PlayerSourcePanelMetadataTest {
 
     @Test fun `main movie size-runtime reported estimate appears in Sources without changing raw stream`() {
         val raw = source("a").copy(behaviorHints = StreamBehaviorHints(null, null, null, null, videoSize = 2_670_000_000L))
-        val subject = PlayerSourcePanelMetadata { _, _, _ -> emptyList() }
-        val shown = subject.displayStreams(request(listOf(raw)), PlayerSourceMetadataSnapshot()).single()
+        val shown = PlayerSourcePanelMetadata.displayStreams(request(listOf(raw)), PlayerSourceMetadataSnapshot()).single()
         assertEquals(35_600_000L, ReportedStreamFacts.averageBitsPerSecond(shown))
         assertTrue(ReportedStreamFacts.bitrateLabel(shown)!!.contains("35.6 Mbps"))
         assertNull(raw.reportedMovieRuntimeMillis)
@@ -51,7 +50,7 @@ class PlayerSourcePanelMetadataTest {
         }
         val request = request(listOf(unknown, reported, native))
         val snapshot = subject.enrich(request, { ranking.rankAll(it, settings) }) { true }
-        val shown = ranking.rankAll(subject.displayStreams(request, snapshot), settings)
+        val shown = ranking.rankAll(PlayerSourcePanelMetadata.displayStreams(request, snapshot), settings)
         assertEquals(listOf(native.infoHash, reported.infoHash, unknown.infoHash), shown.map { it.infoHash })
         assertEquals(listOf(unknown, reported, native), request.streams)
         assertNull(native.nativeFileMetadata)
@@ -61,8 +60,7 @@ class PlayerSourcePanelMetadataTest {
         val pack = source("a").copy(title = "Series S01 Complete", behaviorHints = StreamBehaviorHints(null, null, null, null, videoSize = 20_000_000_000L))
         val context = movie.copy(nativeVideoId = "mal:59978:1", mediaType = "series", season = 1, episode = 1,
             durationOrigin = StreamDurationOrigin.CATALOG_EPISODE)
-        val shown = PlayerSourcePanelMetadata { _, _, _ -> emptyList() }
-            .displayStreams(request(listOf(pack)).copy(context = context), PlayerSourceMetadataSnapshot()).single()
+        val shown = PlayerSourcePanelMetadata.displayStreams(request(listOf(pack)).copy(context = context), PlayerSourceMetadataSnapshot()).single()
         assertNull(shown.reportedMovieRuntimeMillis)
         assertNull(ReportedStreamFacts.averageBitsPerSecond(shown))
     }
@@ -113,7 +111,7 @@ class PlayerSourcePanelMetadataTest {
             nativeFileMetadata = StreamFileMetadata(selectedFileBytes = 2_000))) }
         val input = request(listOf(raw))
         val snapshot = subject.enrich(input, { it }) { true }
-        val shown = subject.displayStreams(input, snapshot).single()
+        val shown = PlayerSourcePanelMetadata.displayStreams(input, snapshot).single()
         assertNull(shown.url); assertEquals(raw.infoHash, shown.infoHash)
         assertEquals(raw.clientResolve, shown.clientResolve)
         assertEquals(2_000L, shown.nativeFileMetadata!!.selectedFileBytes)
@@ -128,7 +126,7 @@ class PlayerSourcePanelMetadataTest {
         val snapshot = subject.enrich(input, { it }) { true }
         for (changed in listOf(input.copy(credentialRevision = 2), input.copy(selectionRevision = 3),
             input.copy(mediaOriginKey = "different-media"), input.copy(context = movie.copy(nativeVideoId = "tt7654321"))))
-            assertNull(subject.displayStreams(changed, snapshot).single().nativeFileMetadata)
+            assertNull(PlayerSourcePanelMetadata.displayStreams(changed, snapshot).single().nativeFileMetadata)
     }
 
     @Test fun `actual cache-only service forwards native context and never resolves unknown raw hash`() = runTest {

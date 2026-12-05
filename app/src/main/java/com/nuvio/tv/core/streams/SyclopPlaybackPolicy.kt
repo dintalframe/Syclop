@@ -69,7 +69,21 @@ internal class ServicePlaybackGrantRegistry(
 
     @Synchronized fun permits(url: String, scope: Scope? = current): Boolean {
         if (scope == null || scope != current || !live(scope) || !SyclopPlaybackPolicy.isHttps(url)) return false
-        val grant = grants[digest(url)] ?: return false
+        return permitsDigest(digest(url), scope)
+    }
+
+    /** Display observers can retain this check without parsing and hashing the same URL per frame. */
+    fun preparePermitCheck(url: String): () -> Boolean {
+        if (!SyclopPlaybackPolicy.isHttps(url)) return { false }
+        val key = digest(url)
+        return { permitsCurrentDigest(key) }
+    }
+
+    @Synchronized private fun permitsCurrentDigest(key: String): Boolean = permitsDigest(key, current)
+
+    private fun permitsDigest(key: String, scope: Scope?): Boolean {
+        if (scope == null || scope != current || !live(scope)) return false
+        val grant = grants[key] ?: return false
         return grant.scope == scope && grant.provider in scope.credentials && grant.expires > now()
     }
 

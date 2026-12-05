@@ -22,6 +22,54 @@ class ServicePlaybackGrantRegistryTest {
         assertFalse(registry.permits(url.replace("selected-file", "different-file"), binding))
         assertFalse(registry.permits(url + "&extra=1", binding))
     }
+    @Test fun `prepared check sees later issuance exact URL and expiry`() {
+        val permitted = registry.preparePermitCheck(url)
+        assertFalse(permitted())
+        val binding = scope()
+        assertTrue(registry.issue(url + "&different=1", "alldebrid", binding))
+        assertFalse(permitted())
+        assertTrue(registry.issue(url, "alldebrid", binding))
+        assertTrue(permitted())
+        now = 1_599L
+        assertTrue(permitted())
+        now = 1_600L
+        assertFalse(permitted())
+        assertTrue(registry.issue(url, "alldebrid", binding))
+        assertTrue(permitted())
+    }
+    @Test fun `prepared check follows observed scope and synchronous live origin`() {
+        var live = ServicePlaybackOrigin(1, 2L, 3L)
+        val guarded = ServicePlaybackGrantRegistry({ now }, requireLiveOrigin = true)
+        guarded.bindLiveOrigin { live }
+        val permitted = guarded.preparePermitCheck(url)
+        val first = guarded.observe(1, mapOf("alldebrid" to "first-key"), 2L, 3L)
+        assertTrue(guarded.issue(url, "alldebrid", first))
+        assertTrue(permitted())
+        live = live.copy(accountRevision = -1L)
+        assertFalse(permitted())
+        live = ServicePlaybackOrigin(1, 4L, 5L)
+        assertFalse(permitted())
+        val replacement = guarded.observe(1, mapOf("alldebrid" to "replacement-key"), 4L, 5L)
+        assertFalse(permitted())
+        assertTrue(guarded.issue(url, "alldebrid", replacement))
+        assertTrue(permitted())
+        guarded.observe(2, mapOf("alldebrid" to "replacement-key"), 4L, 5L)
+        assertFalse(permitted())
+    }
+    @Test fun `prepared check respects eviction clearing and URL admission`() {
+        val permitted = registry.preparePermitCheck(url)
+        val binding = scope()
+        assertTrue(registry.issue(url, "alldebrid", binding))
+        assertTrue(permitted())
+        repeat(128) { assertTrue(registry.issue("https://cdn.example.test/$it.mkv", "alldebrid", binding)) }
+        assertFalse(permitted())
+        assertTrue(registry.issue(url, "alldebrid", binding))
+        assertTrue(permitted())
+        registry.clear()
+        assertFalse(permitted())
+        assertFalse(registry.preparePermitCheck("https://user:secret@cdn.example.test/file.mkv")())
+        assertFalse(registry.preparePermitCheck("http://cdn.example.test/file.mkv")())
+    }
     @Test fun `profile away and back invalidates the old private grant`() {
         val before = scope(); assertTrue(registry.issue(url, "alldebrid", before))
         scope(2); val returned = scope(1)

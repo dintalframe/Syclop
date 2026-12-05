@@ -492,7 +492,8 @@ class PlayerRuntimeController internal constructor(
     internal var episodeStreamsScope: kotlinx.coroutines.CoroutineScope? = null
     internal var episodeBadgeJob: Job? = null
     internal var sourceChipErrorDismissJob: Job? = null
-    internal var sourceStreamsCacheRequestKey: String? = null
+    internal val sourceStreamsCacheRequestKey: String?
+        get() = _uiState.value.sourceStreamsRequestKey
     internal var sourceStreamsFetchCompleted: Boolean = false
     internal var hostActivityRef: WeakReference<Activity>? = null
     internal var initialPlaybackStarted: Boolean = false
