@@ -108,7 +108,8 @@ class StreamRepositoryImpl @Inject constructor(
         val enabledScrapers: List<ScraperInfo>,
         val groupPluginsByRepository: Boolean,
         val pluginRepositories: List<PluginRepository>,
-        val debridSettings: DebridSettings
+        val debridSettings: DebridSettings,
+        val discoverySettings: DebridSettings
     )
 
     override fun getStreamsFromAllAddons(
@@ -159,13 +160,14 @@ class StreamRepositoryImpl @Inject constructor(
                                 sourceConfiguration.debridSettings, libraryRequest, checking = !hasAvailabilityResult)
                         }
                     } else groups
-                    requireCurrentSourceConfiguration(sourceConfiguration)
                     latestAnnotated = fresh
                     val byAddon = fresh.associateBy { it.addonName }
                     val current = latestRaw.map { raw ->
                         raw.copy(streams = byAddon[raw.addonName]?.streams ?: raw.streams)
                     }
-                    send(NetworkResult.Success(presentStreams(current, sourceConfiguration.debridSettings, episodeRequest)))
+                    val presented = presentStreams(current, sourceConfiguration.debridSettings, episodeRequest)
+                    requireCurrentSourceConfiguration(sourceConfiguration)
+                    send(NetworkResult.Success(presented))
                 }
 
                 rawResults.collect { result ->
@@ -240,9 +242,10 @@ class StreamRepositoryImpl @Inject constructor(
                 localDebridAvailabilityService.annotateFromMemory(raw, sourceConfiguration.debridSettings,
                     NativeDebridLibraryRequest(type, videoId, season, episode))
             }
-            requireCurrentSourceConfiguration(sourceConfiguration)
-            return presentStreams(annotated, sourceConfiguration.debridSettings,
+            val presented = presentStreams(annotated, sourceConfiguration.debridSettings,
                 com.nuvio.tv.core.debrid.EpisodeSourcePolicy.isEpisodeRequest(type, episode))
+            requireCurrentSourceConfiguration(sourceConfiguration)
+            return presented
         } catch (_: StaleSourceConfiguration) {
             throw CancellationException("The active viewer or connected service changed.")
         }
@@ -257,12 +260,21 @@ class StreamRepositoryImpl @Inject constructor(
         throw StaleSourceConfiguration()
     }
 
-    private suspend fun requireCurrentSourceConfiguration(snapshot: StreamSourceConfigurationSnapshot) {
+    private suspend fun requireCurrentDiscoveryConfiguration(snapshot: StreamSourceConfigurationSnapshot) =
+        requireCurrentSourceConfiguration(snapshot, discoveryOnly = true)
+
+    private suspend fun requireCurrentSourceConfiguration(
+        snapshot: StreamSourceConfigurationSnapshot,
+        discoveryOnly: Boolean = false
+    ) {
         if (profileManager.activeProfileId.value != snapshot.profileId ||
             debridSettingsDataStore.activeProfileId.value != snapshot.profileId ||
             debridSettingsDataStore.activeProfileSelectionRevision != snapshot.profileSelectionRevision ||
             debridSettingsDataStore.activeCredentialRevision != snapshot.credentialRevision ||
-            debridSettingsDataStore.settings.first() != snapshot.debridSettings ||
+            debridSettingsDataStore.settings.first().let { current ->
+                current != snapshot.debridSettings &&
+                    (!discoveryOnly || current.forStreamDiscovery() != snapshot.discoverySettings)
+            } ||
             debridSettingsDataStore.activeProfileSelectionRevision != snapshot.profileSelectionRevision ||
             debridSettingsDataStore.activeCredentialRevision != snapshot.credentialRevision) {
             throw StaleSourceConfiguration()
@@ -287,8 +299,8 @@ class StreamRepositoryImpl @Inject constructor(
             enabledScrapers = sourceConfiguration.enabledScrapers,
             groupPluginsByRepository = sourceConfiguration.groupPluginsByRepository,
             pluginRepositories = sourceConfiguration.pluginRepositories,
-            debridPresentationConfiguration = Gson().toJson(
-                sourceConfiguration.debridSettings.withoutRawCredentials()
+            debridDiscoveryConfiguration = Gson().toJson(
+                sourceConfiguration.discoverySettings.withoutRawCredentials()
             ),
             serverRevision = serverStreams.revision,
             nativeScopeRevision = "${sourceConfiguration.profileSelectionRevision}:${sourceConfiguration.credentialRevision}"
@@ -322,7 +334,8 @@ class StreamRepositoryImpl @Inject constructor(
                 enabledScrapers = enabledScrapers,
                 groupPluginsByRepository = groupPluginsByRepository,
                 pluginRepositories = pluginRepositories,
-                debridSettings = debridSettings
+                debridSettings = debridSettings,
+                discoverySettings = debridSettings.forStreamDiscovery()
             )
         }
     }
@@ -341,7 +354,7 @@ class StreamRepositoryImpl @Inject constructor(
         emit(NetworkResult.Loading)
 
         try {
-            requireCurrentSourceConfiguration(sourceConfiguration)
+            requireCurrentDiscoveryConfiguration(sourceConfiguration)
             // Filter addons that support streams for this type and id
             val streamAddons = addons.filter { addon ->
                 addon.supportsStreamResource(type, videoId)
@@ -367,12 +380,12 @@ class StreamRepositoryImpl @Inject constructor(
                 streamAddons.forEach { addon ->
                     launch {
                         try {
-                            requireCurrentSourceConfiguration(sourceConfiguration)
+                            requireCurrentDiscoveryConfiguration(sourceConfiguration)
                             if (expressAdapter?.isExpress(addon) == true) {
                                 val seen = mutableSetOf<Pair<String, String?>>()
                                 expressAdapter.searchProgressively(addon, ExpressMediaRequest(type, videoId, season, episode))
                                     .collect { update ->
-                                        requireCurrentSourceConfiguration(sourceConfiguration)
+                                        requireCurrentDiscoveryConfiguration(sourceConfiguration)
                                         val fresh = update.streams.filter { seen.add(it.dedupKey()) }.map {
                                             it.copy(addonName = addon.displayName, addonLogo = addon.logo)
                                         }
@@ -443,9 +456,9 @@ class StreamRepositoryImpl @Inject constructor(
                 serverSources.forEach { source ->
                     launch {
                         try {
-                            requireCurrentSourceConfiguration(sourceConfiguration)
+                            requireCurrentDiscoveryConfiguration(sourceConfiguration)
                             val streams = source.load()
-                            requireCurrentSourceConfiguration(sourceConfiguration)
+                            requireCurrentDiscoveryConfiguration(sourceConfiguration)
                             if (streams.isNotEmpty()) {
                                 resultChannel.send(AddonStreams(addonName = source.name, addonLogo = null, streams = streams))
                             } else {
@@ -473,7 +486,7 @@ class StreamRepositoryImpl @Inject constructor(
 
                 launch {
                     try {
-                        requireCurrentSourceConfiguration(sourceConfiguration)
+                        requireCurrentDiscoveryConfiguration(sourceConfiguration)
                         if (!hasCompatiblePlugins) return@launch
 
                         val tmdbId = tmdbService.ensureTmdbId(videoId, type)
@@ -513,7 +526,7 @@ class StreamRepositoryImpl @Inject constructor(
 
                 val episodeRequest = com.nuvio.tv.core.debrid.EpisodeSourcePolicy.isEpisodeRequest(type, episode)
                 for (result in resultChannel) {
-                    requireCurrentSourceConfiguration(sourceConfiguration)
+                    requireCurrentDiscoveryConfiguration(sourceConfiguration)
                     val admitted = result.copy(streams = com.nuvio.tv.core.debrid.EpisodeSourcePolicy.filter(result.streams, episodeRequest))
                     mergeCandidateResult(accumulatedResults, admitted)
                     emit(NetworkResult.Success(accumulatedResults.toList()))
@@ -548,7 +561,7 @@ class StreamRepositoryImpl @Inject constructor(
         enabledScrapers: List<ScraperInfo>,
         groupPluginsByRepository: Boolean,
         pluginRepositories: List<PluginRepository>,
-        debridPresentationConfiguration: String,
+        debridDiscoveryConfiguration: String,
         serverRevision: Int,
         nativeScopeRevision: String
     ): String = buildString {
@@ -566,10 +579,26 @@ class StreamRepositoryImpl @Inject constructor(
                 append("|repo:").append(repository)
             }
         }
-        append("|debrid:").append(debridPresentationConfiguration)
+        append("|debrid:").append(debridDiscoveryConfiguration)
         append("|servers:").append(serverRevision)
         append("|native-scope:").append(nativeScopeRevision)
     }.sha256()
+
+    // Raw producers do not read these fields; every observer applies its own current presentation.
+    private fun DebridSettings.forStreamDiscovery(): DebridSettings {
+        val defaults = DebridSettings()
+        return copy(
+            streamMaxResults = defaults.streamMaxResults,
+            streamSortMode = defaults.streamSortMode,
+            streamMinimumQuality = defaults.streamMinimumQuality,
+            streamDolbyVisionFilter = defaults.streamDolbyVisionFilter,
+            streamHdrFilter = defaults.streamHdrFilter,
+            streamCodecFilter = defaults.streamCodecFilter,
+            streamPreferences = defaults.streamPreferences,
+            streamNameTemplate = defaults.streamNameTemplate,
+            streamDescriptionTemplate = defaults.streamDescriptionTemplate
+        )
+    }
 
     private fun DebridSettings.withoutRawCredentials(): DebridSettings = copy(
         torboxApiKey = torboxApiKey.sha256(),

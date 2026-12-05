@@ -3,6 +3,8 @@ package com.nuvio.tv.data.repository
 import android.content.Context
 import com.nuvio.tv.core.debrid.DebridProviders
 import com.nuvio.tv.core.debrid.DebridStreamPresentation
+import com.nuvio.tv.core.debrid.DebridStreamFormatter
+import com.nuvio.tv.core.debrid.DebridStreamTemplateEngine
 import com.nuvio.tv.core.debrid.LocalDebridAvailabilityService
 import com.nuvio.tv.core.debrid.LocalDebridService
 import com.nuvio.tv.core.debrid.LocalDebridCachedItem
@@ -14,6 +16,7 @@ import com.nuvio.tv.core.plugin.PluginManager
 import com.nuvio.tv.core.profile.ProfileManager
 import com.nuvio.tv.core.tmdb.TmdbService
 import com.nuvio.tv.data.local.DebridSettingsDataStore
+import com.nuvio.tv.data.local.StreamBadgeSettingsDataStore
 import com.nuvio.tv.data.remote.api.AddonApi
 import com.nuvio.tv.data.remote.dto.StreamDto
 import com.nuvio.tv.data.remote.dto.StreamResponseDto
@@ -21,6 +24,12 @@ import com.nuvio.tv.domain.model.Addon
 import com.nuvio.tv.domain.model.AddonResource
 import com.nuvio.tv.domain.model.AddonStreams
 import com.nuvio.tv.domain.model.DebridSettings
+import com.nuvio.tv.domain.model.DebridStreamMinimumQuality
+import com.nuvio.tv.domain.model.DebridStreamPreferences
+import com.nuvio.tv.domain.model.DebridStreamResolution
+import com.nuvio.tv.domain.model.DebridStreamSortCriterion
+import com.nuvio.tv.domain.model.DebridStreamSortMode
+import com.nuvio.tv.domain.model.StreamAvailabilityScope
 import com.nuvio.tv.domain.model.LocalScraperResult
 import com.nuvio.tv.domain.model.PluginRepository
 import com.nuvio.tv.domain.model.RepositoryType
@@ -56,6 +65,195 @@ import org.junit.Test
 import retrofit2.Response
 
 class StreamRepositoryPluginIsolationTest {
+    @Test
+    fun `late provider rows survive a collector leaving and rejoining with new display preferences`() = runBlocking {
+        val express = mockk<ExpressAddonAdapter>()
+        every { express.isExpress(any()) } returns true
+        val requests = AtomicInteger()
+        val releaseLateRows = CompletableDeferred<Unit>()
+        val lateRowsProduced = CompletableDeferred<Unit>()
+        val finishProvider = CompletableDeferred<Unit>()
+        val low = syntheticStream("Low", 'a').copy(title = "Movie.720p.WEB-DL.mkv")
+        val high = syntheticStream("High", 'b').copy(title = "Movie.2160p.WEB-DL.mkv")
+        every { express.searchProgressively(any(), any()) } returns flow {
+            requests.incrementAndGet()
+            emit(ExpressSearchUpdate(listOf(low), ExpressSearchReport(3, 1, 0, 0, 0, 1, false, complete = false)))
+            releaseLateRows.await()
+            emit(ExpressSearchUpdate(listOf(low, high), ExpressSearchReport(3, 2, 0, 0, 0, 2, false, complete = false)))
+            lateRowsProduced.complete(Unit)
+            finishProvider.await()
+            emit(ExpressSearchUpdate(listOf(low, high), ExpressSearchReport(3, 3, 0, 0, 0, 2, false, complete = true)))
+        }
+        val h = newHarness(emptyList(), express, nativeAvailability = true, realPresentation = true)
+        coEvery { h.backend.checkCached(any(), any()) } returns mapOf(
+            "a".repeat(40) to LocalDebridCachedItem("Movie.720p.WEB-DL.mkv", 123L),
+            "b".repeat(40) to LocalDebridCachedItem("Movie.2160p.WEB-DL.mkv", 456L))
+        h.settings.value = h.settings.value.copy(streamNameTemplate = "Before {stream.resolution}")
+        try {
+            val initial = withTimeout(2_000) {
+                h.repository.getStreamsFromAllAddons("movie", "tt1341338").first { result ->
+                    result is NetworkResult.Success && result.data.single().streams.any { it.name == "Before 720p" }
+                }
+            } as NetworkResult.Success
+            assertEquals(listOf("Before 720p"), initial.data.single().streams.map { it.name })
+            h.settings.value = h.settings.value.copy(streamNameTemplate = "Latest {stream.resolution}",
+                streamPreferences = DebridStreamPreferences(requiredResolutions = listOf(DebridStreamResolution.P2160)))
+            releaseLateRows.complete(Unit)
+            withTimeout(2_000) { lateRowsProduced.await() }
+            assertEquals(1, requests.get())
+            val updates = Channel<AddonStreams>(Channel.UNLIMITED)
+            val seen = mutableListOf<AddonStreams>()
+            val resumedObservation = async {
+                h.repository.getStreamsFromAllAddons("movie", "tt1341338").collect { result ->
+                    if (result is NetworkResult.Success) {
+                        seen += result.data.single()
+                        updates.send(result.data.single())
+                    }
+                }
+            }
+            try {
+                val resumed = updates.awaitProgress(2)
+                assertEquals(listOf("Latest 2160p"), resumed.streams.map { it.name })
+                assertEquals(1, resumed.hiddenByPreferencesCount)
+                assertEquals(false, resumed.searchDiagnostics?.complete)
+                assertTrue(finishProvider.isActive)
+                assertEquals(1, requests.get())
+                finishProvider.complete(Unit)
+                withTimeout(2_000) { resumedObservation.await() }
+                assertEquals(listOf("Latest 2160p"), seen.last().streams.map { it.name })
+                assertEquals(1, seen.last().hiddenByPreferencesCount)
+                assertEquals(true, seen.last().searchDiagnostics?.complete)
+                assertEquals(3, seen.last().searchDiagnostics?.completed)
+                assertEquals(1, requests.get())
+            } finally { resumedObservation.cancel() }
+        } finally {
+            releaseLateRows.complete(Unit)
+            finishProvider.complete(Unit)
+        }
+    }
+
+    @Test
+    fun `retry account epoch and addon changes each start a fresh provider search`() = runBlocking {
+        val h = newHarness(emptyList())
+        val requests = AtomicInteger()
+        coEvery { h.api.getStreams(any()) } coAnswers {
+            val attempt = requests.incrementAndGet()
+            Response.success(StreamResponseDto(streams = listOf(
+                StreamDto(name = "Attempt $attempt", url = "https://stream.example/$attempt.m3u8"))))
+        }
+        assertEquals("Attempt 1", h.completedStreams().single().streams.single().name)
+        h.settings.value = h.settings.value.copy(streamNameTemplate = "New display template")
+        assertEquals("Attempt 2", h.completedStreams(forceRefresh = true).single().streams.single().name)
+        assertEquals("Attempt 2", h.repository.getCachedStreamsFromAllAddons("movie", "tt1341338")
+            ?.single()?.streams?.single()?.name)
+        assertEquals(2, requests.get())
+
+        h.credentialRevision.incrementAndGet()
+        assertNull(h.repository.getCachedStreamsFromAllAddons("movie", "tt1341338"))
+        assertEquals("Attempt 3", h.completedStreams().single().streams.single().name)
+        h.settings.value = h.settings.value.copy(preferredResolverProviderId = DebridProviders.TORBOX_ID)
+        assertEquals("Attempt 4", h.completedStreams().single().streams.single().name)
+
+        val otherAddon = compatibleAddon().copy(id = "other-addon", name = "Other Addon",
+            displayName = "Other Addon", baseUrl = "https://other-addon.example")
+        every { h.addonRepository.getInstalledAddons() } returns flowOf(listOf(otherAddon))
+        val changedProvider = h.completedStreams().single()
+        assertEquals("Other Addon", changedProvider.addonName)
+        assertEquals("Attempt 5", changedProvider.streams.single().name)
+        assertEquals(5, requests.get())
+    }
+
+    @Test
+    fun `a display edit during formatting cannot publish the old presentation`() = runBlocking {
+        val h = newHarness(emptyList())
+        val finishAvailability = CompletableDeferred<Unit>()
+        coEvery { h.availability.annotateCachedAvailability(any(), any(), any(), any()) } coAnswers {
+            finishAvailability.await()
+            firstArg<List<AddonStreams>>()
+        }
+        every { h.presentation.apply(any(), any<DebridSettings>(), any(), any()) } answers {
+            h.settings.value = h.settings.value.copy(streamNameTemplate = "Latest")
+            firstArg<List<AddonStreams>>().map { group ->
+                group.copy(streams = group.streams.map { it.copy(name = "Obsolete") })
+            }
+        }
+        val published = mutableListOf<List<AddonStreams>>()
+        try {
+            h.repository.getStreamsFromAllAddons("movie", "tt1341338").collect { result ->
+                if (result is NetworkResult.Success) {
+                    published += result.data
+                    finishAvailability.complete(Unit)
+                }
+            }
+            fail("Expected the outdated presentation to be cancelled")
+        } catch (_: CancellationException) { }
+        finally { finishAvailability.complete(Unit) }
+        assertTrue("No success can escape from the stale formatting pass", published.isEmpty())
+    }
+
+    @Test
+    fun `a display edit during cached formatting cannot return the old presentation`() = runBlocking {
+        val h = newHarness(emptyList())
+        h.completedStreams()
+        every { h.presentation.apply(any(), any<DebridSettings>(), any(), any()) } answers {
+            h.settings.value = h.settings.value.copy(streamDescriptionTemplate = "Latest")
+            firstArg<List<AddonStreams>>()
+        }
+        try {
+            h.repository.getCachedStreamsFromAllAddons("movie", "tt1341338")
+            fail("Expected the outdated cached presentation to be cancelled")
+        } catch (_: CancellationException) { }
+        coVerify(exactly = 1) { h.api.getStreams(any()) }
+    }
+
+    @Test
+    fun `completed provider search is reused for sorting filtering templates and cached peek`() = runBlocking {
+        val h = newHarness(emptyList(), nativeAvailability = true, realPresentation = true)
+        coEvery { h.api.getStreams(any()) } returns Response.success(StreamResponseDto(streams = listOf(
+            StreamDto(title = "Movie.720p.WEB-DL.mkv", infoHash = "a".repeat(40)),
+            StreamDto(title = "Movie.2160p.WEB-DL.mkv", infoHash = "b".repeat(40)))))
+        coEvery { h.backend.checkCached(any(), any()) } returns mapOf(
+            "a".repeat(40) to LocalDebridCachedItem("Movie.720p.WEB-DL.mkv", 123L),
+            "b".repeat(40) to LocalDebridCachedItem("Movie.2160p.WEB-DL.mkv", 456L))
+        h.settings.value = h.settings.value.copy(streamNameTemplate = "Before {stream.resolution}")
+
+        val initial = h.completedStreams().single()
+        assertEquals(listOf("Before 720p", "Before 2160p"), initial.streams.map { it.name })
+        assertEquals(0, initial.hiddenByPreferencesCount)
+
+        h.settings.value = h.settings.value.copy(
+            streamNameTemplate = "Sorted {stream.resolution}",
+            streamDescriptionTemplate = "New description {stream.resolution}",
+            streamPreferences = DebridStreamPreferences(sortCriteria = listOf(DebridStreamSortCriterion())))
+        val sorted = h.completedStreams().single()
+        assertEquals(listOf("Sorted 2160p", "Sorted 720p"), sorted.streams.map { it.name })
+        assertEquals(listOf("New description 2160p", "New description 720p"), sorted.streams.map { it.description })
+        coVerify(exactly = 1) { h.api.getStreams(any()) }
+
+        h.settings.value = h.settings.value.copy(streamPreferences = DebridStreamPreferences(
+            requiredResolutions = listOf(DebridStreamResolution.P2160)))
+        val filtered = h.completedStreams().single()
+        assertEquals(listOf("Sorted 2160p"), filtered.streams.map { it.name })
+        assertEquals(1, filtered.hiddenByPreferencesCount)
+        coVerify(exactly = 1) { h.api.getStreams(any()) }
+
+        h.settings.value = h.settings.value.copy(streamPreferences = DebridStreamPreferences(),
+            streamSortMode = DebridStreamSortMode.QUALITY_DESC,
+            streamMinimumQuality = DebridStreamMinimumQuality.P1080)
+        val legacyPreferences = h.completedStreams().single()
+        assertEquals(listOf("Sorted 2160p"), legacyPreferences.streams.map { it.name })
+        assertEquals(1, legacyPreferences.hiddenByPreferencesCount)
+        coVerify(exactly = 1) { h.api.getStreams(any()) }
+
+        h.settings.value = h.settings.value.copy(streamNameTemplate = "Restored {stream.resolution}",
+            streamSortMode = DebridStreamSortMode.DEFAULT, streamMinimumQuality = DebridStreamMinimumQuality.ANY,
+            streamPreferences = DebridStreamPreferences())
+        val peek = h.repository.getCachedStreamsFromAllAddons("movie", "tt1341338")!!.single()
+        assertEquals(listOf("Restored 720p", "Restored 2160p"), peek.streams.map { it.name })
+        assertEquals(0, peek.hiddenByPreferencesCount)
+        coVerify(exactly = 1) { h.api.getStreams(any()) }
+    }
+
     @Test
     fun `ten progress-only updates share one availability pass and late callbacks retain latest diagnostics`() = runBlocking {
         val express = mockk<ExpressAddonAdapter>()
@@ -621,7 +819,7 @@ class StreamRepositoryPluginIsolationTest {
     }
 
     private fun newHarness(enabledScrapers: List<ScraperInfo>, express: ExpressAddonAdapter? = null,
-        nativeAvailability: Boolean = false): Harness {
+        nativeAvailability: Boolean = false, realPresentation: Boolean = false): Harness {
         val addon = compatibleAddon()
         val api = mockk<AddonApi>()
         coEvery { api.getStreams(any()) } returns Response.success(
@@ -659,14 +857,23 @@ class StreamRepositoryPluginIsolationTest {
         every { debridSettingsDataStore.activeProfileSelectionRevision } returns 0L
         every { debridSettingsDataStore.activeCredentialRevision } answers { credentialRevision.get() }
         coEvery { debridSettingsDataStore.credentialForProfile(any(), any()) } coAnswers { settings.value.apiKeyFor(secondArg()) }
-        val presentation = mockk<DebridStreamPresentation>()
-        every { presentation.apply(any(), any<DebridSettings>(), any(), any()) } answers {
-            firstArg<List<AddonStreams>>()
+        val presentation = if (realPresentation) DebridStreamPresentation(
+            dataStore = debridSettingsDataStore,
+            streamBadgeSettingsDataStore = mockk<StreamBadgeSettingsDataStore>(relaxed = true),
+            formatter = DebridStreamFormatter(DebridStreamTemplateEngine()),
+            nativeGrant = { false },
+            currentScope = { StreamAvailabilityScope(profile.value, 0L, credentialRevision.get()) },
+            clock = now::get
+        ) else mockk<DebridStreamPresentation>().also { mock ->
+            every { mock.apply(any(), any<DebridSettings>(), any(), any()) } answers {
+                firstArg<List<AddonStreams>>()
+            }
         }
         val backend = mockk<LocalDebridService>()
         val availability = if (nativeAvailability) LocalDebridAvailabilityService(debridSettingsDataStore, backend, now::get)
         else mockk<LocalDebridAvailabilityService>().also { mock ->
             every { mock.hasExpiredNativeAvailability(any()) } returns false
+            coEvery { mock.annotateFromMemory(any(), any(), any()) } coAnswers { firstArg<List<AddonStreams>>() }
             coEvery { mock.markChecking(any(), any(), any()) } coAnswers { firstArg<List<AddonStreams>>() }
             coEvery { mock.annotateCachedAvailability(any(), any(), any(), any()) } coAnswers { firstArg<List<AddonStreams>>() }
         }
@@ -695,7 +902,8 @@ class StreamRepositoryPluginIsolationTest {
             pluginManager = pluginManager,
             availability = availability,
             presentation = presentation, backend = backend, now = now, credentialRevision = credentialRevision,
-            debridSettingsDataStore = debridSettingsDataStore
+            debridSettingsDataStore = debridSettingsDataStore,
+            settings = settings
         )
     }
 
@@ -715,6 +923,10 @@ class StreamRepositoryPluginIsolationTest {
 
     private fun syntheticStream(name: String, hash: Char) = Stream(name, "Synthetic title", null, null, null,
         hash.toString().repeat(40), null, null, null, "Synthetic provider", null)
+
+    private suspend fun Harness.completedStreams(forceRefresh: Boolean = false): List<AddonStreams> =
+        (repository.getStreamsFromAllAddons("movie", "tt1341338", forceRefresh = forceRefresh)
+            .toList().last() as NetworkResult.Success).data
 
     private fun List<AddonStreams>.withCacheState(state: StreamDebridCacheState) = map { group ->
         group.copy(streams = group.streams.map { stream ->
@@ -779,6 +991,7 @@ class StreamRepositoryPluginIsolationTest {
         val backend: LocalDebridService,
         val now: AtomicLong,
         val credentialRevision: AtomicLong,
-        val debridSettingsDataStore: DebridSettingsDataStore
+        val debridSettingsDataStore: DebridSettingsDataStore,
+        val settings: MutableStateFlow<DebridSettings>
     )
 }
