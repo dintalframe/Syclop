@@ -38,19 +38,24 @@ import com.nuvio.tv.domain.repository.AddonRepository
 import com.nuvio.tv.domain.repository.StreamRepository
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.channelFlow
 import kotlinx.coroutines.flow.emitAll
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.transformLatest
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.sync.withPermit
 import java.net.URLEncoder
 import java.security.MessageDigest
@@ -90,7 +95,7 @@ class StreamRepositoryImpl @Inject constructor(
         val detail: String
     )
 
-    // A CancellationException inside transformLatest only cancels that enrichment child.
+    // A CancellationException inside enrichment only cancels that child.
     // Propagate stale ownership as a failure until it reaches the observed search boundary.
     private class StaleSourceConfiguration : IllegalStateException("The active viewer or connected service changed.")
 
@@ -106,7 +111,6 @@ class StreamRepositoryImpl @Inject constructor(
         val debridSettings: DebridSettings
     )
 
-    @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
     override fun getStreamsFromAllAddons(
         type: String,
         videoId: String,
@@ -120,54 +124,101 @@ class StreamRepositoryImpl @Inject constructor(
             val isNativeServerRequest = serverStreams.isNativeRequest(videoId)
             val requestKey = buildStreamSearchRequestKey(sourceConfiguration, type, videoId, season, episode)
 
-            emitAll(
-                streamSearchSessions.observe(
-                    key = requestKey,
-                    forceRefresh = forceRefresh
-                ) {
-                    fetchStreamsFromAllSources(
-                        type = type,
-                        videoId = videoId,
-                        season = season,
-                        episode = episode,
-                        sourceConfiguration = sourceConfiguration,
-                        addons = if (isNativeServerRequest) emptyList() else sourceConfiguration.addons,
-                        hasCompatiblePlugins = !isNativeServerRequest &&
-                            sourceConfiguration.pluginsEnabled &&
-                            sourceConfiguration.enabledScrapers.any { scraper -> scraper.supportsType(type) },
-                        serverSources = serverStreams.sources(type, videoId, season, episode, forceRefresh)
-                    )
-                }.transformLatest { result ->
+            val rawResults = streamSearchSessions.observe(
+                key = requestKey,
+                forceRefresh = forceRefresh
+            ) {
+                fetchStreamsFromAllSources(
+                    type = type,
+                    videoId = videoId,
+                    season = season,
+                    episode = episode,
+                    sourceConfiguration = sourceConfiguration,
+                    addons = if (isNativeServerRequest) emptyList() else sourceConfiguration.addons,
+                    hasCompatiblePlugins = !isNativeServerRequest &&
+                        sourceConfiguration.pluginsEnabled &&
+                        sourceConfiguration.enabledScrapers.any { scraper -> scraper.supportsType(type) },
+                    serverSources = serverStreams.sources(type, videoId, season, episode, forceRefresh)
+                )
+            }
+            val episodeRequest = com.nuvio.tv.core.debrid.EpisodeSourcePolicy.isEpisodeRequest(type, episode)
+            emitAll(channelFlow {
+                val snapshotMutex = Mutex()
+                var candidateGroups: List<AddonStreams>? = null
+                var latestRaw = emptyList<AddonStreams>()
+                var latestAnnotated = emptyList<AddonStreams>()
+                var availabilityJob: Job? = null
+                var hasAvailabilityResult = false
+
+                // Called under snapshotMutex so callbacks cannot restore older diagnostics.
+                suspend fun publish(groups: List<AddonStreams>) {
+                    requireCurrentSourceConfiguration(sourceConfiguration)
+                    val fresh = if (localDebridAvailabilityService.hasExpiredNativeAvailability(groups)) {
+                        scopedAvailability {
+                            localDebridAvailabilityService.refreshRetainedAvailability(groups,
+                                sourceConfiguration.debridSettings, libraryRequest, checking = !hasAvailabilityResult)
+                        }
+                    } else groups
+                    requireCurrentSourceConfiguration(sourceConfiguration)
+                    latestAnnotated = fresh
+                    val byAddon = fresh.associateBy { it.addonName }
+                    val current = latestRaw.map { raw ->
+                        raw.copy(streams = byAddon[raw.addonName]?.streams ?: raw.streams)
+                    }
+                    send(NetworkResult.Success(presentStreams(current, sourceConfiguration.debridSettings, episodeRequest)))
+                }
+
+                rawResults.collect { result ->
+                    requireCurrentSourceConfiguration(sourceConfiguration)
                     when (result) {
                         is NetworkResult.Success -> {
-                            requireCurrentSourceConfiguration(sourceConfiguration)
-                            val episodeRequest = com.nuvio.tv.core.debrid.EpisodeSourcePolicy.isEpisodeRequest(type, episode)
-                            val checking = scopedAvailability {
-                                localDebridAvailabilityService.markChecking(result.data, sourceConfiguration.debridSettings, libraryRequest)
-                            }
-                            requireCurrentSourceConfiguration(sourceConfiguration)
-                            emit(NetworkResult.Success(presentStreams(checking, sourceConfiguration.debridSettings, episodeRequest)))
-                            // The search cache owns admitted candidates, never availability-filtered rows.
-                            // Re-enrich on every observation/cache reuse; one in-flight annotation per
-                            // collector is cancelled when a newer complete candidate snapshot arrives.
-                            if (checking.any { it.streams.isNotEmpty() }) {
-                                val annotated = availabilityPermits.withPermit {
+                            // Compare raw content, including verification inputs, never presented rows.
+                            // A source with only diagnostics does not change the availability work.
+                            val candidates = result.data.filter { it.streams.isNotEmpty() }
+                                .map { it.copy(searchDiagnostics = null) }
+                            if (candidateGroups == candidates) {
+                                snapshotMutex.withLock {
+                                    latestRaw = result.data
+                                    publish(latestAnnotated)
+                                }
+                            } else {
+                                availabilityJob?.cancelAndJoin()
+                                candidateGroups = candidates
+                                val checking = snapshotMutex.withLock {
+                                    latestRaw = result.data
+                                    hasAvailabilityResult = false
                                     scopedAvailability {
-                                        localDebridAvailabilityService.annotateCachedAvailability(checking,
-                                            sourceConfiguration.debridSettings, libraryRequest) { partial ->
-                                            requireCurrentSourceConfiguration(sourceConfiguration)
-                                            emit(NetworkResult.Success(presentStreams(partial, sourceConfiguration.debridSettings, episodeRequest)))
+                                        localDebridAvailabilityService.markChecking(latestRaw,
+                                            sourceConfiguration.debridSettings, libraryRequest)
+                                    }.also { publish(it) }
+                                }
+                                availabilityJob = if (candidates.isEmpty()) null else launch {
+                                    val annotated = availabilityPermits.withPermit {
+                                        scopedAvailability {
+                                            localDebridAvailabilityService.annotateCachedAvailability(checking,
+                                                sourceConfiguration.debridSettings, libraryRequest) { partial ->
+                                                snapshotMutex.withLock {
+                                                    hasAvailabilityResult = true
+                                                    publish(partial)
+                                                }
+                                            }
                                         }
                                     }
+                                    snapshotMutex.withLock {
+                                        hasAvailabilityResult = true
+                                        publish(annotated)
+                                    }
                                 }
-                                requireCurrentSourceConfiguration(sourceConfiguration)
-                                emit(NetworkResult.Success(presentStreams(annotated, sourceConfiguration.debridSettings, episodeRequest)))
                             }
                         }
-                        else -> { requireCurrentSourceConfiguration(sourceConfiguration); emit(result) }
+                        else -> {
+                            availabilityJob?.cancelAndJoin()
+                            candidateGroups = null
+                            send(result)
+                        }
                     }
                 }
-            )
+            })
             requireCurrentSourceConfiguration(sourceConfiguration)
         } catch (_: StaleSourceConfiguration) {
             throw CancellationException("The active viewer or connected service changed.")

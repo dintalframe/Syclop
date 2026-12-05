@@ -44,6 +44,13 @@ class LocalDebridAvailabilityService internal constructor(
     private val libraryObservations = LinkedHashMap<Key, LibraryObservation>()
     private val cooldowns = LinkedHashMap<Pair<StreamAvailabilityScope, String>, Long>()
 
+    internal fun hasExpiredNativeAvailability(groups: List<AddonStreams>): Boolean {
+        val now = clock()
+        return groups.any { group -> group.streams.any { stream ->
+            stream.nativeDebridAvailability.any { !it.isFreshNativeAvailability(now) }
+        } }
+    }
+
     suspend fun markChecking(groups: List<AddonStreams>) = annotateFromMemory(groups, null, checking = true)
     internal suspend fun markChecking(groups: List<AddonStreams>, expectedSettings: DebridSettings,
         request: NativeDebridLibraryRequest? = null) = annotateFromMemory(groups, expectedSettings, checking = true, request)
@@ -51,10 +58,16 @@ class LocalDebridAvailabilityService internal constructor(
     internal suspend fun annotateFromMemory(groups: List<AddonStreams>, expectedSettings: DebridSettings,
         request: NativeDebridLibraryRequest? = null) = annotateFromMemory(groups, expectedSettings, checking = false, request)
 
+    // Same collector/request only: retain bulk facts; library-file evidence is always revalidated.
+    internal suspend fun refreshRetainedAvailability(groups: List<AddonStreams>, expectedSettings: DebridSettings,
+        request: NativeDebridLibraryRequest?, checking: Boolean) =
+        annotateFromMemory(groups, expectedSettings, checking, request, retainFreshBulkObservations = true)
+
     private suspend fun annotateFromMemory(groups: List<AddonStreams>, expected: DebridSettings?,
-        checking: Boolean, request: NativeDebridLibraryRequest? = null): List<AddonStreams> {
+        checking: Boolean, request: NativeDebridLibraryRequest? = null,
+        retainFreshBulkObservations: Boolean = false): List<AddonStreams> {
         val snapshot = requiredSnapshot(expected) ?: return groups.clearNativeAvailability()
-        val updated = annotate(groups, snapshot, emptyMap(), checking, request)
+        val updated = annotate(groups, snapshot, emptyMap(), checking, request, retainFreshBulkObservations)
         if (expected != null && !current(snapshot)) throw CancellationException("The connected service changed.")
         return if (current(snapshot)) updated else groups.clearNativeAvailability()
     }
@@ -252,7 +265,7 @@ class LocalDebridAvailabilityService internal constructor(
 
     private suspend fun annotate(groups: List<AddonStreams>, snapshot: Snapshot,
         responses: Map<String, Map<String, StreamDebridCacheStatus>>, checking: Boolean,
-        request: NativeDebridLibraryRequest?): List<AddonStreams> =
+        request: NativeDebridLibraryRequest?, retainFreshBulkObservations: Boolean = false): List<AddonStreams> =
         groups.map { group -> group.copy(streams = group.streams.map { stream ->
             val hash = stream.localAvailabilityHash()
             val accounts = availabilityAccounts(stream, snapshot.settings)
@@ -261,9 +274,14 @@ class LocalDebridAvailabilityService internal constructor(
             else {
                 val now = clock()
                 val observations = accounts.map { account ->
-                    val known = responses[account.provider.id]?.get(hash) ?: mutex.withLock {
+                    val known = responses[account.provider.id]?.get(hash)?.takeIf { it.isFreshNativeAvailability(now) } ?: mutex.withLock {
                         cache[Key(snapshot.scope, account.provider.id, hash)]?.takeIf { it.isFreshNativeAvailability(now) }
-                    }
+                    } ?: if (retainFreshBulkObservations &&
+                        account.provider.supports(DebridProviderCapability.LocalTorrentCacheCheck)) {
+                        stream.nativeAvailabilityFor(account.provider.id, snapshot.scope, now)?.takeIf {
+                            it.libraryFile == null && (checking || it.state != StreamDebridCacheState.CHECKING)
+                        }
+                    } else null
                     val library = if (request != null && account.provider.supportsAccountLibraryLookup() &&
                         eligibleForLibrary(stream, request)) mutex.withLock {
                         libraryObservations[Key(snapshot.scope, account.provider.id, hash)]?.takeIf { it.fresh(now) }

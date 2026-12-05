@@ -20,6 +20,7 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.test.runTest
+import kotlinx.coroutines.withTimeout
 import org.junit.Assert.*
 import org.junit.Test
 
@@ -137,6 +138,86 @@ class LocalDebridAvailabilityServiceTest {
         assertFalse(search.isCompleted)
         releaseLibrary.complete(Unit)
         assertEquals(DebridProviders.REAL_DEBRID_ID, search.await().single().streams.single().debridCacheStatus?.providerId)
+    }
+
+    @Test fun `retained projection preserves fresh bulk evidence missing from shared cache and clears expired evidence`() = runTest {
+        val settings = DebridSettings(enabled = true, torboxApiKey = "synthetic-tb", premiumizeApiKey = "synthetic-pm",
+            realDebridApiKey = "synthetic-rd")
+        val library = mockk<NativeDebridAccountLibrary>()
+        coEvery { library.find(any(), any(), any(), any()) } returns emptyMap()
+        coEvery { library.find(match { it.provider.id == DebridProviders.REAL_DEBRID_ID }, any(), any(), any()) } returns
+            mapOf(HASH_A to AccountLibraryItem("existing", listOf(AccountLibraryFile("Torrent.mkv", 123L, "9", available = true))))
+        val original = harness(settings, library)
+        coEvery { original.backend.checkCached(match { it.provider.id == DebridProviders.TORBOX_ID }, any()) } returns
+            mapOf(HASH_A to LocalDebridCachedItem("cached.mkv", 123L))
+        coEvery { original.backend.checkCached(match { it.provider.id == DebridProviders.PREMIUMIZE_ID }, any()) } returns emptyMap()
+        val request = NativeDebridLibraryRequest("movie", "tt1234", null, null)
+        val retained = original.service.annotateCachedAvailability(listOf(group(listOf(stream()))), settings, request)
+        assertNotNull(retained.single().streams.single().debridCacheStatus?.libraryFile)
+
+        // An empty cache with the same account scope models eviction without filling it.
+        val evicted = harness(settings)
+        evicted.now.set(11_000L)
+        val row = evicted.service.refreshRetainedAvailability(retained, settings, request, checking = false)
+            .single().streams.single()
+        val torbox = row.nativeDebridAvailability.single { it.providerId == DebridProviders.TORBOX_ID }
+        val premiumize = row.nativeDebridAvailability.single { it.providerId == DebridProviders.PREMIUMIZE_ID }
+        val realDebrid = row.nativeDebridAvailability.single { it.providerId == DebridProviders.REAL_DEBRID_ID }
+        assertEquals(StreamDebridCacheState.CACHED, row.debridCacheStatus?.state)
+        assertEquals(StreamDebridCacheState.CACHED, torbox.state)
+        assertEquals("cached.mkv", torbox.cachedName)
+        assertEquals(1_000L, torbox.checkedAtMs)
+        assertEquals(31_000L, torbox.expiresAtMs)
+        assertEquals(StreamDebridCacheState.UNKNOWN, premiumize.state)
+        assertNull(premiumize.cachedName)
+        assertEquals(StreamDebridCacheState.UNKNOWN, realDebrid.state)
+        assertNull(realDebrid.libraryFile)
+        assertNull(realDebrid.cachedName)
+        coVerify(exactly = 0) { evicted.backend.checkCached(any(), any()) }
+    }
+
+    @Test fun `delayed library completion cannot restore a bulk cache observation that expired during the lookup`() = runTest {
+        val library = mockk<NativeDebridAccountLibrary>()
+        val h = harness(DebridSettings(enabled = true, torboxApiKey = "synthetic-tb", realDebridApiKey = "synthetic-rd"), library)
+        val groups = listOf(group(listOf(stream())))
+        coEvery { h.backend.checkCached(any(), any()) } returns mapOf(HASH_A to LocalDebridCachedItem("cached.mkv", 100L))
+        h.service.annotateCachedAvailability(groups)
+        h.now.set(30_999L)
+
+        val releaseLibrary = CompletableDeferred<Unit>()
+        coEvery { library.find(any(), any(), any(), any()) } coAnswers {
+            releaseLibrary.await()
+            emptyMap()
+        }
+        val request = NativeDebridLibraryRequest("movie", "tt1234", null, null)
+        val emitted = CompletableDeferred<StreamDebridCacheStatus?>()
+        val search = async {
+            h.service.annotateCachedAvailability(groups, h.settings.value, request) { partial ->
+                emitted.complete(partial.single().streams.single().debridCacheStatus)
+            }
+        }
+        try {
+            val bulk = withTimeout(2_000) { emitted.await() }
+            assertEquals(StreamDebridCacheState.CACHED, bulk?.state)
+            assertEquals("cached.mkv", bulk?.cachedName)
+            assertEquals(31_000L, bulk?.expiresAtMs)
+            assertFalse(search.isCompleted)
+
+            h.now.set(31_000L)
+            val expired = h.service.annotateFromMemory(groups, h.settings.value, request).single().streams.single()
+            assertEquals(StreamDebridCacheState.UNKNOWN, expired.debridCacheStatus?.state)
+            assertNull(expired.debridCacheStatus?.cachedName)
+
+            releaseLibrary.complete(Unit)
+            val final = withTimeout(2_000) { search.await() }.single().streams.single()
+            assertEquals(StreamDebridCacheState.UNKNOWN, final.debridCacheStatus?.state)
+            assertNull(final.debridCacheStatus?.cachedName)
+            assertTrue(final.nativeDebridAvailability.none { it.state == StreamDebridCacheState.CACHED })
+            coVerify(exactly = 1) { h.backend.checkCached(any(), any()) }
+        } finally {
+            releaseLibrary.complete(Unit)
+            search.cancel()
+        }
     }
 
     @Test fun `provider reported CACHED claim is replaced by native checking rather than trusted`() = runTest {
