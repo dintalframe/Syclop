@@ -78,6 +78,7 @@ class DebridSettingsViewModel @Inject constructor(
     private val _checkingAccounts = MutableStateFlow(false)
     val checkingAccounts: StateFlow<Boolean> = _checkingAccounts.asStateFlow()
     private var accountCheckJob: Job? = null
+    private var streamPreferencesSaveJob: Job? = null
     private val accountCheckGeneration = java.util.concurrent.atomic.AtomicLong()
 
     fun checkSavedAccounts() {
@@ -277,7 +278,18 @@ class DebridSettingsViewModel @Inject constructor(
     }
 
     fun setStreamPreferences(preferences: DebridStreamPreferences) {
-        update { dataStore.setStreamPreferences(preferences) }
+        val ticket = authProfileGuard.capture(activeProfileId.value)
+        val previous = streamPreferencesSaveJob
+        streamPreferencesSaveJob = viewModelScope.launch {
+            previous?.join()
+            if (authProfileGuard.valid(ticket, activeProfileId.value)) {
+                dataStore.setStreamPreferences(preferences)
+            }
+        }
+    }
+
+    suspend fun awaitStreamPreferenceUpdates() {
+        streamPreferencesSaveJob?.join()
     }
 
     fun saveProviderCredential(providerId: String, value: String) {
@@ -451,6 +463,7 @@ class DebridSettingsViewModel @Inject constructor(
 }
 
 data class DebridSettingsUiState(
+    val isLoaded: Boolean = false,
     val enabled: Boolean = true,
     val cloudLibraryEnabled: Boolean = true,
     val torboxApiKey: String = "",
@@ -521,6 +534,7 @@ data class DebridSettingsUiState(
         providerApiKeys[providerId].orEmpty()
 
     fun fromSettings(settings: DebridSettings): DebridSettingsUiState = copy(
+        isLoaded = true,
         enabled = settings.enabled,
         cloudLibraryEnabled = settings.cloudLibraryEnabled,
         cloudDeleteAfterPlayback = settings.cloudDeleteAfterPlayback,

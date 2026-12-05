@@ -161,6 +161,7 @@ fun StreamScreen(
     onSourceSelectionRestoreHandled: () -> Unit = {},
     onBackPress: () -> Unit,
     onOpenSettings: () -> Unit,
+    onReviewFilters: () -> Unit = onOpenSettings,
     onStreamSelected: (StreamPlaybackInfo) -> Unit,
     onAutoPlayResolved: (StreamPlaybackInfo) -> Unit
 ) {
@@ -492,6 +493,10 @@ fun StreamScreen(
                     recoveryEligible = viewModel::isNativeSourceDisplayEligible,
                     onChooseAnotherSource = viewModel::dismissSourceResolutionFailure,
                     onOpenSettings = onOpenSettings,
+                    onReviewFilters = {
+                        viewModel.onReviewFilters()
+                        onReviewFilters()
+                    },
                     searchDiagnostics = uiState.addonStreams.filter {
                         uiState.selectedAddonFilter == null || it.addonName == uiState.selectedAddonFilter
                     }.mapNotNull { it.searchDiagnostics },
@@ -817,6 +822,7 @@ internal fun RightStreamSection(
     recoveryEligible: (Stream) -> Boolean = { true },
     onChooseAnotherSource: () -> Unit = {},
     onOpenSettings: () -> Unit = {},
+    onReviewFilters: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val isRtl = androidx.compose.ui.platform.LocalLayoutDirection.current == androidx.compose.ui.unit.LayoutDirection.Rtl
@@ -861,6 +867,7 @@ internal fun RightStreamSection(
         else -> null
     }
     val refreshFocusRequester = remember { FocusRequester() }
+    val reviewFiltersFocusRequester = remember { FocusRequester() }
     val allFocusRequester = remember { FocusRequester() }
     val addonFocusRequesters = remember { mutableMapOf<String, FocusRequester>() }
     val chipFocusRequesters = remember(orderedAddonNames) {
@@ -895,6 +902,19 @@ internal fun RightStreamSection(
     LaunchedEffect(shouldRestoreFocusedStream) {
         if (shouldRestoreFocusedStream) {
             userMovedFromFirstResult = true
+        }
+    }
+    val showFilterRecovery = !isLoading && !isWaitingForSources && sourceListError == null &&
+        sourceResolutionFailure == null && sharedStream == null && streams.isEmpty() && hiddenByPreferencesCount > 0
+    LaunchedEffect(showFilterRecovery, userMovedFromFirstResult, shouldRestoreFocusedStream) {
+        if (showFilterRecovery && (!userMovedFromFirstResult || shouldRestoreFocusedStream)) {
+            repeat(12) {
+                withFrameNanos { }
+                if (runCatching { reviewFiltersFocusRequester.requestFocus() }.getOrDefault(false)) {
+                    if (shouldRestoreFocusedStream) onRestoreFocusedStreamHandled()
+                    return@LaunchedEffect
+                }
+            }
         }
     }
     LaunchedEffect(isLoading, firstStreamKey, userMovedFromFirstResult, firstResultFocusAssigned, sourceResolutionFailure) {
@@ -1097,7 +1117,11 @@ internal fun RightStreamSection(
                             )
                         }
                         sharedStream == null && streams.isEmpty() -> {
-                            EmptyState(hiddenByPreferencesCount)
+                            EmptyState(
+                                hiddenByPreferencesCount = hiddenByPreferencesCount,
+                                onReviewFilters = onReviewFilters.takeIf { sourceResolutionFailure == null },
+                                reviewFiltersFocusRequester = reviewFiltersFocusRequester
+                            )
                         }
                         else -> {
                             StreamsList(
@@ -1209,7 +1233,11 @@ private fun ErrorState(
 }
 
 @Composable
-private fun EmptyState(hiddenByPreferencesCount: Int = 0) {
+private fun EmptyState(
+    hiddenByPreferencesCount: Int = 0,
+    onReviewFilters: (() -> Unit)? = null,
+    reviewFiltersFocusRequester: FocusRequester
+) {
     Column(
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.Center,
@@ -1233,6 +1261,15 @@ private fun EmptyState(hiddenByPreferencesCount: Int = 0) {
             color = NuvioTheme.extendedColors.textSecondary,
             textAlign = TextAlign.Center
         )
+        if (hiddenByPreferencesCount > 0 && onReviewFilters != null) {
+            Spacer(modifier = Modifier.height(NuvioTheme.spacing.lg))
+            androidx.tv.material3.Button(
+                onClick = onReviewFilters,
+                modifier = Modifier.focusRequester(reviewFiltersFocusRequester)
+            ) {
+                Text(stringResource(R.string.stream_review_filters))
+            }
+        }
     }
 }
 

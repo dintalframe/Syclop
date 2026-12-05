@@ -49,6 +49,7 @@ import com.nuvio.tv.ui.screens.settings.LayoutSettingsScreen
 import com.nuvio.tv.ui.screens.settings.LicensesAttributionsScreen
 import com.nuvio.tv.ui.screens.settings.PlaybackSettingsScreen
 import com.nuvio.tv.ui.screens.settings.SettingsScreen
+import com.nuvio.tv.ui.screens.settings.StreamFilterSettingsScreen
 import com.nuvio.tv.ui.screens.settings.SupportersContributorsScreen
 import com.nuvio.tv.ui.screens.settings.ThemeSettingsScreen
 import com.nuvio.tv.ui.screens.settings.TrackingSettingsScreen
@@ -581,6 +582,7 @@ private fun PlaybackNavHost(
             StreamScreen(
                 startFromBeginning = startFromBeginning,
                 onOpenSettings = { navController.navigate(Screen.SourceSettings.route) { launchSingleTop = true } },
+                onReviewFilters = { navController.navigate(Screen.StreamFilterSettings.route) { launchSingleTop = true } },
                 restoreSourceSelection = restoreSourceSelection,
                 onSourceSelectionRestoreHandled = {
                     streamSavedState[SOURCE_SELECTION_RESTORE_STATE_KEY] = false
@@ -1241,6 +1243,10 @@ private fun PlaybackNavHost(
                     )
                 }
             )
+        }
+
+        composable(Screen.StreamFilterSettings.route) {
+            StreamFilterSettingsScreen(onBackPress = { navController.popBackStack() })
         }
 
         listOf(Screen.Settings.route, Screen.SourceSettings.route).forEach { settingsRoute ->

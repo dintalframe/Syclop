@@ -36,6 +36,108 @@ class ProgressiveSourcesTvTest {
     @get:Rule val compose = createComposeRule()
     private val instrumentation get() = InstrumentationRegistry.getInstrumentation()
 
+    @Test fun filteredEmptyOffersRemoteReviewWithTheCurrentHiddenCount() {
+        val hidden = mutableStateOf(2)
+        val reviewLabel = instrumentation.targetContext.getString(R.string.stream_review_filters)
+        var reviews = 0
+        show(streams = { emptyList() }, hiddenByPreferencesCount = { hidden.value },
+            onReviewFilters = { reviews++ })
+
+        compose.onNodeWithText(reviewLabel).assertIsDisplayed().assertIsFocused()
+        compose.onNodeWithText(hiddenHint(2)).assertIsDisplayed()
+        compose.runOnIdle { hidden.value = 7 }
+        compose.onNodeWithText(hiddenHint(7)).assertIsDisplayed()
+        compose.onNodeWithText(reviewLabel).assertIsFocused()
+        capture("source-filters-empty-review")
+
+        instrumentation.sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_CENTER)
+
+        compose.runOnIdle { assertEquals(1, reviews) }
+    }
+
+    @Test fun genuineEmptyDoesNotOfferFilterReview() {
+        show(streams = { emptyList() })
+
+        compose.onNodeWithText(instrumentation.targetContext.getString(R.string.stream_no_streams)).assertIsDisplayed()
+        compose.onNodeWithText(instrumentation.targetContext.getString(R.string.stream_review_filters)).assertDoesNotExist()
+    }
+
+    @Test fun explicitSearchErrorDoesNotOfferFilterReviewForAnOldHiddenCount() {
+        show(streams = { emptyList() }, error = "Synthetic search failure", hiddenByPreferencesCount = { 3 })
+
+        compose.onNodeWithText("Synthetic search failure").assertIsDisplayed()
+        compose.onNodeWithText(instrumentation.targetContext.getString(R.string.stream_retry)).assertIsDisplayed()
+        compose.onNodeWithText(instrumentation.targetContext.getString(R.string.stream_review_filters)).assertDoesNotExist()
+    }
+
+    @Test fun discoveryDoesNotOfferFilterReviewBeforeTheSelectedSourceFinishes() {
+        compose.mainClock.autoAdvance = false
+        show(streams = { emptyList() }, hiddenByPreferencesCount = { 3 },
+            sourceChips = { listOf(SourceChipItem("Synthetic sources", SourceChipStatus.LOADING)) })
+        compose.mainClock.advanceTimeBy(350)
+
+        compose.onNodeWithText(instrumentation.targetContext.getString(R.string.stream_finding_source)).assertIsDisplayed()
+        compose.onNodeWithText(instrumentation.targetContext.getString(R.string.stream_review_filters)).assertDoesNotExist()
+    }
+
+    @Test fun filteredEmptyDoesNotStealFocusFromTheSourceFilterBeingBrowsed() {
+        val hidden = mutableStateOf(0)
+        val status = mutableStateOf(SourceChipStatus.LOADING)
+        val selectedAddon = mutableStateOf<String?>(null)
+        compose.mainClock.autoAdvance = false
+        show(streams = { emptyList() }, hiddenByPreferencesCount = { hidden.value },
+            sourceChips = { listOf(SourceChipItem("Synthetic sources", status.value)) },
+            selectedAddonFilter = { selectedAddon.value }, onAddonFilterSelected = { selectedAddon.value = it })
+        compose.mainClock.advanceTimeBy(350)
+        compose.onNodeWithText(instrumentation.targetContext.getString(R.string.stream_filter_all))
+            .performSemanticsAction(SemanticsActions.RequestFocus) { it() }
+        instrumentation.sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_RIGHT)
+        compose.mainClock.advanceTimeByFrame()
+        compose.mainClock.advanceTimeByFrame()
+        compose.onNodeWithText("Synthetic sources").assertIsFocused()
+
+        compose.runOnIdle {
+            hidden.value = 2
+            status.value = SourceChipStatus.SUCCESS
+        }
+        compose.mainClock.autoAdvance = true
+
+        compose.onNodeWithText(instrumentation.targetContext.getString(R.string.stream_review_filters)).assertIsDisplayed()
+        compose.onNodeWithText("Synthetic sources").assertIsFocused()
+    }
+
+    @Test fun firstVisibleSourceReceivesFocusWhenTheAutoFocusedFilterActionDisappears() {
+        val hidden = mutableStateOf(2)
+        val streams = mutableStateOf(emptyList<Stream>())
+        show(streams = { streams.value }, hiddenByPreferencesCount = { hidden.value })
+        compose.onNodeWithText(instrumentation.targetContext.getString(R.string.stream_review_filters)).assertIsFocused()
+
+        compose.runOnIdle {
+            hidden.value = 0
+            streams.value = listOf(source("Newly visible source", 'e'))
+        }
+
+        compose.onNodeWithText(instrumentation.targetContext.getString(R.string.stream_review_filters)).assertDoesNotExist()
+        compose.onNodeWithText("Newly visible source").assertIsFocused()
+    }
+
+    @Test fun unchangedFilteredEmptyRegainsReviewFocusAfterAResumedSearch() {
+        val status = mutableStateOf(SourceChipStatus.SUCCESS)
+        val reviewLabel = instrumentation.targetContext.getString(R.string.stream_review_filters)
+        show(streams = { emptyList() }, hiddenByPreferencesCount = { 2 },
+            sourceChips = { listOf(SourceChipItem("Synthetic sources", status.value)) })
+        compose.onNodeWithText(reviewLabel).assertIsFocused()
+
+        compose.mainClock.autoAdvance = false
+        compose.runOnIdle { status.value = SourceChipStatus.LOADING }
+        compose.mainClock.advanceTimeBy(350)
+        compose.onNodeWithText(reviewLabel).assertDoesNotExist()
+        compose.runOnIdle { status.value = SourceChipStatus.SUCCESS }
+        compose.mainClock.autoAdvance = true
+
+        compose.onNodeWithText(reviewLabel).assertIsFocused()
+    }
+
     @Test fun firstResultDoesNotStealFocusFromTheSourceFilterBeingBrowsed() {
         val streams = mutableStateOf(emptyList<Stream>())
         val status = mutableStateOf(SourceChipStatus.LOADING)
@@ -222,7 +324,9 @@ class ProgressiveSourcesTvTest {
 
     private fun show(
         streams: () -> List<Stream>,
+        error: String? = null,
         diagnostics: List<SourceSearchDiagnostics> = emptyList(),
+        hiddenByPreferencesCount: () -> Int = { 0 },
         sourceChips: () -> List<SourceChipItem> = { listOf(SourceChipItem("Synthetic sources", SourceChipStatus.SUCCESS)) },
         selectedAddonFilter: () -> String? = { null },
         onAddonFilterSelected: (String?) -> Unit = {},
@@ -231,13 +335,14 @@ class ProgressiveSourcesTvTest {
         shouldRestoreFocusedStream: () -> Boolean = { false },
         onRestoreFocusedStreamHandled: () -> Unit = {},
         onRetry: () -> Unit = {},
+        onReviewFilters: () -> Unit = {},
         onSelected: (Stream, String, Int) -> Unit = { _, _, _ -> }
     ) {
         compose.setContent {
             NuvioTheme {
                 val restoring = shouldRestoreFocusedStream()
                 key(restoring) {
-                    RightStreamSection(isLoading = false, resumeText = null, error = null,
+                    RightStreamSection(isLoading = false, resumeText = null, error = error,
                         searchDiagnostics = diagnostics, streams = streams(), availableAddons = listOf("Synthetic sources"),
                         sourceChips = sourceChips(),
                         selectedAddonFilter = selectedAddonFilter(), showFileSizeBadges = false, showAddonLogo = false,
@@ -246,6 +351,7 @@ class ProgressiveSourcesTvTest {
                         focusedStreamIndex = focusedStreamIndex(), selectedStreamKey = selectedStreamKey(),
                         shouldRestoreFocusedStream = restoring,
                         onRestoreFocusedStreamHandled = onRestoreFocusedStreamHandled, onRetry = onRetry, hazeState = null,
+                        hiddenByPreferencesCount = hiddenByPreferencesCount(), onReviewFilters = onReviewFilters,
                         modifier = Modifier.fillMaxSize().background(NuvioTheme.colors.Background))
                 }
             }
@@ -254,6 +360,9 @@ class ProgressiveSourcesTvTest {
 
     private fun source(name: String, hash: Char) = Stream(name, "Show.S01E04.mkv", null, null, null,
         hash.toString().repeat(40), null, null, null, "Synthetic sources", null)
+
+    private fun hiddenHint(count: Int) = instrumentation.targetContext.resources.getQuantityString(
+        R.plurals.stream_hidden_by_filters_hint, count, count)
 
     private fun capture(name: String) {
         compose.waitForIdle()

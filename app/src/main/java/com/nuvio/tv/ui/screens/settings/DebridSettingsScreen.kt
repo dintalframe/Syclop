@@ -7,8 +7,10 @@ import com.nuvio.tv.ui.theme.NuvioTheme
 import android.content.Context
 import android.view.KeyEvent
 import android.widget.Toast
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -33,7 +35,10 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
@@ -90,33 +95,98 @@ import com.nuvio.tv.ui.components.NuvioDialog
 import com.nuvio.tv.ui.screens.addon.QrCodeOverlay
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+
+@Composable
+fun StreamFilterSettingsScreen(
+    onBackPress: () -> Unit,
+    viewModel: DebridSettingsViewModel = hiltViewModel()
+) {
+    val focusRequester = remember { FocusRequester() }
+    val scope = rememberCoroutineScope()
+    var returning by remember { mutableStateOf(false) }
+    val returnToSources: () -> Unit = {
+        if (!returning) {
+            returning = true
+            scope.launch {
+                viewModel.awaitStreamPreferenceUpdates()
+                onBackPress()
+            }
+        }
+    }
+    BackHandler(onBack = returnToSources)
+    Box(
+        modifier = Modifier.fillMaxSize().background(NuvioTheme.colors.Background)
+            .padding(NuvioTheme.spacing.xxxl)
+    ) {
+        DebridSettingsContent(viewModel = viewModel, initialFocusRequester = focusRequester,
+            showStreamFiltersOnly = true, onAcceptedStreamPickerBack = returnToSources)
+    }
+}
 
 @Composable
 fun DebridSettingsContent(
     viewModel: DebridSettingsViewModel = hiltViewModel(),
     initialFocusRequester: FocusRequester? = null,
-    showAdvancedOptions: Boolean = true
+    showAdvancedOptions: Boolean = true,
+    showStreamFiltersOnly: Boolean = false,
+    onAcceptedStreamPickerBack: (() -> Unit)? = null
 ) {
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
     var activeApiKeyDialog by remember { mutableStateOf<String?>(null) }
     var activeDeviceAuthDialog by remember { mutableStateOf<String?>(null) }
     var activeStreamPicker by remember { mutableStateOf<DebridStreamPicker?>(null) }
+    var streamPickerRequestId by remember { mutableStateOf(0L) }
+    var acceptedStreamPickerRequestId by remember { mutableStateOf<Long?>(null) }
     var showResolverPicker by remember { mutableStateOf(false) }
     var showPrepareCountDialog by remember { mutableStateOf(false) }
+    var streamFiltersFocusRequested by rememberSaveable { mutableStateOf(false) }
     val context = LocalContext.current
     val activeResolverProvider = uiState.activeResolverProvider
+
+    fun openStreamPicker(picker: DebridStreamPicker) {
+        streamPickerRequestId += 1L
+        acceptedStreamPickerRequestId = null
+        activeStreamPicker = picker
+    }
+    fun saveStreamPreferences(preferences: DebridStreamPreferences) {
+        viewModel.setStreamPreferences(preferences)
+        acceptedStreamPickerRequestId = streamPickerRequestId
+        activeStreamPicker = null
+    }
+    val dismissingPickerRequestId = streamPickerRequestId
+    val dismissStreamPicker: () -> Unit = {
+        if (dismissingPickerRequestId == streamPickerRequestId) {
+            val accepted = activeStreamPicker == null && acceptedStreamPickerRequestId == dismissingPickerRequestId
+            acceptedStreamPickerRequestId = null
+            activeStreamPicker = null
+            if (accepted) {
+                // The outgoing native dialog can receive Back before its window is removed.
+                onAcceptedStreamPickerBack?.invoke()
+            }
+            if (showStreamFiltersOnly && BuildConfig.IS_DEBUG_BUILD) {
+                android.util.Log.d("StreamFilterSettings", "Picker dismissed; accepted=$accepted")
+            }
+        }
+    }
 
     LaunchedEffect(uiState.serverError) {
         val error = uiState.serverError ?: return@LaunchedEffect
         Toast.makeText(context, error, Toast.LENGTH_SHORT).show()
     }
 
+    if (showStreamFiltersOnly && !uiState.isLoaded) {
+        Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) { LoadingIndicator() }
+        return
+    }
+
     Column(
         verticalArrangement = Arrangement.spacedBy(14.dp)
     ) {
         SettingsDetailHeader(
-            title = stringResource(if (showAdvancedOptions) R.string.settings_menu_debrid_preferences else R.string.settings_menu_debrid_services),
-            subtitle = stringResource(R.string.debrid_subtitle)
+            title = stringResource(if (showStreamFiltersOnly) R.string.debrid_section_filters
+                else if (showAdvancedOptions) R.string.settings_menu_debrid_preferences else R.string.settings_menu_debrid_services),
+            subtitle = stringResource(if (showStreamFiltersOnly) R.string.stream_filters_return_hint else R.string.debrid_subtitle)
         )
 
         SettingsGroupCard(
@@ -132,167 +202,177 @@ fun DebridSettingsContent(
                     contentPadding = PaddingValues(bottom = NuvioTheme.spacing.sm),
                     verticalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
-                    item(key = "debrid_account_section") {
-                        SettingsSectionLabel(text = stringResource(R.string.debrid_section_account))
-                    }
-
-                    DebridProviders.visible().forEachIndexed { providerIndex, provider ->
-                        // A viewer's personal API key remains usable before Syclop has an OAuth app registration.
-                        val useDeviceAuth = provider.authMethod == DebridProviderAuthMethod.DeviceCode &&
-                            (provider.id != DebridProviders.PREMIUMIZE_ID || BuildConfig.PREMIUMIZE_CLIENT_ID.isNotBlank())
-                        item(key = "debrid_${provider.id}_api_key") {
-                            SettingsActionRow(
-                                title = provider.displayName,
-                                subtitle = if (useDeviceAuth) {
-                                    stringResource(R.string.debrid_provider_device_description, provider.displayName)
-                                } else {
-                                    stringResource(R.string.debrid_provider_description, provider.displayName)
-                                },
-                                value = providerCredentialStatus(
-                                    provider = provider,
-                                    credential = uiState.apiKeyFor(provider.id),
-                                    notSetLabel = stringResource(R.string.debrid_not_set),
-                                    connectedLabel = stringResource(R.string.first_watch_saved)
-                                ),
-                                onClick = {
-                                    if (useDeviceAuth) activeDeviceAuthDialog = provider.id
-                                    else activeApiKeyDialog = provider.id
-                                },
-                                modifier = if (
-                                    initialFocusRequester != null &&
-                                    providerIndex == 0
-                                ) {
-                                    Modifier.focusRequester(initialFocusRequester)
-                                } else {
-                                    Modifier
-                                },
-                                enabled = true
-                            )
-                        }
-                    }
-
-                    if (showAdvancedOptions) item(key = "debrid_notice") {
-                        DebridInfoText(text = stringResource(R.string.debrid_experimental_notice))
-                    }
-
-                    item(key = "debrid_cloud_library") {
-                        SettingsToggleRow(
-                            title = stringResource(R.string.debrid_cloud_library),
-                            subtitle = stringResource(R.string.debrid_cloud_library_description),
-                            checked = uiState.canUseCloudLibrary,
-                            onToggle = { viewModel.setCloudLibraryEnabled(!uiState.cloudLibraryEnabled) },
-                            modifier = Modifier.padding(top = NuvioTheme.spacing.xxs),
-                            enabled = uiState.hasCloudLibraryProvider
-                        )
-                    }
-
-                    if (showAdvancedOptions) item(key = "debrid_cloud_delete_after_playback") {
-                        SettingsToggleRow(
-                            title = stringResource(R.string.debrid_cloud_delete_after_playback),
-                            subtitle = stringResource(R.string.debrid_cloud_delete_after_playback_description),
-                            checked = uiState.cloudDeleteAfterPlayback,
-                            onToggle = { viewModel.setCloudDeleteAfterPlayback(!uiState.cloudDeleteAfterPlayback) },
-                            enabled = uiState.hasCloudLibraryProvider || uiState.cloudDeleteAfterPlayback,
-                            expandSubtitleOnFocus = true
-                        )
-                    }
-
-                    if (showAdvancedOptions) item(key = "debrid_enabled") {
-                        DebridInfoText(text = stringResource(R.string.debrid_enable_subtitle))
-                    }
-
-                    if (showAdvancedOptions && uiState.canResolvePlayableLinks && uiState.resolverProviders.size > 1 && activeResolverProvider != null) {
-                        item(key = "debrid_resolve_with") {
-                            SettingsActionRow(
-                                title = stringResource(R.string.debrid_resolve_with),
-                                subtitle = stringResource(R.string.debrid_resolve_with_description),
-                                value = activeResolverProvider.displayName,
-                                onClick = { showResolverPicker = true },
-                                enabled = true
-                            )
-                        }
-                    }
-
-                    if (showAdvancedOptions && !uiState.hasResolverProvider) {
-                        item(key = "debrid_add_key_first") {
-                            DebridInfoText(text = stringResource(R.string.debrid_add_key_first))
-                        }
-                    }
-
-                    if (showAdvancedOptions && uiState.canResolvePlayableLinks) {
-                        item(key = "debrid_instant_section") {
-                            SettingsSectionLabel(text = stringResource(R.string.debrid_section_instant_playback))
+                    if (!showStreamFiltersOnly) {
+                        item(key = "debrid_account_section") {
+                            SettingsSectionLabel(text = stringResource(R.string.debrid_section_account))
                         }
 
-                        item(key = "syclop_debrid_fallback") {
-                            SettingsToggleRow(
-                                title = stringResource(R.string.syclop_debrid_fallback_title),
-                                subtitle = stringResource(R.string.syclop_debrid_fallback_description),
-                                checked = uiState.connectedServiceFallbackEnabled,
-                                onToggle = { viewModel.setConnectedServiceFallbackEnabled(!uiState.connectedServiceFallbackEnabled) },
-                                enabled = true
-                            )
-                        }
-
-                        item(key = "debrid_prepare_links") {
-                            val prepareEnabled = uiState.instantPlaybackPreparationLimit > 0
-                            SettingsToggleRow(
-                                title = stringResource(R.string.debrid_prepare_instant_playback),
-                                subtitle = stringResource(R.string.debrid_prepare_instant_playback_description),
-                                checked = prepareEnabled,
-                                onToggle = { viewModel.setInstantPlaybackPreparationEnabled(!prepareEnabled) },
-                                enabled = true
-                            )
-                        }
-
-                        if (uiState.instantPlaybackPreparationLimit > 0) {
-                            item(key = "debrid_prepare_count") {
+                        DebridProviders.visible().forEachIndexed { providerIndex, provider ->
+                            // A viewer's personal API key remains usable before Syclop has an OAuth app registration.
+                            val useDeviceAuth = provider.authMethod == DebridProviderAuthMethod.DeviceCode &&
+                                (provider.id != DebridProviders.PREMIUMIZE_ID || BuildConfig.PREMIUMIZE_CLIENT_ID.isNotBlank())
+                            item(key = "debrid_${provider.id}_api_key") {
                                 SettingsActionRow(
-                                    title = stringResource(R.string.debrid_prepare_stream_count),
-                                    subtitle = null,
-                                    value = prepareCountLabel(uiState.instantPlaybackPreparationLimit),
-                                    onClick = { showPrepareCountDialog = true },
+                                    title = provider.displayName,
+                                    subtitle = if (useDeviceAuth) {
+                                        stringResource(R.string.debrid_provider_device_description, provider.displayName)
+                                    } else {
+                                        stringResource(R.string.debrid_provider_description, provider.displayName)
+                                    },
+                                    value = providerCredentialStatus(
+                                        provider = provider,
+                                        credential = uiState.apiKeyFor(provider.id),
+                                        notSetLabel = stringResource(R.string.debrid_not_set),
+                                        connectedLabel = stringResource(R.string.first_watch_saved)
+                                    ),
+                                    onClick = {
+                                        if (useDeviceAuth) activeDeviceAuthDialog = provider.id
+                                        else activeApiKeyDialog = provider.id
+                                    },
+                                    modifier = if (
+                                        initialFocusRequester != null &&
+                                        providerIndex == 0
+                                    ) {
+                                        Modifier.focusRequester(initialFocusRequester)
+                                    } else {
+                                        Modifier
+                                    },
                                     enabled = true
                                 )
                             }
                         }
-                    }
 
-                    if (showAdvancedOptions) item(key = "debrid_formatting_section") {
-                        SettingsSectionLabel(text = stringResource(R.string.debrid_section_formatting))
-                    }
+                        if (showAdvancedOptions) item(key = "debrid_notice") {
+                            DebridInfoText(text = stringResource(R.string.debrid_experimental_notice))
+                        }
 
-                    if (showAdvancedOptions) item(key = "debrid_formatter") {
-                        SettingsActionRow(
-                            title = stringResource(R.string.debrid_formatter_title),
-                            subtitle = stringResource(R.string.debrid_formatter_subtitle),
-                            value = stringResource(R.string.debrid_formatter_configure),
-                            onClick = { viewModel.startFormatterQrMode() },
-                            enabled = uiState.enabled
-                        )
-                    }
+                        item(key = "debrid_cloud_library") {
+                            SettingsToggleRow(
+                                title = stringResource(R.string.debrid_cloud_library),
+                                subtitle = stringResource(R.string.debrid_cloud_library_description),
+                                checked = uiState.canUseCloudLibrary,
+                                onToggle = { viewModel.setCloudLibraryEnabled(!uiState.cloudLibraryEnabled) },
+                                modifier = Modifier.padding(top = NuvioTheme.spacing.xxs),
+                                enabled = uiState.hasCloudLibraryProvider
+                            )
+                        }
 
-                    if (showAdvancedOptions) item(key = "debrid_formatter_reset") {
-                        SettingsActionRow(
-                            title = stringResource(R.string.debrid_formatter_reset_title),
-                            subtitle = stringResource(R.string.debrid_formatter_reset_subtitle),
-                            value = stringResource(R.string.layout_reset_default),
-                            onClick = { viewModel.resetFormatterTemplates() },
-                            enabled = uiState.enabled
-                        )
-                    }
+                        if (showAdvancedOptions) item(key = "debrid_cloud_delete_after_playback") {
+                            SettingsToggleRow(
+                                title = stringResource(R.string.debrid_cloud_delete_after_playback),
+                                subtitle = stringResource(R.string.debrid_cloud_delete_after_playback_description),
+                                checked = uiState.cloudDeleteAfterPlayback,
+                                onToggle = { viewModel.setCloudDeleteAfterPlayback(!uiState.cloudDeleteAfterPlayback) },
+                                enabled = uiState.hasCloudLibraryProvider || uiState.cloudDeleteAfterPlayback,
+                                expandSubtitleOnFocus = true
+                            )
+                        }
 
-                    if (showAdvancedOptions && uiState.canResolvePlayableLinks) {
-                        item(key = "debrid_filters_section") {
+                        if (showAdvancedOptions) item(key = "debrid_enabled") {
+                            DebridInfoText(text = stringResource(R.string.debrid_enable_subtitle))
+                        }
+
+                        if (showAdvancedOptions && uiState.canResolvePlayableLinks && uiState.resolverProviders.size > 1 && activeResolverProvider != null) {
+                            item(key = "debrid_resolve_with") {
+                                SettingsActionRow(
+                                    title = stringResource(R.string.debrid_resolve_with),
+                                    subtitle = stringResource(R.string.debrid_resolve_with_description),
+                                    value = activeResolverProvider.displayName,
+                                    onClick = { showResolverPicker = true },
+                                    enabled = true
+                                )
+                            }
+                        }
+
+                        if (showAdvancedOptions && !uiState.hasResolverProvider) {
+                            item(key = "debrid_add_key_first") {
+                                DebridInfoText(text = stringResource(R.string.debrid_add_key_first))
+                            }
+                        }
+
+                        if (showAdvancedOptions && uiState.canResolvePlayableLinks) {
+                            item(key = "debrid_instant_section") {
+                                SettingsSectionLabel(text = stringResource(R.string.debrid_section_instant_playback))
+                            }
+
+                            item(key = "syclop_debrid_fallback") {
+                                SettingsToggleRow(
+                                    title = stringResource(R.string.syclop_debrid_fallback_title),
+                                    subtitle = stringResource(R.string.syclop_debrid_fallback_description),
+                                    checked = uiState.connectedServiceFallbackEnabled,
+                                    onToggle = { viewModel.setConnectedServiceFallbackEnabled(!uiState.connectedServiceFallbackEnabled) },
+                                    enabled = true
+                                )
+                            }
+
+                            item(key = "debrid_prepare_links") {
+                                val prepareEnabled = uiState.instantPlaybackPreparationLimit > 0
+                                SettingsToggleRow(
+                                    title = stringResource(R.string.debrid_prepare_instant_playback),
+                                    subtitle = stringResource(R.string.debrid_prepare_instant_playback_description),
+                                    checked = prepareEnabled,
+                                    onToggle = { viewModel.setInstantPlaybackPreparationEnabled(!prepareEnabled) },
+                                    enabled = true
+                                )
+                            }
+
+                            if (uiState.instantPlaybackPreparationLimit > 0) {
+                                item(key = "debrid_prepare_count") {
+                                    SettingsActionRow(
+                                        title = stringResource(R.string.debrid_prepare_stream_count),
+                                        subtitle = null,
+                                        value = prepareCountLabel(uiState.instantPlaybackPreparationLimit),
+                                        onClick = { showPrepareCountDialog = true },
+                                        enabled = true
+                                    )
+                                }
+                            }
+                        }
+
+                        if (showAdvancedOptions) item(key = "debrid_formatting_section") {
+                            SettingsSectionLabel(text = stringResource(R.string.debrid_section_formatting))
+                        }
+
+                        if (showAdvancedOptions) item(key = "debrid_formatter") {
+                            SettingsActionRow(
+                                title = stringResource(R.string.debrid_formatter_title),
+                                subtitle = stringResource(R.string.debrid_formatter_subtitle),
+                                value = stringResource(R.string.debrid_formatter_configure),
+                                onClick = { viewModel.startFormatterQrMode() },
+                                enabled = uiState.enabled
+                            )
+                        }
+
+                        if (showAdvancedOptions) item(key = "debrid_formatter_reset") {
+                            SettingsActionRow(
+                                title = stringResource(R.string.debrid_formatter_reset_title),
+                                subtitle = stringResource(R.string.debrid_formatter_reset_subtitle),
+                                value = stringResource(R.string.layout_reset_default),
+                                onClick = { viewModel.resetFormatterTemplates() },
+                                enabled = uiState.enabled
+                            )
+                        }
+
+                    }
+                    if (showAdvancedOptions && (uiState.canResolvePlayableLinks || showStreamFiltersOnly)) {
+                        if (!showStreamFiltersOnly) item(key = "debrid_filters_section") {
                             SettingsSectionLabel(text = stringResource(R.string.debrid_section_filters))
                         }
 
                         item(key = "debrid_max_results") {
+                            if (showStreamFiltersOnly && !streamFiltersFocusRequested && initialFocusRequester != null) {
+                                LaunchedEffect(initialFocusRequester) {
+                                    withFrameNanos { }
+                                    streamFiltersFocusRequested = initialFocusRequester.requestFocus()
+                                }
+                            }
                             SettingsActionRow(
                                 title = stringResource(R.string.debrid_stream_max_results_title),
                                 subtitle = stringResource(R.string.debrid_stream_max_results_subtitle),
                                 value = streamMaxResultsLabel(uiState.streamPreferences.maxResults),
-                                onClick = { activeStreamPicker = DebridStreamPicker.MAX_RESULTS },
+                                onClick = { openStreamPicker(DebridStreamPicker.MAX_RESULTS) },
+                                modifier = if (showStreamFiltersOnly && initialFocusRequester != null)
+                                    Modifier.focusRequester(initialFocusRequester) else Modifier,
                                 enabled = true
                             )
                         }
@@ -302,7 +382,7 @@ fun DebridSettingsContent(
                                 title = stringResource(R.string.debrid_stream_sort_title),
                                 subtitle = stringResource(R.string.debrid_stream_sort_subtitle),
                                 value = sortProfileLabel(uiState.streamPreferences.sortCriteria),
-                                onClick = { activeStreamPicker = DebridStreamPicker.SORT_MODE },
+                                onClick = { openStreamPicker(DebridStreamPicker.SORT_MODE) },
                                 enabled = true
                             )
                         }
@@ -312,7 +392,7 @@ fun DebridSettingsContent(
                                 title = stringResource(R.string.debrid_stream_per_resolution_limit_title),
                                 subtitle = stringResource(R.string.debrid_stream_per_resolution_limit_subtitle),
                                 value = streamMaxResultsLabel(uiState.streamPreferences.maxPerResolution),
-                                onClick = { activeStreamPicker = DebridStreamPicker.MAX_PER_RESOLUTION },
+                                onClick = { openStreamPicker(DebridStreamPicker.MAX_PER_RESOLUTION) },
                                 enabled = true
                             )
                         }
@@ -322,7 +402,7 @@ fun DebridSettingsContent(
                                 title = stringResource(R.string.debrid_stream_per_quality_limit_title),
                                 subtitle = stringResource(R.string.debrid_stream_per_quality_limit_subtitle),
                                 value = streamMaxResultsLabel(uiState.streamPreferences.maxPerQuality),
-                                onClick = { activeStreamPicker = DebridStreamPicker.MAX_PER_QUALITY },
+                                onClick = { openStreamPicker(DebridStreamPicker.MAX_PER_QUALITY) },
                                 enabled = true
                             )
                         }
@@ -332,7 +412,7 @@ fun DebridSettingsContent(
                                 title = stringResource(R.string.debrid_stream_size_range_title),
                                 subtitle = stringResource(R.string.debrid_stream_size_range_subtitle),
                                 value = sizeRangeLabel(uiState.streamPreferences, context),
-                                onClick = { activeStreamPicker = DebridStreamPicker.SIZE_RANGE },
+                                onClick = { openStreamPicker(DebridStreamPicker.SIZE_RANGE) },
                                 enabled = true
                             )
                         }
@@ -343,7 +423,7 @@ fun DebridSettingsContent(
                                     title = title,
                                     subtitle = subtitle,
                                     value = value,
-                                    onClick = { activeStreamPicker = picker },
+                                    onClick = { openStreamPicker(picker) },
                                     enabled = true
                                 )
                             }
@@ -409,42 +489,37 @@ fun DebridSettingsContent(
         DebridStreamPicker.MAX_RESULTS -> DebridMaxResultsDialog(
             selectedValue = uiState.streamPreferences.maxResults,
             onSelected = { value ->
-                viewModel.setStreamPreferences(uiState.streamPreferences.copy(maxResults = value))
-                activeStreamPicker = null
+                saveStreamPreferences(uiState.streamPreferences.copy(maxResults = value))
             },
-            onDismiss = { activeStreamPicker = null }
+            onDismiss = dismissStreamPicker
         )
         DebridStreamPicker.MAX_PER_RESOLUTION -> DebridMaxResultsDialog(
             selectedValue = uiState.streamPreferences.maxPerResolution,
             onSelected = { value ->
-                viewModel.setStreamPreferences(uiState.streamPreferences.copy(maxPerResolution = value))
-                activeStreamPicker = null
+                saveStreamPreferences(uiState.streamPreferences.copy(maxPerResolution = value))
             },
-            onDismiss = { activeStreamPicker = null }
+            onDismiss = dismissStreamPicker
         )
         DebridStreamPicker.MAX_PER_QUALITY -> DebridMaxResultsDialog(
             selectedValue = uiState.streamPreferences.maxPerQuality,
             onSelected = { value ->
-                viewModel.setStreamPreferences(uiState.streamPreferences.copy(maxPerQuality = value))
-                activeStreamPicker = null
+                saveStreamPreferences(uiState.streamPreferences.copy(maxPerQuality = value))
             },
-            onDismiss = { activeStreamPicker = null }
+            onDismiss = dismissStreamPicker
         )
         DebridStreamPicker.SORT_MODE -> DebridSortModeDialog(
             selectedValue = sortProfileFor(uiState.streamPreferences.sortCriteria),
             onSelected = { value ->
-                viewModel.setStreamPreferences(uiState.streamPreferences.copy(sortCriteria = sortCriteriaForProfile(value, uiState.streamPreferences.sortCriteria)))
-                activeStreamPicker = null
+                saveStreamPreferences(uiState.streamPreferences.copy(sortCriteria = sortCriteriaForProfile(value, uiState.streamPreferences.sortCriteria)))
             },
-            onDismiss = { activeStreamPicker = null }
+            onDismiss = dismissStreamPicker
         )
         DebridStreamPicker.SIZE_RANGE -> DebridSizeRangeDialog(
             selectedValue = uiState.streamPreferences.sizeMinGb to uiState.streamPreferences.sizeMaxGb,
             onSelected = { value ->
-                viewModel.setStreamPreferences(uiState.streamPreferences.copy(sizeMinGb = value.first, sizeMaxGb = value.second))
-                activeStreamPicker = null
+                saveStreamPreferences(uiState.streamPreferences.copy(sizeMinGb = value.first, sizeMaxGb = value.second))
             },
-            onDismiss = { activeStreamPicker = null }
+            onDismiss = dismissStreamPicker
         )
         DebridStreamPicker.PREFERRED_RESOLUTIONS -> DebridMultiChoiceDialog(
             title = stringResource(R.string.debrid_stream_resolutions_preferred),
@@ -452,10 +527,9 @@ fun DebridSettingsContent(
             values = DebridStreamResolution.defaultOrder,
             label = { it.label },
             onSelected = { value ->
-                viewModel.setStreamPreferences(uiState.streamPreferences.copy(preferredResolutions = value.ifEmpty { DebridStreamResolution.defaultOrder }))
-                activeStreamPicker = null
+                saveStreamPreferences(uiState.streamPreferences.copy(preferredResolutions = value.ifEmpty { DebridStreamResolution.defaultOrder }))
             },
-            onDismiss = { activeStreamPicker = null }
+            onDismiss = dismissStreamPicker
         )
         DebridStreamPicker.REQUIRED_RESOLUTIONS -> DebridMultiChoiceDialog(
             title = stringResource(R.string.debrid_stream_resolutions_required),
@@ -463,10 +537,9 @@ fun DebridSettingsContent(
             values = DebridStreamResolution.defaultOrder,
             label = { it.label },
             onSelected = { value ->
-                viewModel.setStreamPreferences(uiState.streamPreferences.copy(requiredResolutions = value))
-                activeStreamPicker = null
+                saveStreamPreferences(uiState.streamPreferences.copy(requiredResolutions = value))
             },
-            onDismiss = { activeStreamPicker = null }
+            onDismiss = dismissStreamPicker
         )
         DebridStreamPicker.EXCLUDED_RESOLUTIONS -> DebridMultiChoiceDialog(
             title = stringResource(R.string.debrid_stream_resolutions_excluded),
@@ -474,10 +547,9 @@ fun DebridSettingsContent(
             values = DebridStreamResolution.defaultOrder,
             label = { it.label },
             onSelected = { value ->
-                viewModel.setStreamPreferences(uiState.streamPreferences.copy(excludedResolutions = value))
-                activeStreamPicker = null
+                saveStreamPreferences(uiState.streamPreferences.copy(excludedResolutions = value))
             },
-            onDismiss = { activeStreamPicker = null }
+            onDismiss = dismissStreamPicker
         )
         DebridStreamPicker.PREFERRED_QUALITIES -> DebridMultiChoiceDialog(
             title = stringResource(R.string.debrid_stream_qualities_preferred),
@@ -485,10 +557,9 @@ fun DebridSettingsContent(
             values = DebridStreamQuality.defaultOrder,
             label = { it.label },
             onSelected = { value ->
-                viewModel.setStreamPreferences(uiState.streamPreferences.copy(preferredQualities = value.ifEmpty { DebridStreamQuality.defaultOrder }))
-                activeStreamPicker = null
+                saveStreamPreferences(uiState.streamPreferences.copy(preferredQualities = value.ifEmpty { DebridStreamQuality.defaultOrder }))
             },
-            onDismiss = { activeStreamPicker = null }
+            onDismiss = dismissStreamPicker
         )
         DebridStreamPicker.REQUIRED_QUALITIES -> DebridMultiChoiceDialog(
             title = stringResource(R.string.debrid_stream_qualities_required),
@@ -496,10 +567,9 @@ fun DebridSettingsContent(
             values = DebridStreamQuality.defaultOrder,
             label = { it.label },
             onSelected = { value ->
-                viewModel.setStreamPreferences(uiState.streamPreferences.copy(requiredQualities = value))
-                activeStreamPicker = null
+                saveStreamPreferences(uiState.streamPreferences.copy(requiredQualities = value))
             },
-            onDismiss = { activeStreamPicker = null }
+            onDismiss = dismissStreamPicker
         )
         DebridStreamPicker.EXCLUDED_QUALITIES -> DebridMultiChoiceDialog(
             title = stringResource(R.string.debrid_stream_qualities_excluded),
@@ -507,10 +577,9 @@ fun DebridSettingsContent(
             values = DebridStreamQuality.defaultOrder,
             label = { it.label },
             onSelected = { value ->
-                viewModel.setStreamPreferences(uiState.streamPreferences.copy(excludedQualities = value))
-                activeStreamPicker = null
+                saveStreamPreferences(uiState.streamPreferences.copy(excludedQualities = value))
             },
-            onDismiss = { activeStreamPicker = null }
+            onDismiss = dismissStreamPicker
         )
         DebridStreamPicker.PREFERRED_VISUAL_TAGS -> DebridMultiChoiceDialog(
             title = stringResource(R.string.debrid_stream_visual_tags_preferred),
@@ -518,10 +587,9 @@ fun DebridSettingsContent(
             values = DebridStreamVisualTag.defaultOrder,
             label = { it.label },
             onSelected = { value ->
-                viewModel.setStreamPreferences(uiState.streamPreferences.copy(preferredVisualTags = value.ifEmpty { DebridStreamVisualTag.defaultOrder }))
-                activeStreamPicker = null
+                saveStreamPreferences(uiState.streamPreferences.copy(preferredVisualTags = value.ifEmpty { DebridStreamVisualTag.defaultOrder }))
             },
-            onDismiss = { activeStreamPicker = null }
+            onDismiss = dismissStreamPicker
         )
         DebridStreamPicker.REQUIRED_VISUAL_TAGS -> DebridMultiChoiceDialog(
             title = stringResource(R.string.debrid_stream_visual_tags_required),
@@ -529,10 +597,9 @@ fun DebridSettingsContent(
             values = DebridStreamVisualTag.defaultOrder,
             label = { it.label },
             onSelected = { value ->
-                viewModel.setStreamPreferences(uiState.streamPreferences.copy(requiredVisualTags = value))
-                activeStreamPicker = null
+                saveStreamPreferences(uiState.streamPreferences.copy(requiredVisualTags = value))
             },
-            onDismiss = { activeStreamPicker = null }
+            onDismiss = dismissStreamPicker
         )
         DebridStreamPicker.EXCLUDED_VISUAL_TAGS -> DebridMultiChoiceDialog(
             title = stringResource(R.string.debrid_stream_visual_tags_excluded),
@@ -540,10 +607,9 @@ fun DebridSettingsContent(
             values = DebridStreamVisualTag.defaultOrder,
             label = { it.label },
             onSelected = { value ->
-                viewModel.setStreamPreferences(uiState.streamPreferences.copy(excludedVisualTags = value))
-                activeStreamPicker = null
+                saveStreamPreferences(uiState.streamPreferences.copy(excludedVisualTags = value))
             },
-            onDismiss = { activeStreamPicker = null }
+            onDismiss = dismissStreamPicker
         )
         DebridStreamPicker.PREFERRED_AUDIO_TAGS -> DebridMultiChoiceDialog(
             title = stringResource(R.string.debrid_stream_audio_tags_preferred),
@@ -551,10 +617,9 @@ fun DebridSettingsContent(
             values = DebridStreamAudioTag.defaultOrder,
             label = { it.label },
             onSelected = { value ->
-                viewModel.setStreamPreferences(uiState.streamPreferences.copy(preferredAudioTags = value.ifEmpty { DebridStreamAudioTag.defaultOrder }))
-                activeStreamPicker = null
+                saveStreamPreferences(uiState.streamPreferences.copy(preferredAudioTags = value.ifEmpty { DebridStreamAudioTag.defaultOrder }))
             },
-            onDismiss = { activeStreamPicker = null }
+            onDismiss = dismissStreamPicker
         )
         DebridStreamPicker.REQUIRED_AUDIO_TAGS -> DebridMultiChoiceDialog(
             title = stringResource(R.string.debrid_stream_audio_tags_required),
@@ -562,10 +627,9 @@ fun DebridSettingsContent(
             values = DebridStreamAudioTag.defaultOrder,
             label = { it.label },
             onSelected = { value ->
-                viewModel.setStreamPreferences(uiState.streamPreferences.copy(requiredAudioTags = value))
-                activeStreamPicker = null
+                saveStreamPreferences(uiState.streamPreferences.copy(requiredAudioTags = value))
             },
-            onDismiss = { activeStreamPicker = null }
+            onDismiss = dismissStreamPicker
         )
         DebridStreamPicker.EXCLUDED_AUDIO_TAGS -> DebridMultiChoiceDialog(
             title = stringResource(R.string.debrid_stream_audio_tags_excluded),
@@ -573,10 +637,9 @@ fun DebridSettingsContent(
             values = DebridStreamAudioTag.defaultOrder,
             label = { it.label },
             onSelected = { value ->
-                viewModel.setStreamPreferences(uiState.streamPreferences.copy(excludedAudioTags = value))
-                activeStreamPicker = null
+                saveStreamPreferences(uiState.streamPreferences.copy(excludedAudioTags = value))
             },
-            onDismiss = { activeStreamPicker = null }
+            onDismiss = dismissStreamPicker
         )
         DebridStreamPicker.PREFERRED_AUDIO_CHANNELS -> DebridMultiChoiceDialog(
             title = stringResource(R.string.debrid_stream_channels_preferred),
@@ -584,10 +647,9 @@ fun DebridSettingsContent(
             values = DebridStreamAudioChannel.defaultOrder,
             label = { it.label },
             onSelected = { value ->
-                viewModel.setStreamPreferences(uiState.streamPreferences.copy(preferredAudioChannels = value.ifEmpty { DebridStreamAudioChannel.defaultOrder }))
-                activeStreamPicker = null
+                saveStreamPreferences(uiState.streamPreferences.copy(preferredAudioChannels = value.ifEmpty { DebridStreamAudioChannel.defaultOrder }))
             },
-            onDismiss = { activeStreamPicker = null }
+            onDismiss = dismissStreamPicker
         )
         DebridStreamPicker.REQUIRED_AUDIO_CHANNELS -> DebridMultiChoiceDialog(
             title = stringResource(R.string.debrid_stream_channels_required),
@@ -595,10 +657,9 @@ fun DebridSettingsContent(
             values = DebridStreamAudioChannel.defaultOrder,
             label = { it.label },
             onSelected = { value ->
-                viewModel.setStreamPreferences(uiState.streamPreferences.copy(requiredAudioChannels = value))
-                activeStreamPicker = null
+                saveStreamPreferences(uiState.streamPreferences.copy(requiredAudioChannels = value))
             },
-            onDismiss = { activeStreamPicker = null }
+            onDismiss = dismissStreamPicker
         )
         DebridStreamPicker.EXCLUDED_AUDIO_CHANNELS -> DebridMultiChoiceDialog(
             title = stringResource(R.string.debrid_stream_channels_excluded),
@@ -606,10 +667,9 @@ fun DebridSettingsContent(
             values = DebridStreamAudioChannel.defaultOrder,
             label = { it.label },
             onSelected = { value ->
-                viewModel.setStreamPreferences(uiState.streamPreferences.copy(excludedAudioChannels = value))
-                activeStreamPicker = null
+                saveStreamPreferences(uiState.streamPreferences.copy(excludedAudioChannels = value))
             },
-            onDismiss = { activeStreamPicker = null }
+            onDismiss = dismissStreamPicker
         )
         DebridStreamPicker.PREFERRED_ENCODES -> DebridMultiChoiceDialog(
             title = stringResource(R.string.debrid_stream_encodes_preferred),
@@ -617,10 +677,9 @@ fun DebridSettingsContent(
             values = DebridStreamEncode.defaultOrder,
             label = { it.label },
             onSelected = { value ->
-                viewModel.setStreamPreferences(uiState.streamPreferences.copy(preferredEncodes = value.ifEmpty { DebridStreamEncode.defaultOrder }))
-                activeStreamPicker = null
+                saveStreamPreferences(uiState.streamPreferences.copy(preferredEncodes = value.ifEmpty { DebridStreamEncode.defaultOrder }))
             },
-            onDismiss = { activeStreamPicker = null }
+            onDismiss = dismissStreamPicker
         )
         DebridStreamPicker.REQUIRED_ENCODES -> DebridMultiChoiceDialog(
             title = stringResource(R.string.debrid_stream_encodes_required),
@@ -628,10 +687,9 @@ fun DebridSettingsContent(
             values = DebridStreamEncode.defaultOrder,
             label = { it.label },
             onSelected = { value ->
-                viewModel.setStreamPreferences(uiState.streamPreferences.copy(requiredEncodes = value))
-                activeStreamPicker = null
+                saveStreamPreferences(uiState.streamPreferences.copy(requiredEncodes = value))
             },
-            onDismiss = { activeStreamPicker = null }
+            onDismiss = dismissStreamPicker
         )
         DebridStreamPicker.EXCLUDED_ENCODES -> DebridMultiChoiceDialog(
             title = stringResource(R.string.debrid_stream_encodes_excluded),
@@ -639,10 +697,9 @@ fun DebridSettingsContent(
             values = DebridStreamEncode.defaultOrder,
             label = { it.label },
             onSelected = { value ->
-                viewModel.setStreamPreferences(uiState.streamPreferences.copy(excludedEncodes = value))
-                activeStreamPicker = null
+                saveStreamPreferences(uiState.streamPreferences.copy(excludedEncodes = value))
             },
-            onDismiss = { activeStreamPicker = null }
+            onDismiss = dismissStreamPicker
         )
         DebridStreamPicker.PREFERRED_LANGUAGES -> DebridMultiChoiceDialog(
             title = stringResource(R.string.debrid_stream_languages_preferred),
@@ -650,10 +707,9 @@ fun DebridSettingsContent(
             values = DebridStreamLanguage.entries,
             label = { it.label },
             onSelected = { value ->
-                viewModel.setStreamPreferences(uiState.streamPreferences.copy(preferredLanguages = value))
-                activeStreamPicker = null
+                saveStreamPreferences(uiState.streamPreferences.copy(preferredLanguages = value))
             },
-            onDismiss = { activeStreamPicker = null }
+            onDismiss = dismissStreamPicker
         )
         DebridStreamPicker.REQUIRED_LANGUAGES -> DebridMultiChoiceDialog(
             title = stringResource(R.string.debrid_stream_languages_required),
@@ -661,10 +717,9 @@ fun DebridSettingsContent(
             values = DebridStreamLanguage.entries,
             label = { it.label },
             onSelected = { value ->
-                viewModel.setStreamPreferences(uiState.streamPreferences.copy(requiredLanguages = value))
-                activeStreamPicker = null
+                saveStreamPreferences(uiState.streamPreferences.copy(requiredLanguages = value))
             },
-            onDismiss = { activeStreamPicker = null }
+            onDismiss = dismissStreamPicker
         )
         DebridStreamPicker.EXCLUDED_LANGUAGES -> DebridMultiChoiceDialog(
             title = stringResource(R.string.debrid_stream_languages_excluded),
@@ -672,28 +727,25 @@ fun DebridSettingsContent(
             values = DebridStreamLanguage.entries,
             label = { it.label },
             onSelected = { value ->
-                viewModel.setStreamPreferences(uiState.streamPreferences.copy(excludedLanguages = value))
-                activeStreamPicker = null
+                saveStreamPreferences(uiState.streamPreferences.copy(excludedLanguages = value))
             },
-            onDismiss = { activeStreamPicker = null }
+            onDismiss = dismissStreamPicker
         )
         DebridStreamPicker.REQUIRED_RELEASE_GROUPS -> DebridTextListDialog(
             title = stringResource(R.string.debrid_stream_release_groups_required),
             selectedValues = uiState.streamPreferences.requiredReleaseGroups,
             onSelected = { value ->
-                viewModel.setStreamPreferences(uiState.streamPreferences.copy(requiredReleaseGroups = value))
-                activeStreamPicker = null
+                saveStreamPreferences(uiState.streamPreferences.copy(requiredReleaseGroups = value))
             },
-            onDismiss = { activeStreamPicker = null }
+            onDismiss = dismissStreamPicker
         )
         DebridStreamPicker.EXCLUDED_RELEASE_GROUPS -> DebridTextListDialog(
             title = stringResource(R.string.debrid_stream_release_groups_excluded),
             selectedValues = uiState.streamPreferences.excludedReleaseGroups,
             onSelected = { value ->
-                viewModel.setStreamPreferences(uiState.streamPreferences.copy(excludedReleaseGroups = value))
-                activeStreamPicker = null
+                saveStreamPreferences(uiState.streamPreferences.copy(excludedReleaseGroups = value))
             },
-            onDismiss = { activeStreamPicker = null }
+            onDismiss = dismissStreamPicker
         )
         null -> Unit
     }

@@ -5,6 +5,8 @@ import androidx.lifecycle.SavedStateHandle
 import androidx.lifecycle.ViewModelStore
 import com.nuvio.tv.MainDispatcherRule
 import com.nuvio.tv.core.debrid.DebridStreamPresentation
+import com.nuvio.tv.core.debrid.DebridStreamFormatter
+import com.nuvio.tv.core.debrid.DebridStreamTemplateEngine
 import com.nuvio.tv.core.network.NetworkResult
 import com.nuvio.tv.core.party.PartyRepository
 import com.nuvio.tv.core.party.PartyUiState
@@ -20,6 +22,8 @@ import com.nuvio.tv.data.repository.StreamSearchRequestKey
 import com.nuvio.tv.data.repository.StreamSearchSessionCache
 import com.nuvio.tv.domain.model.AddonStreams
 import com.nuvio.tv.domain.model.DebridSettings
+import com.nuvio.tv.domain.model.DebridStreamPreferences
+import com.nuvio.tv.domain.model.DebridStreamVisualTag
 import com.nuvio.tv.domain.model.SourceSearchDiagnostics
 import com.nuvio.tv.domain.model.SourceSearchReason
 import com.nuvio.tv.domain.model.Stream
@@ -36,6 +40,8 @@ import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
@@ -91,6 +97,52 @@ class StreamSearchRetryViewModelTest {
         } finally { returning.close() }
     }
 
+    @Test fun `reviewed preferences restore sources for the same episode and selected addon without autoplay`() = runTest {
+        val settings = MutableStateFlow(DebridSettings(realDebridApiKey = "synthetic-rd",
+            streamPreferences = DebridStreamPreferences(excludedVisualTags = listOf(DebridStreamVisualTag.UNKNOWN))))
+        val presentation = DebridStreamPresentation(mockk(relaxed = true), mockk(relaxed = true),
+            DebridStreamFormatter(DebridStreamTemplateEngine()), nativeGrant = { false })
+        val candidate = Stream("Episode source", "Fixture.Show.S02E03.1080p.WEB-DL.mkv", null, null,
+            null, "a".repeat(40), null, null, null, "Fixture", null)
+        val requests = mutableListOf<String>()
+        val repository = mockk<StreamRepository>(relaxed = true) {
+            every { getStreamsFromAllAddons(any(), any(), any(), any(), any()) } answers {
+                requests += "${arg<String>(0)}|${arg<String>(1)}|${arg<Int?>(2)}|${arg<Int?>(3)}"
+                flowOf(NetworkResult.Success(presentation.apply(listOf(AddonStreams("Fixture", null, listOf(candidate))),
+                    settings.value, includeBadgeMatches = false, episodeRequest = true)))
+            }
+        }
+        val fixture = Fixture(repository, debridSettings = settings, presentationOverride = presentation,
+            arguments = mapOf("profileId" to "1", "videoId" to "fixture:2:3", "contentType" to "series",
+                "title" to "Fixture episode", "season" to "2", "episode" to "3", "manualSelection" to "false"))
+        try {
+            runCurrent()
+            assertTrue(fixture.vm.uiState.value.filteredStreams.isEmpty())
+            assertEquals(1, fixture.vm.uiState.value.addonStreams.single().hiddenByPreferencesCount)
+            fixture.vm.onEvent(StreamScreenEvent.OnAddonFilterSelected("Fixture"))
+            fixture.vm.onReviewFilters()
+            fixture.vm.onHostStopped()
+
+            settings.value = settings.value.copy(streamPreferences = DebridStreamPreferences())
+            runCurrent()
+            fixture.vm.onEvent(StreamScreenEvent.OnResume)
+            runCurrent()
+
+            val state = fixture.vm.uiState.value
+            assertEquals("Fixture episode", state.title)
+            assertEquals(2, state.season)
+            assertEquals(3, state.episode)
+            assertEquals("Fixture", state.selectedAddonFilter)
+            assertEquals(listOf("a".repeat(40)), state.filteredStreams.map { it.infoHash })
+            assertEquals(0, state.addonStreams.single().hiddenByPreferencesCount)
+            assertEquals(2, requests.size)
+            requests.forEach { assertEquals("series|fixture:2:3|2|3", it) }
+            assertNull(state.autoPlayStream)
+            assertNull(state.autoPlayPlaybackInfo)
+            assertFalse(state.showDirectAutoPlayOverlay)
+        } finally { fixture.close() }
+    }
+
     private fun repository(cache: StreamSearchSessionCache, results: () -> List<AddonStreams>): StreamRepository =
         mockk(relaxed = true) {
             every { getStreamsFromAllAddons(any(), any(), any(), any(), any()) } answers {
@@ -99,10 +151,16 @@ class StreamSearchRetryViewModelTest {
             }
         }
 
-    private class Fixture(repository: StreamRepository) {
+    private class Fixture(
+        repository: StreamRepository,
+        debridSettings: MutableStateFlow<DebridSettings> = MutableStateFlow(DebridSettings()),
+        presentationOverride: DebridStreamPresentation? = null,
+        arguments: Map<String, String> = mapOf("profileId" to "1", "videoId" to "fixture",
+            "contentType" to "movie", "title" to "Fixture", "manualSelection" to "true")
+    ) {
         private val context = mockk<Context>(relaxed = true)
         private val debridStore = mockk<DebridSettingsDataStore>(relaxed = true) {
-            every { settings } returns MutableStateFlow(DebridSettings())
+            every { settings } returns debridSettings
             every { activeProfileId } returns MutableStateFlow(1)
             every { activeProfileSelectionRevision } returns 1L
             every { activeCredentialRevision } returns 1L
@@ -120,6 +178,7 @@ class StreamSearchRetryViewModelTest {
         }
         private val watchProgress = mockk<WatchProgressRepository> {
             every { getProgress(any(), any()) } returns flowOf(null)
+            every { getEpisodeProgress(any(), any(), any(), any()) } returns flowOf(null)
         }
         private val addons = mockk<AddonRepository> {
             every { getInstalledAddons() } returns flowOf(emptyList())
@@ -131,7 +190,7 @@ class StreamSearchRetryViewModelTest {
             every { getMetaFromAllAddons(any(), any()) } returns flowOf(NetworkResult.Error("No metadata"))
         }
         private val serverStreams = mockk<ServerStreams>(relaxed = true)
-        private val presentation = mockk<DebridStreamPresentation> {
+        private val presentation = presentationOverride ?: mockk<DebridStreamPresentation> {
             every { rankAll(any(), any(), any(), any()) } answers { firstArg() }
         }
         val vm = StreamScreenViewModel(context, repository, addons, plugins, meta, playerStore,
@@ -140,8 +199,7 @@ class StreamSearchRetryViewModelTest {
             presentation, mockk(relaxed = true), mockk(relaxed = true), debridStore,
             mockk(relaxed = true), mockk(relaxed = true), mockk(relaxed = true), mockk(relaxed = true),
             mockk(relaxed = true), serverStreams, mockk(relaxed = true), party,
-            mockk(relaxed = true), SavedStateHandle(mapOf("profileId" to "1", "videoId" to "fixture",
-                "contentType" to "movie", "title" to "Fixture", "manualSelection" to "true")))
+            mockk(relaxed = true), SavedStateHandle(arguments))
         private val models = ViewModelStore().apply { put("fixture", vm) }
 
         fun close() {

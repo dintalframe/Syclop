@@ -116,7 +116,9 @@ class StreamScreenViewModel @Inject constructor(
     profileManager: com.nuvio.tv.core.profile.ProfileManager,
     savedStateHandle: SavedStateHandle
 ) : ViewModel() {
-    private var autoPlayHandledForSession = false
+    private val navigationState = savedStateHandle
+    private var autoPlayHandledForSession = savedStateHandle.get<Boolean>("streamFiltersManualSelection") == true
+    private var filterReviewPending = false
     private var directAutoPlayModeInitializedForSession = false
     private var directAutoPlayFlowEnabledForSession = false
     private var isTorrentStreamStarted = false
@@ -356,7 +358,7 @@ class StreamScreenViewModel @Inject constructor(
                     externalPlaybackTracker.updateAutoNextOverlayStatus(message, progress)
                 }
         }
-        if (manualSelection) {
+        if (manualSelection || autoPlayHandledForSession) {
             // Returning from a playback error: keep the user on stream selection.
             autoPlayHandledForSession = true
             directAutoPlayModeInitializedForSession = true
@@ -498,11 +500,21 @@ class StreamScreenViewModel @Inject constructor(
                 }
                 // Reattach to the repository-owned session if playback stopped
                 // this screen's collector before every source finished.
-                if (!streamLoadCompleted && streamLoadJob == null) {
+                if (filterReviewPending || (!streamLoadCompleted && streamLoadJob == null)) {
+                    filterReviewPending = false
                     loadStreams()
                 }
             }
         }
+    }
+
+    fun onReviewFilters() {
+        // Re-observe the same request on return: displayed rows no longer contain hidden candidates.
+        onEvent(StreamScreenEvent.OnAutoPlayConsumed)
+        navigationState["streamFiltersManualSelection"] = true
+        filterReviewPending = true
+        cancelStreamsLoad()
+        badgedAddonNames = emptySet()
     }
 
     fun cancelStreamsLoad() {
