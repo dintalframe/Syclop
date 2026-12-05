@@ -31,6 +31,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
@@ -46,6 +47,7 @@ import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
@@ -63,6 +65,7 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.LayoutCoordinates
 import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.disabled
 import androidx.compose.ui.semantics.semantics
@@ -99,6 +102,7 @@ import com.nuvio.tv.ui.screens.detail.requestFocusAfterFrames
 import com.nuvio.tv.ui.theme.NuvioComponents
 import com.nuvio.tv.ui.theme.NuvioRadii
 import com.nuvio.tv.ui.util.rememberRawSvgPainter
+import kotlinx.coroutines.flow.first
 
 internal val SettingsContainerRadius = NuvioComponents.tokens.settings.containerRadius
 internal val SettingsPillRadius = NuvioRadii.tokens.full
@@ -929,6 +933,32 @@ internal fun SettingsActionRow(
 }
 
 @Composable
+private fun SettingsPickerInitialFocus(
+    focusRequester: FocusRequester,
+    listState: LazyListState,
+    targetIndex: Int
+) {
+    val windowInfo = LocalWindowInfo.current
+    var initialFocusRequested by remember { mutableStateOf(false) }
+
+    LaunchedEffect(targetIndex) {
+        if (initialFocusRequested) return@LaunchedEffect
+        // The native dialog window may gain focus after its list is composed.
+        snapshotFlow {
+            windowInfo.isWindowFocused && listState.layoutInfo.totalItemsCount > targetIndex
+        }.first { it }
+        if (listState.layoutInfo.visibleItemsInfo.none { it.index == targetIndex }) {
+            listState.scrollToItem(targetIndex)
+        }
+        snapshotFlow {
+            windowInfo.isWindowFocused &&
+                listState.layoutInfo.visibleItemsInfo.any { it.index == targetIndex }
+        }.first { it }
+        initialFocusRequested = focusRequester.requestFocusAfterFrames(frames = 0)
+    }
+}
+
+@Composable
 internal fun <T> SettingsSingleChoiceDialog(
     title: String,
     options: List<SettingsPickerOption<T>>,
@@ -944,10 +974,6 @@ internal fun <T> SettingsSingleChoiceDialog(
         .let { if (it >= 0) it else 0 }
     val listState = rememberLazyListState(initialFirstVisibleItemIndex = focusedIndex)
 
-    LaunchedEffect(focusedIndex) {
-        focusRequester.requestFocusAfterFrames()
-    }
-
     NuvioDialog(
         onDismiss = onDismiss,
         title = title,
@@ -955,6 +981,7 @@ internal fun <T> SettingsSingleChoiceDialog(
         width = width,
         suppressFirstKeyUp = false
     ) {
+        SettingsPickerInitialFocus(focusRequester, listState, focusedIndex)
         Box(
             modifier = Modifier
                 .fillMaxWidth()
@@ -1047,10 +1074,6 @@ internal fun <T> SettingsMultiChoiceDialog(
         .let { if (it >= 0) it else 0 }
     val listState = rememberLazyListState(initialFirstVisibleItemIndex = firstSelectedIndex)
 
-    LaunchedEffect(firstSelectedIndex) {
-        focusRequester.requestFocusAfterFrames()
-    }
-
     NuvioDialog(
         onDismiss = onDismiss,
         title = title,
@@ -1058,6 +1081,7 @@ internal fun <T> SettingsMultiChoiceDialog(
         width = width,
         suppressFirstKeyUp = false
     ) {
+        SettingsPickerInitialFocus(focusRequester, listState, firstSelectedIndex)
         Column(
             modifier = Modifier
                 .fillMaxWidth()

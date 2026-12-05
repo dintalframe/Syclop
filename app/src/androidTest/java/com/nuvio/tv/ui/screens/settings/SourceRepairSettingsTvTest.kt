@@ -82,6 +82,7 @@ class SourceRepairSettingsTvTest {
             val maxResults = context.getString(R.string.debrid_stream_max_results_title)
             val allStreams = context.getString(R.string.debrid_stream_max_results_all)
             val fiveStreams = context.getString(R.string.debrid_stream_max_results_count, 5)
+            val tenStreams = context.getString(R.string.debrid_stream_max_results_count, 10)
             try {
                 runBlocking {
                     settings.setStreamPreferences(original.streamPreferences.copy(maxResults = 0))
@@ -150,20 +151,33 @@ class SourceRepairSettingsTvTest {
                 assertEquals(0, returns.get())
                 assertEquals(1, sourceEntries.get())
 
-                // Reset this isolated fixture between the ordinary-Apply and rapid-Back scenarios.
-                runBlocking { settings.setStreamPreferences(original.streamPreferences.copy(maxResults = 0)) }
-                val resetRow = hasText(maxResults) and hasText(allStreams)
+                // Reopening must focus the saved choice, then leave D-pad navigation in control.
+                val savedRow = hasText(maxResults) and hasText(fiveStreams)
                 compose.waitUntil(timeoutMillis = 5_000) {
-                    compose.onAllNodes(resetRow).fetchSemanticsNodes().size == 1
+                    compose.onAllNodes(savedRow).fetchSemanticsNodes().size == 1
                 }
                 compose.onNode(isDialog()).assertDoesNotExist()
-                compose.onNode(resetRow).assertIsDisplayed().assertIsFocused()
+                compose.onNode(savedRow).assertIsDisplayed().assertIsFocused()
                 assertEquals(0, backCallbacks.get())
                 assertEquals(0, returns.get())
 
                 instrumentation.sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_CENTER)
-                waitForPickerFocus(allStreams)
+                waitForPickerFocus(fiveStreams)
                 instrumentation.sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_DOWN)
+                waitForPickerFocus(tenStreams)
+                compose.waitForIdle()
+                compose.onNode(hasText(tenStreams) and hasAnyAncestor(isDialog())).assertIsFocused()
+                instrumentation.sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_CENTER)
+                runBlocking { withTimeout(5_000) { settings.settings.first { it.streamPreferences.maxResults == 10 } } }
+                compose.waitForIdle()
+                compose.onNode(isDialog()).assertDoesNotExist()
+                compose.onNode(hasText(maxResults) and hasText(tenStreams)).assertIsFocused()
+                assertEquals(0, backCallbacks.get())
+                assertEquals(0, returns.get())
+
+                instrumentation.sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_CENTER)
+                waitForPickerFocus(tenStreams)
+                instrumentation.sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_UP)
                 waitForPickerFocus(fiveStreams)
                 instrumentation.sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_CENTER)
                 instrumentation.sendKeyDownUpSync(KeyEvent.KEYCODE_BACK)
