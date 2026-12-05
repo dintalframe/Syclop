@@ -42,7 +42,9 @@ data class StreamScreenUiState(
     val autoPlayPlaybackInfo: StreamPlaybackInfo? = null,
     val error: String? = null,
     val playbackErrorMessage: String? = null,
-    val sourceResolutionFailure: DirectDebridFailure? = null
+    val sourceResolutionFailure: DirectDebridFailure? = null,
+    val sourceFailedStreamKey: String? = null,
+    val sourceAttemptedStreamKeys: Set<String> = emptySet()
 ) {
     val isEpisode: Boolean get() = season != null && episode != null
 }

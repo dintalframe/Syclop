@@ -4,7 +4,7 @@ import com.nuvio.tv.core.debrid.DirectDebridFailure
 import com.nuvio.tv.core.debrid.DirectDebridFailureReason
 import com.nuvio.tv.core.debrid.DirectDebridResolveResult
 import com.nuvio.tv.core.debrid.canTryAnotherSource
-import com.nuvio.tv.core.debrid.canonicalAvailabilityHash
+import com.nuvio.tv.core.player.automaticSourceIdentity
 import com.nuvio.tv.domain.model.Stream
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withTimeoutOrNull
@@ -21,23 +21,26 @@ internal suspend fun <T> resolveAutomaticStreamFallback(
     initial: Stream,
     ranked: List<Stream>,
     eligible: (Stream) -> Boolean,
-    selectNext: (List<Stream>) -> Stream?,
+    selectCandidates: (List<Stream>) -> Sequence<Stream>,
     isCurrent: () -> Boolean,
     budgetMillis: Long = SOURCE_RESOLUTION_TIMEOUT_MS,
     onAttempt: (Int, Int) -> Unit = { _, _ -> },
     resolve: suspend (Stream) -> AutomaticStreamAttempt<T>
 ): AutomaticStreamAttempt<T> {
-    var remaining = ranked.filter(eligible)
-    var candidate: Stream? = initial.takeIf(eligible)
-    val candidates = mutableListOf<Stream>()
-    while (candidate != null) {
-        yield()
+    coroutineContext.ensureActive()
+    if (!isCurrent() || !eligible(initial)) return AutomaticStreamAttempt()
+    val initialIdentity = initial.automaticSourceIdentity()
+    val remaining = ranked.filter { eligible(it) && it.automaticSourceIdentity() != initialIdentity }
+    yield()
+    if (!isCurrent()) return AutomaticStreamAttempt()
+    val available = remaining.toHashSet()
+    val selectedIdentities = hashSetOf(initialIdentity)
+    val candidates = mutableListOf(initial)
+    for (candidate in selectCandidates(remaining)) {
+        coroutineContext.ensureActive()
         if (!isCurrent()) return AutomaticStreamAttempt()
-        val selected = candidate
-        candidates += selected
-        val identity = selected.automaticSourceIdentity()
-        remaining = remaining.filterNot { it.automaticSourceIdentity() == identity }
-        candidate = selectNext(remaining)?.takeIf { it in remaining }
+        if (candidate !in available) break
+        if (selectedIdentities.add(candidate.automaticSourceIdentity())) candidates += candidate
     }
     var last = AutomaticStreamAttempt<T>()
     for ((index, selected) in candidates.withIndex()) {
@@ -52,11 +55,4 @@ internal suspend fun <T> resolveAutomaticStreamFallback(
         if (last.playback != null || !last.failure.canTryAnotherSource()) return last
     }
     return last
-}
-
-private fun Stream.automaticSourceIdentity(): String {
-    val identity = canonicalAvailabilityHash(getEffectiveInfoHash())?.let { "hash:$it" }
-        ?: getStreamUrl()?.let { "url:$it" }
-        ?: stableKey(0)
-    return nativeTurkishBroadcastEpisode?.let { "$identity:${it.cacheKey}" } ?: identity
 }

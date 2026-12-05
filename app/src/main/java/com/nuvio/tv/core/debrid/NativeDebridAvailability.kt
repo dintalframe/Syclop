@@ -59,11 +59,14 @@ internal fun Stream.allNativeAccountsUnavailable(settings: DebridSettings, scope
     }
 }
 
+private val availabilityHexHashRegex = Regex("[a-f0-9]{40}")
+private val availabilityBase32HashRegex = Regex("[a-z2-7]{32}")
+
 /** Normalize v1 BTIH only. No tracker, magnet or media transfer occurs here. */
 internal fun canonicalAvailabilityHash(value: String?): String? {
     val hash = value?.trim()?.lowercase(Locale.ROOT) ?: return null
-    if (Regex("[a-f0-9]{40}").matches(hash)) return hash
-    if (!Regex("[a-z2-7]{32}").matches(hash)) return null
+    if (availabilityHexHashRegex.matches(hash)) return hash
+    if (!availabilityBase32HashRegex.matches(hash)) return null
     val alphabet = "abcdefghijklmnopqrstuvwxyz234567"
     var bits = 0
     var buffer = 0

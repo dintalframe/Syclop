@@ -580,7 +580,7 @@ private fun PlaybackNavHost(
                 ?.toBooleanStrictOrNull() == true
             StreamScreen(
                 startFromBeginning = startFromBeginning,
-                onOpenSettings = { navController.navigate(Screen.Settings.route) { launchSingleTop = true } },
+                onOpenSettings = { navController.navigate(Screen.SourceSettings.route) { launchSingleTop = true } },
                 restoreSourceSelection = restoreSourceSelection,
                 onSourceSelectionRestoreHandled = {
                     streamSavedState[SOURCE_SELECTION_RESTORE_STATE_KEY] = false
@@ -908,6 +908,7 @@ private fun PlaybackNavHost(
             }
 
             PlayerScreen(
+                onOpenSourceSettings = { navController.navigate(Screen.SourceSettings.route) { launchSingleTop = true } },
                 onBackPress = { currentVideoId, currentSeason, currentEpisode, autoPlayEnabled, playbackCompleted ->
                     val args = backStackEntry.arguments
                     val initialSeason = args?.getString("season")?.toIntOrNull()
@@ -1242,27 +1243,31 @@ private fun PlaybackNavHost(
             )
         }
 
-        composable(Screen.Settings.route) {
-            SettingsScreen(
-                onChooseTitle = {
-                    navController.navigate(Screen.Home.route) {
-                        popUpTo(Screen.Home.route) { inclusive = false }
-                        launchSingleTop = true
-                    }
-                },
-                showBuiltInHeader = !hideBuiltInHeaders,
-                onNavigateToAddons = { navController.navigate(Screen.AddonManager.route) },
-                onNavigateToPlugins = { navController.navigate(Screen.Plugins.route) },
-                onNavigateToAuthQrSignIn = { navController.navigate(Screen.AuthQrSignIn.route) },
-                onNavigateToManageProfiles = { navController.navigate(Screen.ManageProfiles.route) },
-                onNavigateToSupportersContributors = {
-                    navController.navigate(Screen.SupportersContributors.route)
-                },
-                onNavigateToLicensesAttributions = {
-                    navController.navigate(Screen.LicensesAttributions.route)
-                },
-                onNavigateToWatchParty = { navController.navigate(Screen.WatchParty.createRoute()) }
-            )
+        listOf(Screen.Settings.route, Screen.SourceSettings.route).forEach { settingsRoute ->
+            composable(settingsRoute) {
+                SettingsScreen(
+                    initialStreamingServices = settingsRoute == Screen.SourceSettings.route,
+                    onSourceRepairBack = { navController.popBackStack() },
+                    onChooseTitle = {
+                        navController.navigate(Screen.Home.route) {
+                            popUpTo(Screen.Home.route) { inclusive = false }
+                            launchSingleTop = true
+                        }
+                    },
+                    showBuiltInHeader = !hideBuiltInHeaders,
+                    onNavigateToAddons = { navController.navigate(Screen.AddonManager.route) },
+                    onNavigateToPlugins = { navController.navigate(Screen.Plugins.route) },
+                    onNavigateToAuthQrSignIn = { navController.navigate(Screen.AuthQrSignIn.route) },
+                    onNavigateToManageProfiles = { navController.navigate(Screen.ManageProfiles.route) },
+                    onNavigateToSupportersContributors = {
+                        navController.navigate(Screen.SupportersContributors.route)
+                    },
+                    onNavigateToLicensesAttributions = {
+                        navController.navigate(Screen.LicensesAttributions.route)
+                    },
+                    onNavigateToWatchParty = { navController.navigate(Screen.WatchParty.createRoute()) }
+                )
+            }
         }
 
         composable(

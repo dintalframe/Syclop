@@ -147,7 +147,7 @@ class DirectDebridResolutionBudgetTest {
             } else h.success
         }
         val result = resolveAutomaticStreamFallback(initial = rejected, ranked = listOf(rejected, playable),
-            eligible = { true }, selectNext = { it.firstOrNull() }, isCurrent = { true }) { stream ->
+            eligible = { true }, selectCandidates = { it.asSequence() }, isCurrent = { true }) { stream ->
             when (val resolved = h.resolver.resolve(stream, null, null)) {
                 is DirectDebridResolveResult.Success -> AutomaticStreamAttempt(playback = resolved)
                 is DirectDebridResolveResult.Failure -> {

@@ -139,10 +139,11 @@ internal object NativeDebridFallbackRouter {
         DirectDebridFailureReason.WRONG_EPISODE -> 7
         DirectDebridFailureReason.PROCESSING -> 6
         DirectDebridFailureReason.RATE_LIMITED -> 5
-        DirectDebridFailureReason.AUTH_EXPIRED -> 4
+        DirectDebridFailureReason.AUTH_EXPIRED, DirectDebridFailureReason.ACCOUNT_REQUIRED -> 4
         DirectDebridFailureReason.TIMED_OUT -> 3
         DirectDebridFailureReason.NETWORK_FAILURE -> 2
-        DirectDebridFailureReason.SOURCE_REJECTED, DirectDebridFailureReason.UNAVAILABLE -> 1
+        DirectDebridFailureReason.SOURCE_REJECTED, DirectDebridFailureReason.UNAVAILABLE,
+        DirectDebridFailureReason.NOT_READY, DirectDebridFailureReason.RESOLUTION_FAILED -> 1
     }
 }
 

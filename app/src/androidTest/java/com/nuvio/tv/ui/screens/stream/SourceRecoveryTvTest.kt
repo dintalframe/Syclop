@@ -64,7 +64,7 @@ class SourceRecoveryTvTest {
                 LaunchedEffect(Unit) {
                     request = coroutineContext.job
                     val result = resolveAutomaticStreamFallback(initial = sources.first(), ranked = sources,
-                        eligible = { true }, selectNext = { it.firstOrNull() }, isCurrent = { owner },
+                        eligible = { true }, selectCandidates = { it.asSequence() }, isCurrent = { owner },
                         onAttempt = { attempt, total -> ui.value = ui.value.copy(
                             sourceRecoveryAttempt = attempt, sourceRecoveryTotal = total,
                             directAutoPlayMessage = "Trying synthetic service") }) { stream ->

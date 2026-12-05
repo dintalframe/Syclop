@@ -5,6 +5,26 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class DirectDebridFailureTest {
+    @Test fun `generic resolver outcomes retain neutral recovery reasons and terminal retry policy`() {
+        val notReady = DirectDebridResolveResult.NotCached.recoveryFailure()!!
+        assertEquals(DirectDebridFailureReason.NOT_READY, notReady.reason)
+        assertEquals(com.nuvio.tv.R.string.syclop_debrid_not_ready, notReady.messageRes)
+        assertTrue(DirectDebridResolveResult.Failure(notReady).canTryAnotherSource())
+        val account = DirectDebridResolveResult.MissingApiKey.recoveryFailure()!!
+        assertEquals(DirectDebridFailureReason.ACCOUNT_REQUIRED, account.reason)
+        assertEquals(com.nuvio.tv.R.string.debrid_missing_api_key, account.messageRes)
+        assertFalse(DirectDebridResolveResult.MissingApiKey.canTryAnotherSource())
+        val generic = DirectDebridResolveResult.Error.recoveryFailure()!!
+        assertEquals(DirectDebridFailureReason.RESOLUTION_FAILED, generic.reason)
+        assertEquals(com.nuvio.tv.R.string.debrid_resolution_failed, generic.messageRes)
+        assertFalse(DirectDebridResolveResult.Error.canTryAnotherSource())
+        assertFalse(DirectDebridResolveResult.Failure(generic).canTryAnotherSource())
+        val typed = DirectDebridFailure(DirectDebridFailureReason.RATE_LIMITED, "torbox", 90L)
+        assertSame(typed, DirectDebridResolveResult.Failure(typed).recoveryFailure())
+        assertNull(DirectDebridResolveResult.Stale.recoveryFailure())
+        assertNull((null as DirectDebridResolveResult?).recoveryFailure())
+    }
+
     @Test fun `HTTP 451 remains an explicit source refusal distinct from account or network failure`() {
         val failure = directDebridHttpFailure(451, "realdebrid").detail
         assertEquals(DirectDebridFailureReason.SOURCE_REJECTED, failure.reason)

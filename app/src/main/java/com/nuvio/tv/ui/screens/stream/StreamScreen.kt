@@ -36,6 +36,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.withFrameNanos
@@ -75,7 +76,6 @@ import androidx.compose.ui.input.key.onPreviewKeyEvent
 import coil3.request.ImageRequest
 import coil3.request.crossfade
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.platform.LocalResources
 import androidx.compose.ui.platform.LocalDensity
 import com.nuvio.tv.ui.components.SyclopBrandAnimation
 import com.nuvio.tv.ui.components.SyclopBrandState
@@ -93,7 +93,9 @@ import androidx.tv.material3.Text
 import coil3.compose.AsyncImage
 import com.nuvio.tv.core.player.ExternalPlayerLauncher
 import com.nuvio.tv.core.debrid.DirectDebridFailure
-import com.nuvio.tv.core.debrid.DirectDebridFailureReason
+import com.nuvio.tv.core.player.automaticSourceIdentity
+import com.nuvio.tv.core.player.sourceRecoveryTargetIndex
+import com.nuvio.tv.ui.components.SourceResolutionRecovery
 import com.nuvio.tv.core.streams.StreamBadgePlacement
 import com.nuvio.tv.core.streams.StreamBadgeSettings
 import com.nuvio.tv.data.local.PlayerPreference
@@ -484,6 +486,10 @@ fun StreamScreen(
                     resumeText = resumeText,
                     error = uiState.error,
                     sourceResolutionFailure = uiState.sourceResolutionFailure,
+                    failedSourceIdentity = uiState.sourceFailedStreamKey,
+                    attemptedSourceIdentities = uiState.sourceAttemptedStreamKeys,
+                    recoveryEpisodeRequest = uiState.isEpisode,
+                    recoveryEligible = viewModel::isNativeSourceDisplayEligible,
                     onChooseAnotherSource = viewModel::dismissSourceResolutionFailure,
                     onOpenSettings = onOpenSettings,
                     searchDiagnostics = uiState.addonStreams.filter {
@@ -805,6 +811,10 @@ internal fun RightStreamSection(
     hazeState: HazeState?,
     hiddenByPreferencesCount: Int = 0,
     sourceResolutionFailure: DirectDebridFailure? = null,
+    failedSourceIdentity: String? = null,
+    attemptedSourceIdentities: Set<String> = emptySet(),
+    recoveryEpisodeRequest: Boolean = false,
+    recoveryEligible: (Stream) -> Boolean = { true },
     onChooseAnotherSource: () -> Unit = {},
     onOpenSettings: () -> Unit = {},
     modifier: Modifier = Modifier
@@ -812,6 +822,7 @@ internal fun RightStreamSection(
     val isRtl = androidx.compose.ui.platform.LocalLayoutDirection.current == androidx.compose.ui.unit.LayoutDirection.Rtl
     var enter by remember { mutableStateOf(false) }
     var firstStreamFocusRequestId by remember { mutableStateOf(0) }
+    var requestedRecoveryStreamKey by remember { mutableStateOf<String?>(null) }
     var userMovedFromFirstResult by remember { mutableStateOf(shouldRestoreFocusedStream) }
     var firstResultFocusAssigned by remember { mutableStateOf(shouldRestoreFocusedStream) }
     val scope = rememberCoroutineScope()
@@ -850,7 +861,6 @@ internal fun RightStreamSection(
         else -> null
     }
     val refreshFocusRequester = remember { FocusRequester() }
-    val repairFocusRequester = remember { FocusRequester() }
     val allFocusRequester = remember { FocusRequester() }
     val addonFocusRequesters = remember { mutableMapOf<String, FocusRequester>() }
     val chipFocusRequesters = remember(orderedAddonNames) {
@@ -887,12 +897,6 @@ internal fun RightStreamSection(
             userMovedFromFirstResult = true
         }
     }
-    LaunchedEffect(sourceResolutionFailure) {
-        if (sourceResolutionFailure != null) {
-            withFrameNanos { }
-            runCatching { repairFocusRequester.requestFocus() }
-        }
-    }
     LaunchedEffect(isLoading, firstStreamKey, userMovedFromFirstResult, firstResultFocusAssigned, sourceResolutionFailure) {
         if (sourceResolutionFailure == null && !isLoading && firstStreamKey != null && !userMovedFromFirstResult && !firstResultFocusAssigned) {
             firstResultFocusAssigned = true
@@ -909,6 +913,25 @@ internal fun RightStreamSection(
             withFrameNanos { }
             runCatching { chipFocusRequesters[index].requestFocus() }
         }
+    }
+
+    val recoveryIdentity = remember(sourceResolutionFailure, failedSourceIdentity, selectedStreamKey, streams) {
+        if (sourceResolutionFailure == null) null else failedSourceIdentity ?: streams.firstOrNull {
+            it.stableKey(0) == selectedStreamKey
+        }?.automaticSourceIdentity()
+    }
+    val recoveryTarget = remember(sourceResolutionFailure, streams, recoveryIdentity, recoveryEpisodeRequest,
+        recoveryEligible, attemptedSourceIdentities) {
+        if (sourceResolutionFailure == null) null else sourceRecoveryTargetIndex(streams, recoveryIdentity,
+            recoveryEpisodeRequest, recoveryEligible, attemptedSourceIdentities)
+    }
+    fun reloadRecoverySources() {
+        focusJob?.cancel()
+        if (shouldRestoreFocusedStream) onRestoreFocusedStreamHandled()
+        requestedRecoveryStreamKey = null
+        userMovedFromFirstResult = false
+        firstResultFocusAssigned = false
+        onRefresh()
     }
 
     Column(
@@ -979,22 +1002,22 @@ internal fun RightStreamSection(
                 }
 
                 if (sourceResolutionFailure != null) {
-                    Column(Modifier.fillMaxWidth()
-                        .background(NuvioTheme.colors.BackgroundCard, RoundedCornerShape(NuvioTheme.radii.sm))
-                        .padding(NuvioTheme.spacing.sm), verticalArrangement = Arrangement.spacedBy(NuvioTheme.spacing.sm)) {
-                        Text(sourceResolutionFailure.localizedMessage(LocalResources.current), style = MaterialTheme.typography.bodyMedium,
-                            color = NuvioTheme.colors.TextPrimary)
-                        val needsSettings = sourceResolutionFailure.reason == DirectDebridFailureReason.AUTH_EXPIRED
-                        androidx.tv.material3.Button(modifier = Modifier.focusRequester(repairFocusRequester), onClick = {
-                            if (needsSettings) onOpenSettings() else {
-                                onChooseAnotherSource()
-                                firstResultFocusAssigned = true
-                                firstStreamFocusRequestId += 1
-                            }
-                        }) {
-                            Text(stringResource(if (needsSettings) R.string.update_open_settings else R.string.source_repair_choose_another))
-                        }
-                    }
+                    SourceResolutionRecovery(sourceResolutionFailure, recoveryIdentity, recoveryTarget != null,
+                        onChooseAlternative = {
+                            val target = recoveryTarget ?: return@SourceResolutionRecovery
+                            focusJob?.cancel()
+                            if (shouldRestoreFocusedStream) onRestoreFocusedStreamHandled()
+                            val targetStream = streams[target]
+                            val baseKey = targetStream.stableKey(0)
+                            val occurrence = streams.take(target).count { it.stableKey(0) == baseKey }
+                            requestedRecoveryStreamKey = targetStream.stableKey(occurrence)
+                            userMovedFromFirstResult = true
+                            firstResultFocusAssigned = true
+                            firstStreamFocusRequestId += 1
+                            onChooseAnotherSource()
+                        }, onReload = ::reloadRecoverySources, onOpenSettings = onOpenSettings,
+                        modifier = Modifier.background(NuvioTheme.colors.BackgroundCard,
+                            RoundedCornerShape(NuvioTheme.radii.sm)))
                 }
 
                 // Addon filter chips
@@ -1010,6 +1033,7 @@ internal fun RightStreamSection(
                             selectedAddon = selectedAddonFilter?.takeIf { it in orderedAddonNames },
                             isStillFetching = sourceChips.any { it.status == SourceChipStatus.LOADING },
                             onRefresh = {
+                                requestedRecoveryStreamKey = null
                                 userMovedFromFirstResult = false
                                 firstResultFocusAssigned = false
                                 onRefresh()
@@ -1065,6 +1089,7 @@ internal fun RightStreamSection(
                                 message = sourceListError,
                                 onRetry = {
                                     focusJob?.cancel()
+                                    requestedRecoveryStreamKey = null
                                     userMovedFromFirstResult = false
                                     firstResultFocusAssigned = false
                                     onRetry()
@@ -1087,6 +1112,8 @@ internal fun RightStreamSection(
                                 shouldRestoreFocusedStream = shouldRestoreFocusedStream,
                                 onRestoreFocusedStreamHandled = onRestoreFocusedStreamHandled,
                                 firstStreamFocusRequestId = firstStreamFocusRequestId,
+                                requestedRecoveryStreamKey = requestedRecoveryStreamKey,
+                                sourceRecoveryActive = sourceResolutionFailure != null,
                                 availableAddons = availableAddons,
                                 selectedAddonFilter = selectedAddonFilter,
                                 showFileSizeBadges = showFileSizeBadges,
@@ -1222,6 +1249,8 @@ private fun StreamsList(
     shouldRestoreFocusedStream: Boolean = false,
     onRestoreFocusedStreamHandled: () -> Unit = {},
     firstStreamFocusRequestId: Int = 0,
+    requestedRecoveryStreamKey: String? = null,
+    sourceRecoveryActive: Boolean = false,
     showTechnicalDetails: Boolean = false,
     availableAddons: List<String> = emptyList(),
     selectedAddonFilter: String? = null,
@@ -1250,6 +1279,7 @@ private fun StreamsList(
         }
     }
     val firstStreamKey = streamKeys.firstOrNull()
+    val latestStreamKeys = rememberUpdatedState(streamKeys)
     val streamFocusRequesters = remember { mutableMapOf<String, FocusRequester>() }
     remember(streamKeys) {
         val validKeys = streamKeys.toHashSet()
@@ -1261,12 +1291,13 @@ private fun StreamsList(
     val partySourceLabel = stringResource(R.string.party_source)
 
     var focusedStreamKey by remember { mutableStateOf<String?>(null) }
+    var listHasFocus by remember { mutableStateOf(false) }
     val prevStreamKeysRef = remember { mutableStateOf(streamKeys) }
 
-    LaunchedEffect(streamKeys, shouldRestoreFocusedStream) {
+    LaunchedEffect(streamKeys, shouldRestoreFocusedStream, listHasFocus) {
         val prevKeys = prevStreamKeysRef.value
         prevStreamKeysRef.value = streamKeys
-        if (shouldRestoreFocusedStream) return@LaunchedEffect
+        if (shouldRestoreFocusedStream || !listHasFocus) return@LaunchedEffect
         val key = focusedStreamKey
         if (key != null && prevKeys !== streamKeys) {
             val oldIndex = prevKeys.indexOf(key)
@@ -1289,23 +1320,28 @@ private fun StreamsList(
         streamListState.scrollToItem(0)
     }
 
-    LaunchedEffect(firstStreamFocusRequestId) {
-        val requestedKey = firstStreamKey
-        if (firstStreamFocusRequestId <= 0 || requestedKey == null) return@LaunchedEffect
-        streamListState.scrollToItem(0)
+    LaunchedEffect(firstStreamFocusRequestId, sourceRecoveryActive) {
+        val requestedKey = requestedRecoveryStreamKey ?: firstStreamKey
+        if (firstStreamFocusRequestId <= 0 || requestedKey == null || sourceRecoveryActive) return@LaunchedEffect
         repeat(30) {
+            val targetIndex = latestStreamKeys.value.indexOf(requestedKey)
+            if (targetIndex < 0) return@LaunchedEffect
+            val listIndex = if (sharedStream != null && requestedRecoveryStreamKey == null) 0
+                else targetIndex + if (sharedStream != null) 1 else 0
+            streamListState.scrollToItem(listIndex)
             withFrameNanos { }
-            if (firstCardHasFocus || sharedCardHasFocus) return@LaunchedEffect
-            runCatching {
-                if (sharedStream != null) sharedFocusRequester.requestFocus()
+            if (requestedRecoveryStreamKey == null && (firstCardHasFocus || sharedCardHasFocus)) return@LaunchedEffect
+            if (runCatching {
+                if (sharedStream != null && requestedRecoveryStreamKey == null) sharedFocusRequester.requestFocus()
                 else streamFocusRequesters.getValue(requestedKey).requestFocus()
-            }
+            }.getOrDefault(false)) return@LaunchedEffect
         }
     }
 
     val sharedStreamUrl = sharedStream?.stream?.url
-    LaunchedEffect(sharedStreamUrl) {
-        if (sharedStreamUrl == null || shouldRestoreFocusedStream) return@LaunchedEffect
+    LaunchedEffect(sharedStreamUrl, sourceRecoveryActive) {
+        if (sharedStreamUrl == null || shouldRestoreFocusedStream || sourceRecoveryActive ||
+            requestedRecoveryStreamKey != null) return@LaunchedEffect
         streamListState.scrollToItem(0)
         repeat(30) {
             withFrameNanos { }
@@ -1315,8 +1351,8 @@ private fun StreamsList(
     }
 
     val hasSharedRow = sharedStream != null
-    LaunchedEffect(shouldRestoreFocusedStream, focusedStreamIndex, selectedStreamKey, streamKeys, hasSharedRow) {
-        if (!shouldRestoreFocusedStream) return@LaunchedEffect
+    LaunchedEffect(shouldRestoreFocusedStream, focusedStreamIndex, selectedStreamKey, streamKeys, hasSharedRow, sourceRecoveryActive) {
+        if (!shouldRestoreFocusedStream || sourceRecoveryActive) return@LaunchedEffect
         val targetIndex = sourceSelectionRestoreTarget(focusedStreamIndex, selectedStreamKey, streamKeys)
         if (targetIndex == null) {
             onRestoreFocusedStreamHandled()
@@ -1349,7 +1385,10 @@ private fun StreamsList(
         state = streamListState,
         modifier = Modifier
             .fillMaxSize()
-            .onFocusChanged { onFocusChanged(it.hasFocus) }
+            .onFocusChanged {
+                listHasFocus = it.hasFocus
+                onFocusChanged(it.hasFocus)
+            }
             .onKeyEvent { event ->
                 if (event.nativeKeyEvent.action != KeyEvent.ACTION_DOWN) return@onKeyEvent false
 

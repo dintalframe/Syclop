@@ -9,6 +9,7 @@ import com.nuvio.tv.data.local.FrameRateMatchingMode
 import com.nuvio.tv.data.local.InternalPlayerEngine
 import com.nuvio.tv.data.local.LibassRenderType
 import com.nuvio.tv.data.local.StreamAutoPlayMode
+import com.nuvio.tv.core.debrid.DirectDebridFailure
 import com.nuvio.tv.data.local.SubtitleStyleSettings
 import com.nuvio.tv.data.repository.SkipInterval
 import com.nuvio.tv.domain.model.EpisodeOptionsOverlayStyle
@@ -154,6 +155,9 @@ data class PlayerUiState(
     val showEpisodeStreams: Boolean = false,
     val isLoadingEpisodeStreams: Boolean = false,
     val episodeStreamsError: String? = null,
+    val episodeResolutionFailure: DirectDebridFailure? = null,
+    val episodeFailedStreamKey: String? = null,
+    val episodeAttemptedSourceKeys: Set<String> = emptySet(),
     val episodeAllStreams: List<Stream> = emptyList(),
     val episodeSelectedAddonFilter: String? = null, // null means "All"
     val episodeFilteredStreams: List<Stream> = emptyList(),
@@ -170,6 +174,8 @@ data class PlayerUiState(
     val showSourcesPanel: Boolean = false,
     val isLoadingSourceStreams: Boolean = false,
     val sourceStreamsError: String? = null,
+    val sourceResolutionFailure: DirectDebridFailure? = null,
+    val sourceFailedStreamKey: String? = null,
     val sourceAllStreams: List<Stream> = emptyList(),
     val sourceSelectedAddonFilter: String? = null, // null means "All"
     val sourceFilteredStreams: List<Stream> = emptyList(),

@@ -8,6 +8,8 @@ import androidx.lifecycle.viewModelScope
 import com.nuvio.tv.R
 import com.nuvio.tv.core.debrid.DebridStreamPresentation
 import com.nuvio.tv.core.debrid.DirectDebridFailure
+import com.nuvio.tv.core.debrid.recoveryFailure
+import com.nuvio.tv.core.player.automaticSourceIdentity
 import com.nuvio.tv.core.debrid.DirectDebridResolveResult
 import com.nuvio.tv.core.debrid.DirectDebridResolver
 import com.nuvio.tv.core.debrid.DirectDebridStreamPreparer
@@ -1490,10 +1492,12 @@ class StreamScreenViewModel @Inject constructor(
         try {
             val settings = playerSettingsDataStore.playerSettings.first()
             val installed = addonRepository.getInstalledAddons().first().enabledAddons().map { it.displayName }.toSet()
+            var lastAttemptedIdentity: String? = null
+            val attemptedIdentities = linkedSetOf<String>()
             val outcome = resolveAutomaticStreamFallback(
                 initial = stream, ranked = if (recoverSources) ranked else emptyList(),
                 eligible = ::isNativeSourceDisplayEligible,
-                selectNext = { remaining -> StreamAutoPlaySelector.selectAutoPlayStream(
+                selectCandidates = { remaining -> StreamAutoPlaySelector.selectAutoPlayCandidates(
                     streams = remaining, mode = settings.streamAutoPlayMode.takeUnless { it == StreamAutoPlayMode.MANUAL }
                         ?: StreamAutoPlayMode.FIRST_STREAM,
                     regexPattern = settings.streamAutoPlayRegex, source = settings.streamAutoPlaySource,
@@ -1507,13 +1511,22 @@ class StreamScreenViewModel @Inject constructor(
                     }
                 }
             ) { candidate ->
+                val identity = candidate.automaticSourceIdentity()
+                lastAttemptedIdentity = identity
+                attemptedIdentities += identity
                 var failure: DirectDebridResolveResult? = null
                 val playback = resolveStreamForPlaybackAttempt(candidate, ticket, isCurrent) { failure = it }
                 AutomaticStreamAttempt(playback, failure)
             }
             coroutineContext.ensureActive()
             if (!isCurrent()) return@coroutineScope null
-            outcome.failure?.let(::showDirectDebridResolutionFailure)
+            outcome.failure?.let { failure ->
+                showDirectDebridResolutionFailure(failure)
+                updateUiStateIfChanged {
+                    if (it.sourceResolutionFailure == null) it else it.copy(sourceFailedStreamKey = lastAttemptedIdentity,
+                        sourceAttemptedStreamKeys = attemptedIdentities.toSet())
+                }
+            }
             val playback = outcome.playback ?: return@coroutineScope null
             // Publish only the verified winning source, within this request's cancellation scope.
             if (saveLastLink) {
@@ -1616,7 +1629,7 @@ class StreamScreenViewModel @Inject constructor(
             is DirectDebridResolveResult.Success -> return
         }
         showDirectDebridPlaybackError(message, refreshStreams = result == DirectDebridResolveResult.Stale,
-            failure = (result as? DirectDebridResolveResult.Failure)?.detail)
+            failure = result.recoveryFailure())
     }
 
     private suspend fun inspectSelectedSource(stream: Stream, playback: StreamPlaybackInfo, selectedTicket: Long,
@@ -1733,7 +1746,8 @@ class StreamScreenViewModel @Inject constructor(
     }
 
     fun dismissSourceResolutionFailure() {
-        updateUiStateIfChanged { it.copy(playbackErrorMessage = null, sourceResolutionFailure = null) }
+        updateUiStateIfChanged { it.copy(playbackErrorMessage = null, sourceResolutionFailure = null,
+            sourceFailedStreamKey = null, sourceAttemptedStreamKeys = emptySet()) }
     }
 
     fun onInternalPlayerLaunching() {
@@ -1823,7 +1837,9 @@ class StreamScreenViewModel @Inject constructor(
                 directAutoPlayMessage = null,
                 autoPlayStream = null,
                 playbackErrorMessage = message,
-                sourceResolutionFailure = failure
+                sourceResolutionFailure = failure,
+                sourceFailedStreamKey = if (failure == null) null else it.sourceFailedStreamKey,
+                sourceAttemptedStreamKeys = if (failure == null) emptySet() else it.sourceAttemptedStreamKeys
             )
         }
         if (refreshStreams) {

@@ -8,7 +8,9 @@ import com.nuvio.tv.core.debrid.DirectDebridFailureReason
 import com.nuvio.tv.core.debrid.DirectDebridPlayableResult
 import com.nuvio.tv.core.network.NetworkResult
 import com.nuvio.tv.core.party.PartyUiState
+import com.nuvio.tv.core.player.sourceRecoveryTargetIndex
 import com.nuvio.tv.data.local.DebridSettingsDataStore
+import com.nuvio.tv.data.local.NextEpisodeThresholdMode
 import com.nuvio.tv.data.local.PlayerSettings
 import com.nuvio.tv.data.local.StreamAutoPlayMode
 import com.nuvio.tv.data.local.StreamBadgeSettingsDataStore
@@ -32,13 +34,18 @@ import io.mockk.just
 import io.mockk.mockk
 import io.mockk.mockkStatic
 import io.mockk.unmockkStatic
+import io.mockk.verify
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.test.TestScope
+import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.withContext
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -52,6 +59,164 @@ class PlayerNextEpisodeSourcePreferenceTest {
     @After
     fun cleanup() {
         unmockkStatic("com.nuvio.tv.ui.screens.player.PlayerRuntimeControllerStreamsKt")
+    }
+
+    @Test fun `opening either menu cancels pending automatic next success or failure`() = runTest {
+        for (sourcesMenu in listOf(false, true)) for (success in listOf(false, true)) {
+            val f = fixture()
+            stubManualMenuBoundaries(f.controller)
+            val release = CompletableDeferred<Unit>()
+            coEvery { f.controller.directDebridResolver.resolveToPlayableStream(any(), any(), any(), any(), any(), any(), any(), any()) } coAnswers {
+                val selected = firstArg<Stream>()
+                f.resolved += selected
+                withContext(NonCancellable) { release.await() }
+                if (success) DirectDebridPlayableResult.Success(selected.copy(url = "https://playback.example.invalid/next.mp4"))
+                else DirectDebridPlayableResult.Failure(DirectDebridFailure(DirectDebridFailureReason.SOURCE_REJECTED))
+            }
+            f.controller.playNextEpisode()
+            runCurrent()
+            val outgoing = checkNotNull(f.controller.nextEpisodeAutoPlayJob)
+
+            if (sourcesMenu) f.controller.showSourcesPanel() else f.controller.showEpisodesPanel()
+            val manualMenu = f.ui.value
+            release.complete(Unit)
+            runCurrent()
+            advanceTimeBy(4_000)
+            runCurrent()
+
+            assertTrue(outgoing.isCancelled)
+            assertTrue(f.ui.value.postPlayDismissedForCurrentEpisode)
+            assertEquals(manualMenu, f.ui.value)
+            assertEquals("tt-fixture:1:1", f.ui.value.currentVideoId)
+            assertFalse(f.ui.value.showEpisodeStreams)
+            assertNull(f.ui.value.episodeResolutionFailure)
+            assertTrue(f.ui.value.episodeAttemptedSourceKeys.isEmpty())
+            verify(exactly = 0) { f.controller.switchToEpisodeStream(any(), any(), any()) }
+        }
+    }
+
+    @Test fun `opening either menu cancels the countdown and prevents the credits poll rearming it`() = runTest {
+        for (sourcesMenu in listOf(false, true)) {
+            val f = fixture()
+            stubManualMenuBoundaries(f.controller)
+            every { f.controller._playbackTimeline } returns MutableStateFlow(PlaybackTimelineState())
+            every { f.controller.hasRenderedFirstFrame } returns true
+            every { f.controller.endDetectionArmed } returns true
+            every { f.controller.skipIntervals } returns emptyList()
+            every { f.controller.nextEpisodeThresholdModeSetting } returns NextEpisodeThresholdMode.PERCENTAGE
+            every { f.controller.nextEpisodeThresholdPercentSetting } returns 99f
+            every { f.controller.streamAutoPlayNextEpisodeEnabledSetting } returns true
+            f.controller.playNextEpisode()
+            runCurrent()
+            val outgoing = checkNotNull(f.controller.nextEpisodeAutoPlayJob)
+            assertEquals(3, (f.ui.value.postPlayMode as? PostPlayMode.AutoPlay)?.countdownSec)
+
+            if (sourcesMenu) f.controller.showSourcesPanel() else f.controller.showEpisodesPanel()
+            val manualMenu = f.ui.value
+            f.controller.evaluatePostPlayOverlayVisibility(positionMs = 129_000, durationMs = 130_000)
+            runCurrent()
+            advanceTimeBy(4_000)
+            runCurrent()
+
+            assertTrue(outgoing.isCancelled)
+            assertTrue(f.ui.value.postPlayDismissedForCurrentEpisode)
+            assertEquals(manualMenu, f.ui.value)
+            assertEquals(listOf(HASH_B), f.resolved.map { it.getEffectiveInfoHash() })
+            assertNull(f.controller.nextEpisodeAutoPlayJob)
+            verify(exactly = 0) { f.controller.switchToEpisodeStream(any(), any(), any()) }
+        }
+    }
+
+    @Test fun `exhausted next episode sources retain the last refusal and all attempted identities`() = runTest {
+        val refusal = DirectDebridFailure(DirectDebridFailureReason.SOURCE_REJECTED, "torbox")
+        val f = fixture(sourceResults = mapOf(HASH_A to DirectDebridPlayableResult.Failure(refusal),
+            HASH_B to DirectDebridPlayableResult.Failure(refusal)))
+        stubPickerFetches(f.controller)
+
+        f.controller.playNextEpisode(userInitiated = true)
+        runCurrent()
+
+        assertEquals(listOf(HASH_B, HASH_A), f.resolved.map { it.getEffectiveInfoHash() })
+        assertTrue(f.ui.value.showEpisodeStreams)
+        assertEquals("tt-fixture:1:2", f.ui.value.episodeStreamsForVideoId)
+        assertEquals(1, f.ui.value.episodeStreamsSeason)
+        assertEquals(2, f.ui.value.episodeStreamsEpisode)
+        assertEquals(refusal, f.ui.value.episodeResolutionFailure)
+        assertEquals("hash:$HASH_A", f.ui.value.episodeFailedStreamKey)
+        assertEquals(setOf("hash:$HASH_A", "hash:$HASH_B"), f.ui.value.episodeAttemptedSourceKeys)
+        val exhausted = f.groups.flatMap { it.streams }
+        assertNull(sourceRecoveryTargetIndex(exhausted, f.ui.value.episodeFailedStreamKey,
+            episodeRequest = true, attemptedSourceIdentities = f.ui.value.episodeAttemptedSourceKeys))
+        val unseen = source("C", "c".repeat(40), "1080p")
+        assertEquals(2, sourceRecoveryTargetIndex(exhausted + unseen, f.ui.value.episodeFailedStreamKey,
+            episodeRequest = true, attemptedSourceIdentities = f.ui.value.episodeAttemptedSourceKeys))
+    }
+
+    @Test fun `a terminal next episode refusal retains the exact failure and only the attempted source`() = runTest {
+        val limited = DirectDebridFailure(DirectDebridFailureReason.RATE_LIMITED, "torbox", 17L)
+        val f = fixture(sourceResults = mapOf(HASH_B to DirectDebridPlayableResult.Failure(limited)))
+        stubPickerFetches(f.controller)
+
+        f.controller.playNextEpisode(userInitiated = true)
+        runCurrent()
+
+        assertEquals(listOf(HASH_B), f.resolved.map { it.getEffectiveInfoHash() })
+        assertEquals(limited, f.ui.value.episodeResolutionFailure)
+        assertEquals("hash:$HASH_B", f.ui.value.episodeFailedStreamKey)
+        assertEquals(setOf("hash:$HASH_B"), f.ui.value.episodeAttemptedSourceKeys)
+    }
+
+    @Test fun `a canceled automatic refusal cannot publish an episode recovery state`() = runTest {
+        val f = fixture()
+        stubPickerFetches(f.controller)
+        val release = CompletableDeferred<Unit>()
+        coEvery { f.controller.directDebridResolver.resolveToPlayableStream(any(), any(), any(), any(), any(), any(), any(), any()) } coAnswers {
+            f.resolved += firstArg<Stream>()
+            withContext(NonCancellable) { release.await() }
+            DirectDebridPlayableResult.Failure(DirectDebridFailure(DirectDebridFailureReason.SOURCE_REJECTED))
+        }
+        f.controller.playNextEpisode(userInitiated = true)
+        runCurrent()
+        val outgoing = checkNotNull(f.controller.nextEpisodeAutoPlayJob)
+        outgoing.cancel()
+
+        release.complete(Unit)
+        runCurrent()
+
+        assertEquals(listOf(HASH_B), f.resolved.map { it.getEffectiveInfoHash() })
+        assertFalse(f.ui.value.showEpisodeStreams)
+        assertNull(f.ui.value.episodeResolutionFailure)
+        assertNull(f.ui.value.episodeFailedStreamKey)
+        assertTrue(f.ui.value.episodeAttemptedSourceKeys.isEmpty())
+    }
+
+    @Test fun `opening another episode target prevents a late automatic refusal from replacing its picker`() = runTest {
+        val f = fixture()
+        mockkStatic("com.nuvio.tv.ui.screens.player.PlayerRuntimeControllerStreamsKt")
+        every { f.controller.loadEpisodesIfNeeded() } just Runs
+        every { f.controller.loadStreamsForEpisode(any(), true) } just Runs
+        val release = CompletableDeferred<Unit>()
+        coEvery { f.controller.directDebridResolver.resolveToPlayableStream(any(), any(), any(), any(), any(), any(), any(), any()) } coAnswers {
+            f.resolved += firstArg<Stream>()
+            withContext(NonCancellable) { release.await() }
+            DirectDebridPlayableResult.Failure(DirectDebridFailure(DirectDebridFailureReason.SOURCE_REJECTED))
+        }
+        f.controller.playNextEpisode(userInitiated = true)
+        runCurrent()
+        every { f.controller.episodeStreamsCacheRequestKey } returns "series|tt-fixture:1:3|1|3"
+        f.ui.value = f.ui.value.copy(episodeAllStreams = f.groups.flatMap { it.streams })
+        val other = Video(id = "tt-fixture:1:3", title = "Episode 3", released = null,
+            thumbnail = null, season = 1, episode = 3, overview = null)
+
+        f.controller.loadStreamsForEpisode(other)
+        val current = f.ui.value
+        release.complete(Unit)
+        runCurrent()
+
+        assertEquals("tt-fixture:1:3", f.ui.value.episodeStreamsForVideoId)
+        assertEquals(current, f.ui.value)
+        assertNull(f.ui.value.episodeResolutionFailure)
+        assertTrue(f.ui.value.episodeAttemptedSourceKeys.isEmpty())
     }
 
     @Test
@@ -152,6 +317,9 @@ class PlayerNextEpisodeSourcePreferenceTest {
         val f = fixture(playerSettings = nextSettings.copy(streamAutoPlayMode = StreamAutoPlayMode.MANUAL,
             streamAutoPlayNextEpisodeEnabled = false))
         stubPickerFetches(f.controller)
+        f.ui.value = f.ui.value.copy(episodeStreamsForVideoId = "tt-fixture:1:2", episodeStreamsSeason = 1,
+            episodeStreamsEpisode = 2, episodeResolutionFailure = DirectDebridFailure(DirectDebridFailureReason.SOURCE_REJECTED),
+            episodeFailedStreamKey = "hash:$HASH_A", episodeAttemptedSourceKeys = setOf("hash:$HASH_A"))
 
         f.controller.playNextEpisode(userInitiated = true)
         runCurrent()
@@ -160,6 +328,9 @@ class PlayerNextEpisodeSourcePreferenceTest {
         assertTrue(f.ui.value.showEpisodeStreams)
         assertNull(f.ui.value.postPlayMode)
         assertTrue(f.resolved.isEmpty())
+        assertNull(f.ui.value.episodeResolutionFailure)
+        assertNull(f.ui.value.episodeFailedStreamKey)
+        assertTrue(f.ui.value.episodeAttemptedSourceKeys.isEmpty())
     }
 
     @Test
@@ -189,6 +360,12 @@ class PlayerNextEpisodeSourcePreferenceTest {
         every { controller.loadStreamsForEpisode(any(), any()) } just Runs
     }
 
+    private fun stubManualMenuBoundaries(controller: PlayerRuntimeController) {
+        stubPickerFetches(controller)
+        every { controller.loadSourceStreams(any()) } just Runs
+        every { controller.switchToEpisodeStream(any(), any(), any()) } just Runs
+    }
+
     private data class Fixture(
         val controller: PlayerRuntimeController,
         val ui: MutableStateFlow<PlayerUiState>,
@@ -206,7 +383,8 @@ class PlayerNextEpisodeSourcePreferenceTest {
         streamA: Stream = source("A", HASH_A, "2160p"),
         streamB: Stream = source("B", HASH_B, "1080p"),
         rejectedHash: String? = null,
-        changeCredentialOnRejection: Boolean = false
+        changeCredentialOnRejection: Boolean = false,
+        sourceResults: Map<String, DirectDebridPlayableResult> = emptyMap()
     ): Fixture {
         val settings = DebridSettings(torboxApiKey = "owned-test-fixture", streamPreferences = preferences)
         val settingsStore = mockk<DebridSettingsDataStore>(relaxed = true)
@@ -240,6 +418,8 @@ class PlayerNextEpisodeSourcePreferenceTest {
         every { controller.currentStreamBingeGroup } returns currentBingeGroup
         every { controller.currentFilename } returns currentFilename
         every { controller.currentStreamUrl } returns "https://playback.example.invalid/current.mp4"
+        every { controller.sourceStreamsScope } returns null
+        every { controller.episodeStreamsScope } returns null
         every { controller.party.state } returns MutableStateFlow(PartyUiState())
         every { controller.playerSettingsDataStore.playerSettings } returns flowOf(playerSettings)
         every { controller.debridStreamPresentation } returns presentation
@@ -260,7 +440,7 @@ class PlayerNextEpisodeSourcePreferenceTest {
         coEvery { resolver.resolveToPlayableStream(any(), 1, 2, any(), next.id, any(), "series", any()) } coAnswers {
             val selected = firstArg<Stream>()
             resolved += selected
-            if (selected.getEffectiveInfoHash() == rejectedHash) {
+            selected.getEffectiveInfoHash()?.let(sourceResults::get) ?: if (selected.getEffectiveInfoHash() == rejectedHash) {
                 if (changeCredentialOnRejection) credentialRevision++
                 DirectDebridPlayableResult.Failure(DirectDebridFailure(DirectDebridFailureReason.SOURCE_REJECTED))
             } else DirectDebridPlayableResult.Success(selected.copy(url = "https://playback.example.invalid/next.mp4"))

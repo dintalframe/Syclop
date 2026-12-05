@@ -5,10 +5,14 @@ import android.net.Uri
 import android.util.Log
 import androidx.media3.common.util.UnstableApi
 import com.nuvio.tv.core.anime.NativeAnimeEpisodeMappings
+import com.nuvio.tv.core.debrid.DirectDebridFailure
 import com.nuvio.tv.core.debrid.DirectDebridPlayableResult
 import com.nuvio.tv.core.debrid.DirectDebridResolveResult
+import com.nuvio.tv.core.debrid.recoveryFailure
 import com.nuvio.tv.core.network.NetworkResult
 import com.nuvio.tv.core.player.StreamAutoPlaySelector
+import com.nuvio.tv.core.player.automaticSourceIdentity
+import com.nuvio.tv.core.player.hasPinnedHosterContract
 import com.nuvio.tv.core.streams.ServicePlaybackOrigin
 import com.nuvio.tv.data.local.InternalPlayerEngine
 import com.nuvio.tv.data.local.PlayerSettings
@@ -27,6 +31,7 @@ import com.nuvio.tv.ui.screens.stream.resolveAutomaticStreamFallback
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
@@ -35,6 +40,7 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.firstOrNull
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
+import kotlinx.coroutines.job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
 
@@ -118,6 +124,7 @@ private fun Stream.sourceBadgeMergeKey(): Pair<String, String?> {
 }
 
 internal fun PlayerRuntimeController.showEpisodesPanel() {
+    cancelNextEpisodeSourceSelection()
     _uiState.update {
         it.copy(
             showEpisodesPanel = true,
@@ -144,6 +151,7 @@ private fun Stream.isReadyForDebridPreparation(): Boolean =
         (isDirectDebrid() || (needsLocalDebridResolve() && debridCacheStatus?.state == StreamDebridCacheState.CACHED))
 
 internal fun PlayerRuntimeController.showSourcesPanel() {
+    cancelNextEpisodeSourceSelection()
     _uiState.update {
         it.copy(
             showSourcesPanel = true,
@@ -217,6 +225,10 @@ internal fun PlayerRuntimeController.loadSourceStreams(forceRefresh: Boolean) {
     }
 
     val targetChanged = requestKey != sourceStreamsCacheRequestKey
+    if (forceRefresh || targetChanged) {
+        cancelStreamResolution(StreamResolutionOwner.CURRENT_SOURCES)
+        _uiState.update { it.copy(sourceResolutionFailure = null, sourceFailedStreamKey = null) }
+    }
     val isResume = !forceRefresh && !targetChanged && requestKey == sourceStreamsCacheRequestKey && hasCachedPayload && !sourceStreamsFetchCompleted
     sourceStreamsScope?.cancel()
     sourceStreamsJob = null
@@ -858,11 +870,18 @@ private fun <T> PlayerRuntimeController.launchStreamResolution(
 ) {
     // Register before starting: a cached result can synchronously start another resolution.
     val job = scope.launch(start = CoroutineStart.LAZY) {
-        val result = resolve()
-        currentCoroutineContext().ensureActive()
-        debridResolveJob = null
-        streamResolutionOwner = null
-        onResult(result)
+        try {
+            val result = resolve()
+            currentCoroutineContext().ensureActive()
+            debridResolveJob = null
+            streamResolutionOwner = null
+            onResult(result)
+        } finally {
+            if (debridResolveJob === currentCoroutineContext()[Job]) {
+                debridResolveJob = null
+                streamResolutionOwner = null
+            }
+        }
     }
     streamResolutionOwner = owner
     debridResolveJob = job
@@ -946,7 +965,9 @@ private fun PlayerRuntimeController.openExternalStreamInBrowser(
 internal fun PlayerRuntimeController.switchToSourceStream(
     stream: Stream
 ) {
+    cancelNextEpisodeSourceSelection()
     cancelStreamResolution()
+    _uiState.update { it.copy(sourceResolutionFailure = null, sourceFailedStreamKey = null) }
     sourceStreamsScope?.cancel()
     sourceStreamsScope = null
     sourceStreamsJob = null
@@ -984,7 +1005,7 @@ internal fun PlayerRuntimeController.switchToSourceStream(
         return
     }
 
-    if (stream.isTorrent()) {
+    if (stream.isTorrent() || stream.hasPinnedHosterContract()) {
         _uiState.update { it.copy(isLoadingSourceStreams = true, sourceStreamsError = null) }
         launchStreamResolution(StreamResolutionOwner.CURRENT_SOURCES, resolve = { resolveDirectDebridStreamIfNeeded(stream, currentSeason, currentEpisode) }) { resolved ->
             if (resolved != null && !resolved.getStreamUrl().isNullOrBlank()) {
@@ -996,7 +1017,8 @@ internal fun PlayerRuntimeController.switchToSourceStream(
                 _uiState.update {
                     it.copy(
                         isLoadingSourceStreams = false,
-                        sourceStreamsError = context.getString(com.nuvio.tv.R.string.player_stream_error_invalid_url)
+                        sourceStreamsError = if (it.sourceResolutionFailure == null)
+                            context.getString(com.nuvio.tv.R.string.player_stream_error_invalid_url) else null
                     )
                 }
             }
@@ -1015,7 +1037,8 @@ internal fun PlayerRuntimeController.switchToSourceStream(
                     _uiState.update {
                         it.copy(
                             isLoadingSourceStreams = false,
-                            sourceStreamsError = context.getString(com.nuvio.tv.R.string.player_stream_error_invalid_url)
+                            sourceStreamsError = if (it.sourceResolutionFailure == null)
+                                context.getString(com.nuvio.tv.R.string.player_stream_error_invalid_url) else null
                         )
                     }
                 }
@@ -1329,6 +1352,7 @@ internal fun PlayerRuntimeController.buildEpisodeRequestKey(type: String, video:
 }
 
 internal fun PlayerRuntimeController.loadStreamsForEpisode(video: Video, forceRefresh: Boolean) {
+    cancelNextEpisodeSourceSelection()
     cancelStreamResolution(StreamResolutionOwner.EPISODE_SOURCES)
     streamRepository.setLocalPluginSearchPaused(false)
     val type = contentType
@@ -1339,6 +1363,12 @@ internal fun PlayerRuntimeController.loadStreamsForEpisode(video: Video, forceRe
 
     val requestKey = buildEpisodeRequestKey(type = type, video = video)
     val state = _uiState.value
+    if (forceRefresh || state.episodeStreamsForVideoId != video.id ||
+        state.episodeStreamsSeason != video.season || state.episodeStreamsEpisode != video.episode) {
+        _uiState.update {
+        it.copy(episodeResolutionFailure = null, episodeFailedStreamKey = null, episodeAttemptedSourceKeys = emptySet())
+    }
+    }
     val hasCachedPayload = state.episodeAllStreams.isNotEmpty() || state.episodeStreamsError != null
     if (!forceRefresh && requestKey == episodeStreamsCacheRequestKey && hasCachedPayload) {
         _uiState.update {
@@ -1547,8 +1577,12 @@ internal fun PlayerRuntimeController.switchToEpisodeStream(
     forcedTargetVideo: Video? = null,
     isAutoPlay: Boolean = false
 ) {
+    if (!isAutoPlay) cancelNextEpisodeSourceSelection()
     cancelStreamResolution()
     val resolutionOwner = if (isAutoPlay) StreamResolutionOwner.AUTOMATIC_NEXT else StreamResolutionOwner.EPISODE_SOURCES
+    _uiState.update {
+        it.copy(episodeResolutionFailure = null, episodeFailedStreamKey = null, episodeAttemptedSourceKeys = emptySet())
+    }
     if (openExternalStreamInBrowser(stream = stream, owner = resolutionOwner)) {
         return
     }
@@ -1582,7 +1616,7 @@ internal fun PlayerRuntimeController.switchToEpisodeStream(
         return
     }
 
-    if (stream.isTorrent()) {
+    if (stream.isTorrent() || stream.hasPinnedHosterContract()) {
         val resolveSeason = forcedTargetVideo?.season ?: _uiState.value.episodeStreamsSeason ?: currentSeason
         val resolveEpisode = forcedTargetVideo?.episode ?: _uiState.value.episodeStreamsEpisode ?: currentEpisode
         val resolveVideoId = forcedTargetVideo?.id ?: _uiState.value.episodeStreamsForVideoId ?: currentVideoId
@@ -1597,7 +1631,8 @@ internal fun PlayerRuntimeController.switchToEpisodeStream(
                 _uiState.update {
                     it.copy(
                         isLoadingEpisodeStreams = false,
-                        episodeStreamsError = context.getString(com.nuvio.tv.R.string.player_stream_error_invalid_url)
+                        episodeStreamsError = if (it.episodeResolutionFailure == null)
+                            context.getString(com.nuvio.tv.R.string.player_stream_error_invalid_url) else null
                     )
                 }
             }
@@ -1619,7 +1654,8 @@ internal fun PlayerRuntimeController.switchToEpisodeStream(
                     _uiState.update {
                         it.copy(
                             isLoadingEpisodeStreams = false,
-                            episodeStreamsError = context.getString(com.nuvio.tv.R.string.player_stream_error_invalid_url)
+                            episodeStreamsError = if (it.episodeResolutionFailure == null)
+                                context.getString(com.nuvio.tv.R.string.player_stream_error_invalid_url) else null
                         )
                     }
                 }
@@ -1719,6 +1755,11 @@ internal fun PlayerRuntimeController.switchToEpisodeStream(
             showEpisodeStreams = false,
             isLoadingEpisodeStreams = false,
             episodeStreamsError = null,
+            episodeResolutionFailure = null,
+            episodeFailedStreamKey = null,
+            episodeAttemptedSourceKeys = emptySet(),
+            sourceResolutionFailure = null,
+            sourceFailedStreamKey = null,
             isTorrentStream = false,
 
             parentalWarnings = emptyList(),
@@ -1841,6 +1882,11 @@ private fun PlayerRuntimeController.switchToEpisodeStreamCommon(
             showEpisodeStreams = false,
             isLoadingEpisodeStreams = false,
             episodeStreamsError = null,
+            episodeResolutionFailure = null,
+            episodeFailedStreamKey = null,
+            episodeAttemptedSourceKeys = emptySet(),
+            sourceResolutionFailure = null,
+            sourceFailedStreamKey = null,
             isTorrentStream = true,
 
             parentalWarnings = emptyList(),
@@ -1872,6 +1918,8 @@ private fun PlayerRuntimeController.switchToEpisodeStreamCommon(
 
 internal fun PlayerRuntimeController.showEpisodeStreamPicker(video: Video, forceRefresh: Boolean = true) {
     _uiState.update {
+        val targetChanged = it.episodeStreamsForVideoId != video.id ||
+            it.episodeStreamsSeason != video.season || it.episodeStreamsEpisode != video.episode
         it.copy(
             showEpisodesPanel = true,
             showEpisodeStreams = true,
@@ -1883,7 +1931,18 @@ internal fun PlayerRuntimeController.showEpisodeStreamPicker(video: Video, force
             showSubtitleTimingDialog = false,
             showSpeedDialog = false,
             showMoreDialog = false,
-            episodesSelectedSeason = video.season ?: it.episodesSelectedSeason
+            episodesSelectedSeason = video.season ?: it.episodesSelectedSeason,
+            episodeStreamsForVideoId = video.id,
+            episodeStreamsSeason = video.season,
+            episodeStreamsEpisode = video.episode,
+            episodeStreamsTitle = video.title,
+            episodeAllStreams = if (targetChanged) emptyList() else it.episodeAllStreams,
+            episodeFilteredStreams = if (targetChanged) emptyList() else it.episodeFilteredStreams,
+            episodeAvailableAddons = if (targetChanged) emptyList() else it.episodeAvailableAddons,
+            episodeSourceChips = if (targetChanged) emptyList() else it.episodeSourceChips,
+            episodeResolutionFailure = if (targetChanged) null else it.episodeResolutionFailure,
+            episodeFailedStreamKey = if (targetChanged) null else it.episodeFailedStreamKey,
+            episodeAttemptedSourceKeys = if (targetChanged) emptySet() else it.episodeAttemptedSourceKeys
         )
     }
     loadEpisodesIfNeeded()
@@ -1910,7 +1969,36 @@ internal suspend fun PlayerRuntimeController.resolveDirectDebridStreamIfNeeded(
     season: Int?,
     episode: Int?,
     nativeVideoId: String? = currentVideoId
-): Stream? = resolveDirectDebridStreamAttempt(stream, season, episode, nativeVideoId).playback
+): Stream? {
+    val owner = streamResolutionOwner
+    val target = streamResolutionTarget(owner)
+    val attempt = resolveDirectDebridStreamAttempt(stream, season, episode, nativeVideoId)
+    currentCoroutineContext().ensureActive()
+    if (owner == StreamResolutionOwner.CURRENT_SOURCES || owner == StreamResolutionOwner.EPISODE_SOURCES) {
+        if (streamResolutionOwner != owner || streamResolutionTarget(owner) != target) {
+            throw CancellationException("Source selection changed")
+        }
+        val failure = attempt.failure.recoveryFailure()
+        if (failure != null) _uiState.update {
+            if (owner == StreamResolutionOwner.CURRENT_SOURCES) {
+                it.copy(sourceResolutionFailure = failure, sourceFailedStreamKey = stream.automaticSourceIdentity(),
+                    sourceStreamsError = null)
+            } else {
+                it.copy(episodeResolutionFailure = failure, episodeFailedStreamKey = stream.automaticSourceIdentity(),
+                    episodeStreamsError = null)
+            }
+        }
+    }
+    return attempt.playback
+}
+
+private fun PlayerRuntimeController.streamResolutionTarget(owner: StreamResolutionOwner?): Triple<String?, Int?, Int?> =
+    if (owner == StreamResolutionOwner.EPISODE_SOURCES) {
+        val state = _uiState.value
+        Triple(state.episodeStreamsForVideoId, state.episodeStreamsSeason, state.episodeStreamsEpisode)
+    } else {
+        Triple(currentVideoId ?: contentId, currentSeason, currentEpisode)
+    }
 
 private suspend fun PlayerRuntimeController.resolveDirectDebridStreamAttempt(
     stream: Stream,
@@ -1961,7 +2049,11 @@ private suspend fun PlayerRuntimeController.resolveDirectDebridStreamAttempt(
                 message = context.getString(com.nuvio.tv.R.string.player_loading_preparing),
                 detail = result.javaClass.simpleName
             )
-            AutomaticStreamAttempt()
+            AutomaticStreamAttempt(failure = when (result) {
+                DirectDebridPlayableResult.MissingApiKey -> DirectDebridResolveResult.MissingApiKey
+                DirectDebridPlayableResult.Error -> DirectDebridResolveResult.Error
+                else -> null
+            })
         }
     }
 }
@@ -1995,6 +2087,14 @@ internal fun PlayerRuntimeController.cancelNextEpisodePreload() {
     nextEpisodePreloadJob?.cancel()
     nextEpisodePreloadJob = null
     nextEpisodePreloadTriggered = false
+}
+
+internal fun PlayerRuntimeController.cancelNextEpisodeSourceSelection() {
+    val job = nextEpisodeAutoPlayJob ?: return
+    if (nextEpisodeAutoPlayJob !== job) return
+    nextEpisodeAutoPlayJob = null
+    _uiState.update { it.copy(postPlayMode = null, postPlayDismissedForCurrentEpisode = true) }
+    job.cancel()
 }
 
 internal fun PlayerRuntimeController.playNextEpisode(userInitiated: Boolean = false) {
@@ -2036,19 +2136,43 @@ internal fun PlayerRuntimeController.playNextEpisode(userInitiated: Boolean = fa
     }
 
     nextEpisodeAutoPlayJob?.cancel()
-    nextEpisodeAutoPlayJob = scope.launch {
+    val pickerTarget = Triple(state.episodeStreamsForVideoId, state.episodeStreamsSeason, state.episodeStreamsEpisode)
+    val nextTarget = Triple(nextVideo.id, nextVideo.season, nextVideo.episode)
+    val autoPlayJob = scope.launch(start = CoroutineStart.LAZY) {
+        val requestJob = currentCoroutineContext().job
         val startingVideoId = currentVideoId
         fun accountOrigin() = debridSettingsDataStore?.let {
             ServicePlaybackOrigin(it.activeProfileId.value, it.activeProfileSelectionRevision, it.activeCredentialRevision)
         }
         val account = accountOrigin()
-        fun isCurrent() = isActive && currentVideoId == startingVideoId && nextEpisodeVideo?.id == nextVideo.id &&
+        fun playbackContextIsCurrent() = isActive && currentVideoId == startingVideoId &&
+            Triple(nextEpisodeVideo?.id, nextEpisodeVideo?.season, nextEpisodeVideo?.episode) == nextTarget &&
             accountOrigin() == account && (account == null || account.profileId == profileId && account.accountRevision >= 0L)
+        fun isCurrent() = playbackContextIsCurrent() && nextEpisodeAutoPlayJob === requestJob &&
+            _uiState.value.let { Triple(it.episodeStreamsForVideoId, it.episodeStreamsSeason, it.episodeStreamsEpisode) == pickerTarget }
+        val attemptedSourceKeys = linkedSetOf<String>()
+        var lastAttemptedSourceKey: String? = null
+        fun openRecoveryPicker(failure: DirectDebridFailure?, forceRefresh: Boolean) {
+            if (!isCurrent()) return
+            _uiState.update { it.copy(postPlayMode = null, postPlayDismissedForCurrentEpisode = true) }
+            if (nextEpisodeAutoPlayJob !== requestJob) return
+            nextEpisodeAutoPlayJob = null
+            showEpisodeStreamPicker(video = nextVideo, forceRefresh = forceRefresh)
+            val attempted = attemptedSourceKeys.toSet()
+            _uiState.update { current ->
+                if (playbackContextIsCurrent() && nextEpisodeAutoPlayJob == null &&
+                    Triple(current.episodeStreamsForVideoId, current.episodeStreamsSeason, current.episodeStreamsEpisode) == nextTarget) {
+                    current.copy(episodeResolutionFailure = failure.takeIf { attempted.isNotEmpty() },
+                        episodeFailedStreamKey = lastAttemptedSourceKey, episodeAttemptedSourceKeys = attempted,
+                        episodeStreamsError = if (attempted.isNotEmpty() && failure != null) null else current.episodeStreamsError)
+                } else current
+            }
+        }
         try {
             streamRepository.setLocalPluginSearchPaused(false)
             val playerSettings = playerSettingsDataStore.playerSettings.first()
             if (!isCurrent()) {
-                _uiState.update { it.copy(postPlayMode = null) }
+                if (nextEpisodeAutoPlayJob === requestJob) _uiState.update { it.copy(postPlayMode = null) }
                 return@launch
             }
             val shouldAutoSelectInManualMode =
@@ -2063,13 +2187,7 @@ internal fun PlayerRuntimeController.playNextEpisode(userInitiated: Boolean = fa
                         !playerSettings.streamAutoPlayNextEpisodeFallbackEnabled) &&
                     playerSettings.streamAutoPlayPreferBingeGroupForNextEpisode
             if (playerSettings.streamAutoPlayMode == StreamAutoPlayMode.MANUAL && !shouldAutoSelectInManualMode) {
-                _uiState.update {
-                    it.copy(
-                        postPlayMode = null,
-                        postPlayDismissedForCurrentEpisode = true,
-                    )
-                }
-                showEpisodeStreamPicker(video = nextVideo, forceRefresh = true)
+                openRecoveryPicker(failure = null, forceRefresh = true)
                 return@launch
             }
 
@@ -2121,8 +2239,8 @@ internal fun PlayerRuntimeController.playNextEpisode(userInitiated: Boolean = fa
                 StreamAutoPlaySelector.orderAddonStreams(data, installedAddonOrder, preferredServerNames)
                     .flatMap { it.streams }
 
-            fun selectStream(streams: List<Stream>, bingeGroupOnly: Boolean = bingeGroupOnlyManualMode): Stream? =
-                StreamAutoPlaySelector.selectAutoPlayStream(
+            fun selectStreams(streams: List<Stream>, bingeGroupOnly: Boolean = bingeGroupOnlyManualMode): Sequence<Stream> =
+                StreamAutoPlaySelector.selectAutoPlayCandidates(
                     streams = streams,
                     mode = effectiveMode,
                     regexPattern = effectiveRegex,
@@ -2138,6 +2256,9 @@ internal fun PlayerRuntimeController.playNextEpisode(userInitiated: Boolean = fa
                     preferBingeGroupInSelection = playerSettings.streamAutoPlayPreferBingeGroupForNextEpisode,
                     bingeGroupOnly = bingeGroupOnly
                 )
+
+            fun selectStream(streams: List<Stream>, bingeGroupOnly: Boolean = bingeGroupOnlyManualMode): Stream? =
+                selectStreams(streams, bingeGroupOnly).firstOrNull()
 
             fun trySelectStream(data: List<AddonStreams>): Stream? = selectStream(rankCandidates(orderedSources(data)))
 
@@ -2269,17 +2390,21 @@ internal fun PlayerRuntimeController.playNextEpisode(userInitiated: Boolean = fa
                 innerJob.cancel()
             }
 
-            val streamToPlay = selectedStream?.let {
+            val outcome = selectedStream?.let {
                 resolveAutomaticStreamFallback(
                     initial = it,
                     ranked = rankCandidates(lastSuccessData?.let(::orderedSources).orEmpty()),
                     eligible = { candidate -> !candidate.isExternal() },
-                    selectNext = { remaining -> selectStream(remaining) },
+                    selectCandidates = { remaining -> selectStreams(remaining) },
                     isCurrent = ::isCurrent
                 ) { candidate ->
+                    val identity = candidate.automaticSourceIdentity()
+                    lastAttemptedSourceKey = identity
+                    attemptedSourceKeys += identity
                     resolveDirectDebridStreamAttempt(candidate, nextVideo.season, nextVideo.episode, nextVideo.id)
-                }.playback
+                }
             }
+            val streamToPlay = outcome?.playback
             if (streamToPlay != null && isCurrent()) {
                 val sourceName = (streamToPlay.name?.takeIf { it.isNotBlank() } ?: streamToPlay.addonName).trim()
                 for (remaining in 3 downTo 1) {
@@ -2297,6 +2422,7 @@ internal fun PlayerRuntimeController.playNextEpisode(userInitiated: Boolean = fa
                     }
                     delay(1000)
                 }
+                if (!isCurrent()) return@launch
                 _uiState.update {
                     it.copy(
                         postPlayMode = null,
@@ -2305,6 +2431,7 @@ internal fun PlayerRuntimeController.playNextEpisode(userInitiated: Boolean = fa
                     )
                 }
                 if (isCurrent()) {
+                    nextEpisodeAutoPlayJob = null
                     switchToEpisodeStream(
                         stream = streamToPlay,
                         forcedTargetVideo = nextVideo,
@@ -2312,29 +2439,22 @@ internal fun PlayerRuntimeController.playNextEpisode(userInitiated: Boolean = fa
                     )
                 }
             } else {
-                _uiState.update {
-                    it.copy(
-                        postPlayMode = null,
-                        postPlayDismissedForCurrentEpisode = true,
-                    )
-                }
-                if (isCurrent()) {
-                    showEpisodeStreamPicker(video = nextVideo, forceRefresh = lastError != null || selectedStream != null)
-                }
+                openRecoveryPicker((outcome?.failure).recoveryFailure(),
+                    forceRefresh = lastError != null || selectedStream != null)
             }
         } catch (e: CancellationException) {
-            if (isActive && !isCurrent()) _uiState.update { it.copy(postPlayMode = null) }
             throw e
         } catch (e: Exception) {
-            _uiState.update {
-                it.copy(
-                    postPlayMode = null,
-                    postPlayDismissedForCurrentEpisode = true,
-                )
+            openRecoveryPicker(DirectDebridResolveResult.Error.recoveryFailure(), forceRefresh = false)
+        } finally {
+            if (nextEpisodeAutoPlayJob === requestJob) {
+                nextEpisodeAutoPlayJob = null
+                _uiState.update { it.copy(postPlayMode = null) }
             }
-            if (isCurrent()) showEpisodeStreamPicker(video = nextVideo, forceRefresh = false)
         }
     }
+    nextEpisodeAutoPlayJob = autoPlayJob
+    autoPlayJob.start()
 }
 
 private fun PlayerRuntimeController.playNextCloudLibraryFile(

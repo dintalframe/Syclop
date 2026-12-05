@@ -166,6 +166,8 @@ private fun settingsSectionSpec(category: SettingsCategory): SettingsSectionSpec
 @Composable
 fun SettingsScreen(
     showBuiltInHeader: Boolean = true,
+    initialStreamingServices: Boolean = false,
+    onSourceRepairBack: () -> Unit = {},
     onNavigateToAddons: () -> Unit = {},
     onNavigateToPlugins: () -> Unit = {},
     onNavigateToAuthQrSignIn: () -> Unit = {},
@@ -210,8 +212,13 @@ fun SettingsScreen(
     val isHorizonStyle = NuvioTheme.settingsUiStyle == SettingsUiStyle.HORIZON
     var selectedCategory by rememberSaveable {
         mutableStateOf(
-            visibleCategories.first()
+            if (initialStreamingServices && SettingsCategory.STREAMING_SERVICES in availableCategories)
+                SettingsCategory.STREAMING_SERVICES else visibleCategories.first()
         )
+    }
+    var sourceRepairEntry by rememberSaveable { mutableStateOf(initialStreamingServices) }
+    LaunchedEffect(selectedCategory) {
+        if (selectedCategory != SettingsCategory.STREAMING_SERVICES) sourceRepairEntry = false
     }
     val selectedRailCategory = settingsRailCategory(selectedCategory)
     var menuReturnCategoryName by rememberSaveable { mutableStateOf<String?>(null) }
@@ -234,7 +241,9 @@ fun SettingsScreen(
     // Saveable so it survives a trip out to one of the screens a category opens. The pane bounces
     // focus back to the rail whenever it gains focus while this is false, so a plain remember made
     // every return from those screens land on the rail rather than where the user had been.
-    var allowDetailAutofocus by rememberSaveable { mutableStateOf(false) }
+    var allowDetailAutofocus by rememberSaveable {
+        mutableStateOf(initialStreamingServices && SettingsCategory.STREAMING_SERVICES in availableCategories)
+    }
     var detailHasFocus by remember { mutableStateOf(false) }
     // The rail item that last had focus. Not the same as the selected category: an external
     // category such as tracking never becomes the selected one, and moving along the rail without
@@ -336,6 +345,7 @@ fun SettingsScreen(
 
     val openSettingsCategory: (SettingsCategory) -> Unit = { category ->
         if (category in availableCategories) {
+            if (category != SettingsCategory.STREAMING_SERVICES) sourceRepairEntry = false
             railFocusCategoryName = settingsRailCategory(category).name
             if (settingsBackTarget(category) != null) menuReturnCategoryName = category.name
             if (category == SettingsCategory.PLUGINS) {
@@ -372,6 +382,8 @@ fun SettingsScreen(
         pendingContentFocusCategory = null
         focusRailCategory(railFocusCategory)
     }
+
+    BackHandler(enabled = sourceRepairEntry) { onSourceRepairBack() }
 
     val focusManager = LocalFocusManager.current
 

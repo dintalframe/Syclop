@@ -34,6 +34,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -86,6 +87,9 @@ import androidx.compose.runtime.withFrameNanos
 import kotlinx.coroutines.launch as coroutineLaunch
 import androidx.compose.ui.res.stringResource
 import com.nuvio.tv.R
+import com.nuvio.tv.core.debrid.EpisodeSourcePolicy
+import com.nuvio.tv.core.player.sourceRecoveryTargetIndex
+import com.nuvio.tv.ui.components.SourceResolutionRecovery
 
 @OptIn(ExperimentalTvMaterial3Api::class)
 @Composable
@@ -100,6 +104,7 @@ internal fun EpisodesSidePanel(
     onAddonFilterSelected: (String?) -> Unit,
     onEpisodeSelected: (Video) -> Unit,
     onStreamSelected: (Stream) -> Unit,
+    onOpenSettings: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     LaunchedEffect(
@@ -149,7 +154,8 @@ internal fun EpisodesSidePanel(
                         onBackToEpisodes = onBackToEpisodes,
                         onReload = onReloadEpisodeStreams,
                         onAddonFilterSelected = onAddonFilterSelected,
-                        onStreamSelected = onStreamSelected
+                        onStreamSelected = onStreamSelected,
+                        onOpenSettings = onOpenSettings
                     )
                 } else {
                     EpisodesListView(
@@ -170,7 +176,8 @@ private fun EpisodeStreamsView(
     onBackToEpisodes: () -> Unit,
     onReload: () -> Unit,
     onAddonFilterSelected: (String?) -> Unit,
-    onStreamSelected: (Stream) -> Unit
+    onStreamSelected: (Stream) -> Unit,
+    onOpenSettings: () -> Unit
 ) {
     val isRtl = androidx.compose.ui.platform.LocalLayoutDirection.current == androidx.compose.ui.unit.LayoutDirection.Rtl
     val streamListState = rememberLazyListState()
@@ -213,6 +220,7 @@ private fun EpisodeStreamsView(
         }
     }
     val firstStreamKey = streamKeys.firstOrNull()
+    val latestStreamKeys = rememberUpdatedState(streamKeys)
     val streamFocusRequesters = remember { mutableMapOf<String, FocusRequester>() }
     streamKeys.forEach { key ->
         streamFocusRequesters.getOrPut(key) { /* The remembered map preserves identity. */ @Suppress("RememberInComposition") FocusRequester() }
@@ -222,9 +230,10 @@ private fun EpisodeStreamsView(
     var focusedStreamKey by remember { mutableStateOf<String?>(null) }
     var backButtonHasFocus by remember { mutableStateOf(false) }
     var chipsHasFocus by remember { mutableStateOf(false) }
+    var recoveryActionsHaveFocus by remember { mutableStateOf(false) }
 
-    LaunchedEffect(streamKeys, focusedStreamKey, userMovedFromFirstResult) {
-        if (!userMovedFromFirstResult) return@LaunchedEffect
+    LaunchedEffect(streamKeys, focusedStreamKey, userMovedFromFirstResult, listHasFocus) {
+        if (!userMovedFromFirstResult || !listHasFocus) return@LaunchedEffect
         val key = focusedStreamKey ?: return@LaunchedEffect
         val newIndex = streamKeys.indexOf(key)
         if (newIndex < 0) return@LaunchedEffect
@@ -233,7 +242,7 @@ private fun EpisodeStreamsView(
         if (newIndex < firstVisible || newIndex > lastVisible) {
             streamListState.scrollToItem(newIndex)
         }
-        if (backButtonHasFocus || chipsHasFocus) return@LaunchedEffect
+        if (backButtonHasFocus || chipsHasFocus || recoveryActionsHaveFocus) return@LaunchedEffect
         val requester = streamFocusRequesters[key]
         if (requester != null) {
             withFrameNanos { }
@@ -241,8 +250,8 @@ private fun EpisodeStreamsView(
         }
     }
 
-    LaunchedEffect(uiState.isLoadingEpisodeStreams, firstStreamKey, userMovedFromFirstResult, firstResultFocusAssigned) {
-        if (!uiState.isLoadingEpisodeStreams && firstStreamKey != null &&
+    LaunchedEffect(uiState.isLoadingEpisodeStreams, firstStreamKey, userMovedFromFirstResult, firstResultFocusAssigned, uiState.episodeResolutionFailure) {
+        if (uiState.episodeResolutionFailure == null && !uiState.isLoadingEpisodeStreams && firstStreamKey != null &&
             !userMovedFromFirstResult && !firstResultFocusAssigned
         ) {
             firstResultFocusAssigned = true
@@ -265,9 +274,9 @@ private fun EpisodeStreamsView(
         trackedFirstStreamKey = firstStreamKey
     }
 
-    LaunchedEffect(firstStreamFocusRequestId) {
+    LaunchedEffect(firstStreamFocusRequestId, uiState.episodeResolutionFailure) {
         val requestedKey = firstStreamKey
-        if (firstStreamFocusRequestId <= 0 || requestedKey == null) return@LaunchedEffect
+        if (firstStreamFocusRequestId <= 0 || requestedKey == null || uiState.episodeResolutionFailure != null) return@LaunchedEffect
         streamListState.scrollToItem(0)
         repeat(30) {
             withFrameNanos { }
@@ -380,9 +389,41 @@ private fun EpisodeStreamsView(
 
     Spacer(modifier = Modifier.height(NuvioTheme.spacing.lg))
 
+    uiState.episodeResolutionFailure?.let { failure ->
+        val target = remember(uiState.episodeFilteredStreams, uiState.episodeFailedStreamKey,
+            uiState.contentType, uiState.episodeStreamsEpisode, uiState.episodeAttemptedSourceKeys) {
+            sourceRecoveryTargetIndex(uiState.episodeFilteredStreams, uiState.episodeFailedStreamKey,
+                EpisodeSourcePolicy.isEpisodeRequest(uiState.contentType, uiState.episodeStreamsEpisode),
+                attemptedSourceIdentities = uiState.episodeAttemptedSourceKeys)
+        }
+        SourceResolutionRecovery(failure, uiState.episodeFailedStreamKey, target != null,
+            onChooseAlternative = {
+                val key = target?.let { streamKeys[it] } ?: return@SourceResolutionRecovery
+                userMovedFromFirstResult = true
+                firstResultFocusAssigned = true
+                focusJob?.cancel()
+                focusJob = scope.coroutineLaunch {
+                    repeat(3) {
+                        val index = latestStreamKeys.value.indexOf(key)
+                        if (index < 0 || backButtonHasFocus || chipsHasFocus) return@coroutineLaunch
+                        streamListState.scrollToItem(index)
+                        withFrameNanos { }
+                        if (backButtonHasFocus || chipsHasFocus) return@coroutineLaunch
+                        if (runCatching { streamFocusRequesters[key]?.requestFocus() }.getOrNull() == true) return@coroutineLaunch
+                    }
+                }
+            }, onReload = {
+                focusJob?.cancel()
+                userMovedFromFirstResult = false
+                firstResultFocusAssigned = false
+                onReload()
+            }, onOpenSettings = onOpenSettings,
+            modifier = Modifier.onFocusChanged { recoveryActionsHaveFocus = it.hasFocus })
+    }
+
     // --- Content ---
     when {
-        uiState.isLoadingEpisodeStreams -> {
+        uiState.isLoadingEpisodeStreams && uiState.episodeFilteredStreams.isEmpty() -> {
             Box(
                 modifier = Modifier
                     .fillMaxWidth()

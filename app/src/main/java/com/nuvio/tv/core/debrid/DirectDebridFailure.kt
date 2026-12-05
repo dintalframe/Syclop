@@ -9,7 +9,8 @@ import java.util.Locale
 import java.util.TimeZone
 
 enum class DirectDebridFailureReason {
-    PROCESSING, AUTH_EXPIRED, RATE_LIMITED, TIMED_OUT, WRONG_EPISODE, NETWORK_FAILURE, SOURCE_REJECTED, UNAVAILABLE
+    PROCESSING, AUTH_EXPIRED, RATE_LIMITED, TIMED_OUT, WRONG_EPISODE, NETWORK_FAILURE, SOURCE_REJECTED, UNAVAILABLE,
+    NOT_READY, ACCOUNT_REQUIRED, RESOLUTION_FAILED
 }
 
 /** Fixed classifications only: no remote message, URL, filename or credential is retained. */
@@ -28,6 +29,9 @@ data class DirectDebridFailure(
         DirectDebridFailureReason.NETWORK_FAILURE -> R.string.syclop_resolver_network_failure
         DirectDebridFailureReason.SOURCE_REJECTED -> R.string.syclop_resolver_source_rejected
         DirectDebridFailureReason.UNAVAILABLE -> R.string.syclop_resolver_unavailable
+        DirectDebridFailureReason.NOT_READY -> R.string.syclop_debrid_not_ready
+        DirectDebridFailureReason.ACCOUNT_REQUIRED -> R.string.debrid_missing_api_key
+        DirectDebridFailureReason.RESOLUTION_FAILED -> R.string.debrid_resolution_failed
     }
 
     internal fun localizedMessage(resources: Resources): String {
@@ -42,9 +46,19 @@ data class DirectDebridFailure(
     }
 }
 
+/** Generic resolver outcomes do not imply an account expired or a network request failed. */
+internal fun DirectDebridResolveResult?.recoveryFailure(): DirectDebridFailure? = when (this) {
+    is DirectDebridResolveResult.Failure -> detail
+    DirectDebridResolveResult.NotCached -> DirectDebridFailure(DirectDebridFailureReason.NOT_READY)
+    DirectDebridResolveResult.MissingApiKey -> DirectDebridFailure(DirectDebridFailureReason.ACCOUNT_REQUIRED)
+    DirectDebridResolveResult.Error -> DirectDebridFailure(DirectDebridFailureReason.RESOLUTION_FAILED)
+    else -> null
+}
+
 internal fun DirectDebridResolveResult?.canTryAnotherSource(): Boolean = when (this) {
     DirectDebridResolveResult.NotCached -> true
     is DirectDebridResolveResult.Failure -> detail.anotherProviderHadSourceFailure || when (detail.reason) {
+        DirectDebridFailureReason.NOT_READY,
         DirectDebridFailureReason.PROCESSING,
         DirectDebridFailureReason.UNAVAILABLE,
         DirectDebridFailureReason.SOURCE_REJECTED,

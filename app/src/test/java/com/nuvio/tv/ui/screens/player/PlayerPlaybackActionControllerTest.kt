@@ -581,6 +581,16 @@ class PlayerPlaybackActionControllerTest {
         assertTrue(fixture.ui.value.showEpisodeStreams)
         assertEquals("tt-fixture:1:1", fixture.ui.value.currentVideoId)
         assertNull(fixture.ui.value.postPlayMode)
+        assertTrue(fixture.ui.value.postPlayDismissedForCurrentEpisode)
+        assertNull(fixture.controller.nextEpisodeAutoPlayJob)
+        verify(exactly = 1) { fixture.controller.loadStreamsForEpisode(next, true) }
+
+        fixture.controller.onEvent(PlayerEvent.OnDismissEpisodesPanel)
+        runCurrent()
+
+        assertFalse(fixture.ui.value.showEpisodesPanel)
+        assertFalse(fixture.ui.value.showEpisodeStreams)
+        assertNull(fixture.ui.value.postPlayMode)
         verify(exactly = 1) { fixture.controller.loadStreamsForEpisode(next, true) }
         verify(exactly = 0) { fixture.player.play() }
         verify(exactly = 0) { fixture.player.setMediaSource(any()) }
@@ -698,6 +708,10 @@ class PlayerPlaybackActionControllerTest {
         every { controller._exoPlayer } returns player
         every { controller.currentInternalPlayerEngine } returns InternalPlayerEngine.EXOPLAYER
         every { controller.scope } returns backgroundScope
+        var nextJob: Job? = null
+        every { controller.nextEpisodeAutoPlayJob } answers { nextJob }
+        every { controller.nextEpisodeAutoPlayJob = any() } answers { nextJob = firstArg() }
+        every { controller.episodeStreamsScope } returns null
         var currentStreamUrl = ""
         var currentHeaders = emptyMap<String, String>()
         every { controller.currentStreamUrl } answers { currentStreamUrl }
