@@ -26,10 +26,10 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -40,7 +40,6 @@ import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.withFrameNanos
-import androidx.compose.ui.AbsoluteAlignment
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -48,25 +47,21 @@ import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.CompositingStrategy
 import androidx.compose.ui.graphics.graphicsLayer
-import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.style.TextAlign
-import androidx.compose.ui.text.style.TextDirection
 import androidx.compose.ui.text.style.TextOverflow
-import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.unit.dp
 import androidx.hilt.navigation.compose.hiltViewModel
 import androidx.compose.ui.platform.LocalLifecycleOwner
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.rememberLazyListState
-import androidx.compose.foundation.lazy.LazyRow
-import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
 import android.view.KeyEvent
 import androidx.compose.ui.input.key.Key
@@ -82,7 +77,6 @@ import com.nuvio.tv.ui.components.SyclopBrandState
 import com.nuvio.tv.core.party.PartySource
 import com.nuvio.tv.core.party.matches
 import com.nuvio.tv.ui.util.contentTextDirection
-import com.nuvio.tv.ui.util.toAbsoluteAlignment
 import com.nuvio.tv.ui.util.localizeEpisodeTitle
 import androidx.tv.material3.Border
 import androidx.tv.material3.Card
@@ -107,6 +101,7 @@ import com.nuvio.tv.ui.components.P2pConsentDialog
 import com.nuvio.tv.ui.components.StreamBadgeChips
 import com.nuvio.tv.ui.screens.player.LoadingOverlay
 import com.nuvio.tv.ui.screens.player.AddonFilterChips
+import com.nuvio.tv.ui.screens.player.SourceProvidersHeading
 import com.nuvio.tv.ui.theme.NuvioTheme
 import com.nuvio.tv.ui.navigation.sourceSelectionRestoreTarget
 import androidx.compose.runtime.DisposableEffect
@@ -625,6 +620,7 @@ internal fun StreamBackdrop(
 
     Box(modifier = modifier
         .fillMaxSize()
+        .background(backgroundColor)
         .graphicsLayer { compositingStrategy = CompositingStrategy.Offscreen }
     ) {
         // Backdrop image
@@ -676,7 +672,7 @@ private fun StreamGradientLayer(
 }
 
 @Composable
-private fun LeftContentSection(
+internal fun LeftContentSection(
     title: String,
     logo: String?,
     isEpisode: Boolean,
@@ -690,7 +686,7 @@ private fun LeftContentSection(
 ) {
     val context = LocalContext.current
     var logoLoadFailed by remember(logo) { mutableStateOf(false) }
-    val density = LocalDensity.current
+    var logoLoaded by remember(logo) { mutableStateOf(false) }
     val logoModel = remember(context, logo) {
         logo?.let { image ->
             ImageRequest.Builder(context)
@@ -710,22 +706,36 @@ private fun LeftContentSection(
             verticalArrangement = Arrangement.Center,
             horizontalAlignment = Alignment.Start,
             modifier = Modifier.fillMaxWidth()
+                .clip(RoundedCornerShape(18.dp))
+                .background(NuvioTheme.colors.BackgroundElevated.copy(alpha = 0.94f))
+                .border(1.dp, NuvioTheme.colors.BorderMuted, RoundedCornerShape(18.dp))
+                .padding(NuvioTheme.spacing.xl)
         ) {
+            Text(stringResource(R.string.source_picker_context),
+                style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
+                color = NuvioTheme.colors.Secondary, maxLines = 2, overflow = TextOverflow.Ellipsis)
+            Spacer(Modifier.height(NuvioTheme.spacing.lg))
             if (logoModel != null && !logoLoadFailed) {
+                Box(Modifier.fillMaxWidth().height(96.dp), contentAlignment = Alignment.CenterStart) {
                 AsyncImage(
                     model = logoModel,
-                    contentDescription = title,
+                    contentDescription = title.takeIf { logoLoaded },
                     onError = { logoLoadFailed = true },
+                    onSuccess = { logoLoaded = true },
                     modifier = Modifier
                         .fillMaxWidth()
                         .height(96.dp),
                     contentScale = ContentScale.Fit,
                     alignment = Alignment.CenterStart
                 )
+                if (!logoLoaded) Text(title,
+                    style = MaterialTheme.typography.headlineMedium.copy(textDirection = title.contentTextDirection()),
+                    color = NuvioTheme.colors.TextPrimary, maxLines = 3, overflow = TextOverflow.Ellipsis)
+                }
             } else {
                 Text(
                     text = title,
-                    style = MaterialTheme.typography.displaySmall,
+                    style = MaterialTheme.typography.headlineMedium.copy(textDirection = title.contentTextDirection()),
                     color = NuvioTheme.colors.TextPrimary,
                     maxLines = 3,
                     overflow = TextOverflow.Ellipsis,
@@ -867,6 +877,7 @@ internal fun RightStreamSection(
         else -> null
     }
     val refreshFocusRequester = remember { FocusRequester() }
+    val searchDetailsFocusRequester = remember { FocusRequester() }
     val reviewFiltersFocusRequester = remember { FocusRequester() }
     val allFocusRequester = remember { FocusRequester() }
     val addonFocusRequesters = remember { mutableMapOf<String, FocusRequester>() }
@@ -933,7 +944,10 @@ internal fun RightStreamSection(
         focusJob?.cancel()
         focusJob = scope.coroutineLaunch {
             withFrameNanos { }
-            runCatching { chipFocusRequesters[index].requestFocus() }
+            runCatching {
+                if (orderedAddonNames.isEmpty()) searchDetailsFocusRequester.requestFocus()
+                else chipFocusRequesters[index].requestFocus()
+            }
         }
     }
 
@@ -983,7 +997,7 @@ internal fun RightStreamSection(
             Column(
                 modifier = Modifier
                     .fillMaxSize()
-                    .clip(RoundedCornerShape(NuvioTheme.radii.md))
+                    .clip(RoundedCornerShape(18.dp))
                     .then(
                         if (hazeState != null) {
                             Modifier.hazeEffect(state = hazeState) {
@@ -997,12 +1011,13 @@ internal fun RightStreamSection(
                     )
                     .background(
                         if (hazeState != null) {
-                            Color(0xFF1C1C1E).copy(alpha = 0.65f)
+                            NuvioTheme.colors.BackgroundElevated.copy(alpha = 0.92f)
                         } else {
-                            NuvioTheme.colors.BackgroundCard.copy(alpha = 0.92f)
+                            NuvioTheme.colors.BackgroundElevated
                         }
                     )
-                    .padding(NuvioTheme.spacing.lg)
+                    .border(1.dp, NuvioTheme.colors.BorderMuted, RoundedCornerShape(18.dp))
+                    .padding(NuvioTheme.spacing.xl)
             ) {
                 Row(
                     modifier = Modifier.fillMaxWidth().padding(bottom = NuvioTheme.spacing.md),
@@ -1011,8 +1026,11 @@ internal fun RightStreamSection(
                 ) {
                     Text(
                         text = stringResource(R.string.split_watch_choose_source),
+                        modifier = Modifier.weight(1f),
                         style = MaterialTheme.typography.headlineSmall,
-                        color = NuvioTheme.colors.TextPrimary
+                        color = NuvioTheme.colors.TextPrimary,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis
                     )
                     if (streams.isNotEmpty()) {
                         Text(
@@ -1027,7 +1045,7 @@ internal fun RightStreamSection(
                     Box(
                         modifier = Modifier
                             .padding(bottom = NuvioTheme.spacing.sm)
-                            .height(36.dp)
+                            .heightIn(min = 36.dp)
                             .clip(RoundedCornerShape(20.dp))
                             .background(NuvioTheme.colors.BackgroundCard)
                             .border(NuvioTheme.spacing.hairline, NuvioTheme.colors.Border, RoundedCornerShape(20.dp))
@@ -1062,12 +1080,14 @@ internal fun RightStreamSection(
                 }
 
                 // Addon filter chips
-                Box(modifier = Modifier.height(NuvioTheme.spacing.huge)) {
+                Box {
                     androidx.compose.animation.AnimatedVisibility(
                         visible = displaySourceChips.isNotEmpty() || (!isLoading && displayAddons.isNotEmpty()),
                         enter = fadeIn(animationSpec = tween(300)),
                         exit = fadeOut(animationSpec = tween(300))
                     ) {
+                        Column(verticalArrangement = Arrangement.spacedBy(NuvioTheme.spacing.xs)) {
+                        SourceProvidersHeading(displaySourceChips)
                         AddonFilterChips(
                             addons = displayAddons,
                             sourceChips = displaySourceChips,
@@ -1084,6 +1104,7 @@ internal fun RightStreamSection(
                             externalOrderedNames = orderedAddonNames,
                             debugTag = "StreamScreen"
                         )
+                        }
                     }
                 }
 
@@ -1092,7 +1113,8 @@ internal fun RightStreamSection(
                         userMovedFromFirstResult = true
                         showSearchDetails = !showSearchDetails
                     },
-                    modifier = Modifier.padding(horizontal = NuvioTheme.spacing.sm, vertical = NuvioTheme.spacing.xs),
+                    modifier = Modifier.focusRequester(searchDetailsFocusRequester)
+                        .padding(horizontal = NuvioTheme.spacing.sm, vertical = NuvioTheme.spacing.xs),
                     colors = androidx.tv.material3.ButtonDefaults.colors(
                         containerColor = Color.Transparent, contentColor = NuvioTheme.extendedColors.textSecondary,
                         focusedContainerColor = NuvioTheme.colors.Secondary, focusedContentColor = NuvioTheme.colors.OnSecondary)
@@ -1102,14 +1124,14 @@ internal fun RightStreamSection(
                 }
                 if (showSearchDetails) {
                     Text(text = stringResource(R.string.syclop_debrid_playback_path),
-                        style = MaterialTheme.typography.labelMedium, color = Color.White,
+                        style = MaterialTheme.typography.labelMedium, color = NuvioTheme.colors.TextSecondary,
                         modifier = Modifier.padding(horizontal = NuvioTheme.spacing.sm))
                     Text(text = stringResource(R.string.source_bitrate_confidence),
-                        style = MaterialTheme.typography.labelMedium, color = Color.White,
+                        style = MaterialTheme.typography.labelMedium, color = NuvioTheme.colors.TextSecondary,
                         modifier = Modifier.padding(horizontal = NuvioTheme.spacing.sm))
                     if (searchDiagnostics.isNotEmpty()) {
                         Text(text = searchDiagnosticSummary.summary(), style = MaterialTheme.typography.labelMedium,
-                            color = Color.White, modifier = Modifier.padding(horizontal = NuvioTheme.spacing.sm,
+                            color = NuvioTheme.colors.TextSecondary, modifier = Modifier.padding(horizontal = NuvioTheme.spacing.sm,
                                 vertical = NuvioTheme.spacing.xs))
                     }
                 }
@@ -1585,55 +1607,56 @@ internal fun StreamCard(
     onFocusChanged: ((Boolean) -> Unit)? = null,
     onUpKey: (() -> Unit)? = null,
     outlined: Boolean = false,
-    label: String? = null
+    label: String? = null,
+    isCurrentStream: Boolean = false
 ) {
     val context = LocalContext.current
-    val density = LocalDensity.current
-    val unknownStreamLabel = stringResource(R.string.stream_unknown)
     val compactDisplay = remember(stream, showFileSizeBadges) {
         com.nuvio.tv.core.debrid.NativeDebridSourceCards.compactDisplay(stream,
             fileSizeShownInBadges = showFileSizeBadges && stream.behaviorHints?.videoSize != null)
     }
-    val fullStreamName = remember(stream, unknownStreamLabel) {
+    val unknownStreamLabel = stringResource(R.string.stream_unknown)
+    val streamName = if (showTechnicalDetails) {
         com.nuvio.tv.core.debrid.NativeDebridSourceCards.displayText(stream.getDisplayNameOrNull())
-            ?: com.nuvio.tv.core.debrid.NativeDebridSourceCards.displayText(stream.title) ?: unknownStreamLabel
-    }
-    val streamName = if (showTechnicalDetails) fullStreamName else compactDisplay.title ?: unknownStreamLabel
+            ?: compactDisplay.title ?: unknownStreamLabel
+    } else compactDisplay.title ?: unknownStreamLabel
     val streamDescription = if (showTechnicalDetails) {
-        remember(stream) { com.nuvio.tv.core.debrid.NativeDebridSourceCards.displayDescription(stream) }
+        com.nuvio.tv.core.debrid.NativeDebridSourceCards.displayDescription(stream)
     } else compactDisplay.description
-    val visibleBadges = remember(stream.badges) { com.nuvio.tv.core.debrid.NativeDebridSourceCards.compactBadges(stream.badges) }
-    val hasBadges = visibleBadges.isNotEmpty() || (showFileSizeBadges && stream.behaviorHints?.videoSize != null) || reserveBadgeSpace
-    val cardShape = RoundedCornerShape(NuvioTheme.radii.md)
-    val hasGradientFocusRing = NuvioTheme.palette.focusRingGradient.size > 1
-
-    var isFocused by remember { mutableStateOf(false) }
-
-    // Track whether badges transitioned from empty to non-empty while this
-    // card was composed. If they did, we animate. If the card enters
-    // composition with badges already present (tab switch), no animation.
-    val hadBadgesOnFirstComposition = remember { visibleBadges.isNotEmpty() }
-    val shouldAnimateBadges = visibleBadges.isNotEmpty() && !hadBadgesOnFirstComposition
-    // Pre-upscale: decode at 2× target pixels so the hardware compositor
-    // has enough pixel data for smooth edges inside Card RenderNodes.
-    val logoDecodeSize = remember(density) {
-        with(density) { NuvioTheme.spacing.xxl.roundToPx() } * 2
+    val visibleBadges = remember(stream.badges) {
+        com.nuvio.tv.core.debrid.NativeDebridSourceCards.compactBadges(stream.badges)
     }
+    val hasBadges = visibleBadges.isNotEmpty() || (showFileSizeBadges && stream.behaviorHints?.videoSize != null)
+    val providerName = remember(stream.addonName, stream.pluginSourceName) {
+        listOfNotNull(stream.addonName, stream.pluginSourceName)
+            .mapNotNull(com.nuvio.tv.core.debrid.NativeDebridSourceCards::displayText)
+            .filter { com.nuvio.tv.core.debrid.NativeDebridSourceCards.visibleAddonName(it) }
+            .distinct().joinToString(" · ")
+    }
+    val checkedQuality = remember(stream.nativeFileMetadata?.verifiedTracks) {
+        stream.nativeFileMetadata?.verifiedTracks?.let(com.nuvio.tv.core.mediafacts.SourceMediaFormatFacts::summary)
+    }
+    val reportedQuality = remember(stream) { com.nuvio.tv.core.debrid.ReportedStreamFacts.qualitySummary(stream) }
+    val nativeBitrate = remember(stream.nativeFileMetadata) {
+        com.nuvio.tv.core.debrid.StreamBitrateFacts.estimatedBitsPerSecond(stream)
+    }
+    val reportedBitrate = remember(stream) { com.nuvio.tv.core.debrid.ReportedStreamFacts.bitrateLabel(stream) }
+    val cardShape = RoundedCornerShape(18.dp)
+    val status = if (isCurrentStream) stringResource(R.string.sources_playing) else label
+    var isFocused by remember { mutableStateOf(false) }
+    val hadBadgesOnFirstComposition = remember { visibleBadges.isNotEmpty() }
+    val density = LocalDensity.current
+    val logoDecodeSize = with(density) { 24.dp.roundToPx() } * 2
     val addonLogoModel = remember(context, stream.addonLogo, logoDecodeSize) {
         stream.addonLogo?.let { logo ->
-            ImageRequest.Builder(context)
-                .data(logo)
-                .size(width = logoDecodeSize, height = logoDecodeSize)
-                .memoryCacheKey("${logo}_${logoDecodeSize}x${logoDecodeSize}")
-                .crossfade(false)
-                .build()
+            ImageRequest.Builder(context).data(logo).size(logoDecodeSize).crossfade(false).build()
         }
     }
 
     Card(
         onClick = onClick,
-        modifier = Modifier
-            .fillMaxWidth()
+        modifier = Modifier.fillMaxWidth()
+            .semantics { selected = isCurrentStream }
             .then(if (focusRequester != null) Modifier.focusRequester(focusRequester) else Modifier)
             .onFocusChanged {
                 isFocused = it.isFocused
@@ -1646,196 +1669,98 @@ internal fun StreamCard(
             } else Modifier),
         colors = CardDefaults.colors(
             containerColor = NuvioTheme.colors.BackgroundElevated,
-            focusedContainerColor = NuvioTheme.colors.BackgroundElevated
+            focusedContainerColor = NuvioTheme.colors.BackgroundCard
         ),
         shape = CardDefaults.shape(shape = cardShape),
-        border = if (hasGradientFocusRing) {
-            CardDefaults.border(
-                border = outlineBorder(outlined, cardShape),
-                focusedBorder = Border(
-                    border = NuvioTheme.focusRing.border(NuvioTheme.spacing.xxs),
-                    shape = cardShape
-                )
-            )
-        } else {
-            CardDefaults.border(
-                border = outlineBorder(outlined, cardShape),
-                focusedBorder = Border(
-                    border = NuvioTheme.focusRing.border(NuvioTheme.spacing.xxs),
-                    shape = cardShape
-                )
-            )
-        },
+        border = CardDefaults.border(
+            border = Border(border = BorderStroke(1.dp,
+                if (outlined || isCurrentStream) NuvioTheme.colors.Secondary.copy(alpha = 0.65f)
+                else NuvioTheme.colors.BorderMuted), shape = cardShape),
+            focusedBorder = Border(border = NuvioTheme.focusRing.border(NuvioTheme.spacing.xxs), shape = cardShape)
+        ),
         scale = CardDefaults.scale(focusedScale = 1f)
     ) {
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = NuvioTheme.spacing.lg, vertical = 10.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(NuvioTheme.spacing.lg)
+        Column(
+            modifier = Modifier.fillMaxWidth().padding(NuvioTheme.spacing.lg),
+            verticalArrangement = Arrangement.spacedBy(NuvioTheme.spacing.sm)
         ) {
-            Column(
-                modifier = Modifier.weight(1f),
-                verticalArrangement = Arrangement.spacedBy(NuvioTheme.spacing.xs)
-            ) {
-                if (hasBadges && badgePlacement == StreamBadgePlacement.TOP) {
-                    if (visibleBadges.isNotEmpty() || (showFileSizeBadges && stream.behaviorHints?.videoSize != null)) {
-                        StreamBadgeChips(
-                            badges = visibleBadges,
-                            fileSizeBytes = stream.behaviorHints?.videoSize,
-                            showFileSizeBadge = showFileSizeBadges,
-                            animate = shouldAnimateBadges,
-                            focused = isFocused,
-                            maxRows = if (showTechnicalDetails) Int.MAX_VALUE else 2
-                        )
-                    } else {
-                        Spacer(modifier = Modifier.height(20.dp))
-                    }
-                    Spacer(modifier = Modifier.height(NuvioTheme.spacing.xxs))
+            // Status has its own space so long release names cannot push it off screen.
+            if (providerName.isNotBlank() || status != null) {
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(NuvioTheme.spacing.sm)) {
+                if (showAddonLogo && addonLogoModel != null && providerName.isNotBlank()) {
+                    AsyncImage(model = addonLogoModel, contentDescription = null,
+                        modifier = Modifier.size(24.dp).clip(RoundedCornerShape(NuvioTheme.radii.xs)),
+                        contentScale = ContentScale.Fit)
                 }
-
-                Row(
-                    modifier = Modifier.align(streamName.contentTextDirection().toAbsoluteAlignment()),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(NuvioTheme.spacing.sm)
-                ) {
-                    Text(
-                        text = streamName,
-                        modifier = Modifier.weight(1f, fill = false),
-                        style = MaterialTheme.typography.titleMedium.copy(
-                            textDirection = streamName.contentTextDirection()
-                        ),
-                        color = NuvioTheme.colors.TextPrimary,
-                        maxLines = 2,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                    if (label != null) {
-                        Text(
-                            text = label,
-                            style = MaterialTheme.typography.labelMedium,
-                            color = NuvioTheme.colors.Secondary,
-                            maxLines = 1
-                        )
-                    }
-                }
-
-                if (showTechnicalDetails) {
-                stream.nativeFileMetadata?.verifiedTracks?.let { facts ->
-                    com.nuvio.tv.core.mediafacts.SourceMediaFormatFacts.summary(facts)?.let { summary ->
-                        Text(text = "Checked source file: $summary", style = MaterialTheme.typography.labelMedium,
-                            color = NuvioTheme.colors.TextPrimary)
-                    }
-                }
-                stream.nativeFileMetadata?.selectedFileBytes?.takeIf { it > 0L }?.let { bytes ->
-                    Text(text = "Selected file: ${android.text.format.Formatter.formatShortFileSize(context, bytes)}",
-                        style = MaterialTheme.typography.labelMedium, color = NuvioTheme.extendedColors.textSecondary)
-                }
-                val reportedQuality = remember(stream) { com.nuvio.tv.core.debrid.ReportedStreamFacts.qualitySummary(stream) }
-                reportedQuality?.let { summary ->
-                    Text(text = "Reported quality (unverified): $summary", style = MaterialTheme.typography.labelMedium,
-                        color = NuvioTheme.extendedColors.textSecondary, maxLines = 2, overflow = TextOverflow.Ellipsis)
-                }
-                val nativeBitrate = com.nuvio.tv.core.debrid.StreamBitrateFacts.estimatedBitsPerSecond(stream)
-                val reportedBitrate = remember(stream) { com.nuvio.tv.core.debrid.ReportedStreamFacts.bitrateLabel(stream) }
-                if (nativeBitrate != null || reportedBitrate == null) {
-                    Text(text = com.nuvio.tv.core.debrid.StreamBitrateFacts.label(stream),
-                        style = MaterialTheme.typography.labelMedium, color = NuvioTheme.extendedColors.textSecondary)
-                }
-                reportedBitrate?.let { reported ->
-                    Text(text = reported, style = MaterialTheme.typography.labelMedium,
-                        color = NuvioTheme.extendedColors.textSecondary, maxLines = 2, overflow = TextOverflow.Ellipsis)
-                }
-
-                }
-
-                com.nuvio.tv.core.debrid.NativeDebridSourceCards.displayText(stream.pluginSourceName)
-                    ?.takeIf { it.isNotBlank() && it != stream.addonName &&
-                        com.nuvio.tv.core.debrid.NativeDebridSourceCards.visibleAddonName(it) }?.let { sourceName ->
-                    Text(
-                        text = sourceName,
-                        style = MaterialTheme.typography.labelMedium.copy(
-                            textDirection = sourceName.contentTextDirection()
-                        ),
-                        color = NuvioTheme.extendedColors.textSecondary,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                }
-
-                streamDescription?.let { description ->
-                    if (description.isNotBlank() && description != streamName) {
-                        Text(
-                            text = description,
-                            modifier = Modifier.align(description.contentTextDirection().toAbsoluteAlignment()),
-                            style = MaterialTheme.typography.bodyMedium.copy(
-                                textDirection = description.contentTextDirection()
-                            ),
-                            color = NuvioTheme.extendedColors.textSecondary,
-                            maxLines = if (showTechnicalDetails) Int.MAX_VALUE else 2,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                    }
-                }
-
-                if (hasBadges && badgePlacement == StreamBadgePlacement.BOTTOM) {
-                    if (visibleBadges.isNotEmpty() || (showFileSizeBadges && stream.behaviorHints?.videoSize != null)) {
-                        StreamBadgeChips(
-                            badges = visibleBadges,
-                            fileSizeBytes = stream.behaviorHints?.videoSize,
-                            showFileSizeBadge = showFileSizeBadges,
-                            animate = shouldAnimateBadges,
-                            focused = isFocused,
-                            maxRows = if (showTechnicalDetails) Int.MAX_VALUE else 2,
-                            modifier = Modifier.padding(top = NuvioTheme.spacing.xxs)
-                        )
-                    } else {
-                        Spacer(modifier = Modifier.height(22.dp))
-                    }
+                if (providerName.isNotBlank()) Text(stringResource(R.string.source_provider_name, providerName),
+                    modifier = Modifier.weight(1f),
+                    style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold,
+                        textDirection = providerName.contentTextDirection()),
+                    color = NuvioTheme.colors.Secondary, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                else Spacer(Modifier.weight(1f))
+                if (status != null) {
+                    Text(status, modifier = Modifier.clip(RoundedCornerShape(NuvioTheme.radii.full))
+                        .background(NuvioTheme.colors.Secondary.copy(alpha = 0.14f))
+                        .padding(horizontal = NuvioTheme.spacing.sm, vertical = NuvioTheme.spacing.xs),
+                        style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                        color = NuvioTheme.colors.Secondary, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 }
             }
-
-            if (showAddonLogo && com.nuvio.tv.core.debrid.NativeDebridSourceCards.visibleAddonName(stream.addonName)) {
-                Column(
-                    horizontalAlignment = Alignment.End
-                ) {
-                    if (addonLogoModel != null) {
-                        AsyncImage(
-                            model = addonLogoModel,
-                            contentDescription = stream.addonName,
-                            modifier = Modifier
-                                .size(NuvioTheme.spacing.xxl)
-                                .clip(RoundedCornerShape(NuvioTheme.radii.xs)),
-                            contentScale = ContentScale.Fit
-                        )
-                    }
-
-                    Spacer(modifier = Modifier.height(NuvioTheme.spacing.xs))
-
-                    Text(
-                        text = stream.addonName,
-                        style = MaterialTheme.typography.labelMedium.copy(
-                            textDirection = stream.addonName.contentTextDirection()
-                        ),
-                        color = NuvioTheme.extendedColors.textTertiary,
-                        maxLines = 1
-                    )
-                }
+            }
+            if (hasBadges && badgePlacement == StreamBadgePlacement.TOP) {
+                StreamBadgeChips(badges = visibleBadges, fileSizeBytes = stream.behaviorHints?.videoSize,
+                    showFileSizeBadge = showFileSizeBadges, focused = isFocused,
+                    animate = !hadBadgesOnFirstComposition, maxRows = if (showTechnicalDetails) Int.MAX_VALUE else 2)
+            } else if (reserveBadgeSpace && badgePlacement == StreamBadgePlacement.TOP) {
+                Spacer(Modifier.height(20.dp))
+            }
+            Text(streamName, modifier = Modifier.fillMaxWidth(),
+                style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold,
+                    textDirection = streamName.contentTextDirection()),
+                color = NuvioTheme.colors.TextPrimary, maxLines = 2, overflow = TextOverflow.Ellipsis)
+            if (checkedQuality != null) {
+                Text(stringResource(R.string.source_checked_file, checkedQuality),
+                    style = MaterialTheme.typography.bodySmall, color = NuvioTheme.colors.TextPrimary,
+                    maxLines = 2, overflow = TextOverflow.Ellipsis)
+            }
+            if (reportedQuality != null && (checkedQuality == null || showTechnicalDetails)) {
+                Text(stringResource(R.string.source_reported_quality, reportedQuality),
+                    style = MaterialTheme.typography.bodySmall, color = NuvioTheme.colors.TextSecondary,
+                    maxLines = 2, overflow = TextOverflow.Ellipsis)
+            }
+            if (showTechnicalDetails && nativeBitrate != null && reportedBitrate != null) {
+                Text(reportedBitrate, style = MaterialTheme.typography.bodySmall,
+                    color = NuvioTheme.colors.TextSecondary, maxLines = 2, overflow = TextOverflow.Ellipsis)
+            }
+            if (nativeBitrate != null || reportedBitrate != null || showTechnicalDetails) {
+                Text(if (nativeBitrate != null) com.nuvio.tv.core.debrid.StreamBitrateFacts.label(stream)
+                    else reportedBitrate ?: com.nuvio.tv.core.debrid.StreamBitrateFacts.label(stream),
+                    style = MaterialTheme.typography.bodySmall, color = NuvioTheme.colors.TextSecondary,
+                    maxLines = 2, overflow = TextOverflow.Ellipsis)
+            }
+            stream.nativeFileMetadata?.selectedFileBytes?.takeIf { it > 0L }?.let { bytes ->
+                Text(stringResource(R.string.source_selected_file,
+                    android.text.format.Formatter.formatShortFileSize(context, bytes)),
+                    style = MaterialTheme.typography.bodySmall, color = NuvioTheme.colors.TextSecondary,
+                    maxLines = 1, overflow = TextOverflow.Ellipsis)
+            }
+            streamDescription?.takeIf { it.isNotBlank() && it != streamName }?.let { description ->
+                Text(description, modifier = Modifier.fillMaxWidth(),
+                    style = MaterialTheme.typography.bodySmall.copy(textDirection = description.contentTextDirection()),
+                    color = NuvioTheme.colors.TextSecondary, maxLines = if (showTechnicalDetails) Int.MAX_VALUE else 2,
+                    overflow = TextOverflow.Ellipsis)
+            }
+            if (hasBadges && badgePlacement == StreamBadgePlacement.BOTTOM) {
+                StreamBadgeChips(badges = visibleBadges, fileSizeBytes = stream.behaviorHints?.videoSize,
+                    showFileSizeBadge = showFileSizeBadges, focused = isFocused,
+                    animate = !hadBadgesOnFirstComposition, maxRows = if (showTechnicalDetails) Int.MAX_VALUE else 2)
+            } else if (reserveBadgeSpace && badgePlacement == StreamBadgePlacement.BOTTOM) {
+                Spacer(Modifier.height(22.dp))
             }
         }
     }
 }
-
-@Composable
-private fun outlineBorder(outlined: Boolean, shape: RoundedCornerShape): Border =
-    if (outlined) {
-        Border(
-            border = BorderStroke(NuvioTheme.spacing.hairline, NuvioTheme.colors.Primary.copy(alpha = 0.65f)),
-            shape = shape
-        )
-    } else {
-        Border.None
-    }
 
 @Composable
 internal fun PlayerChoiceDialog(

@@ -10,6 +10,7 @@ import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -32,7 +33,6 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.foundation.lazy.LazyColumn
@@ -129,6 +129,10 @@ internal fun StreamSourcesSidePanel(
     var chipsHasFocus by remember { mutableStateOf(false) }
     var recoveryActionsHaveFocus by remember { mutableStateOf(false) }
     val retryFocusRequester = remember { FocusRequester() }
+    val waitingForProviders = uiState.sourceStreamsError == null && uiState.sourceChips.any { chip ->
+        chip.status == SourceChipStatus.LOADING &&
+            (uiState.sourceSelectedAddonFilter == null || chip.name == uiState.sourceSelectedAddonFilter)
+    }
     val terminalEmpty = !uiState.isLoadingSourceStreams && uiState.sourceFilteredStreams.isEmpty() &&
         uiState.sourceResolutionFailure == null && (uiState.sourceStreamsError != null ||
         uiState.sourceChips.none { chip -> chip.status == SourceChipStatus.LOADING &&
@@ -194,6 +198,28 @@ internal fun StreamSourcesSidePanel(
         }
     }
 
+    fun focusBelowHeader(): Boolean {
+        if (orderedAddonNames.isNotEmpty()) {
+            val index = if (uiState.sourceSelectedAddonFilter == null) 1
+                else (orderedAddonNames.indexOf(uiState.sourceSelectedAddonFilter) + 2).coerceAtLeast(1)
+            requestChipFocus(index)
+            return true
+        }
+        val firstKey = streamKeys.firstOrNull()
+        if (firstKey == null && !terminalEmpty) return false
+        userMovedFromFirstResult = true
+        focusJob?.cancel()
+        focusJob = scope.coroutineLaunch {
+            if (firstKey != null) streamListState.scrollToItem(0)
+            withFrameNanos { }
+            runCatching {
+                if (firstKey != null) streamFocusRequesters[firstKey]?.requestFocus()
+                else retryFocusRequester.requestFocus()
+            }
+        }
+        return true
+    }
+
     // Called when navigating tabs horizontally from within the stream list
     fun onAddonFilterSelectedGuarded(addon: String?) {
         userMovedFromFirstResult = true
@@ -219,8 +245,9 @@ internal fun StreamSourcesSidePanel(
         modifier = modifier
             .fillMaxHeight()
             .width(520.dp)
-            .clip(RoundedCornerShape(topStart = NuvioTheme.spacing.lg, bottomStart = NuvioTheme.spacing.lg))
+            .clip(RoundedCornerShape(topStart = 18.dp, bottomStart = 18.dp))
             .background(NuvioTheme.colors.BackgroundElevated)
+            .border(1.dp, NuvioTheme.colors.BorderMuted, RoundedCornerShape(topStart = 18.dp, bottomStart = 18.dp))
     ) {
         Column(modifier = Modifier.padding(NuvioTheme.spacing.xl)) {
             Row(
@@ -230,8 +257,11 @@ internal fun StreamSourcesSidePanel(
             ) {
                 Text(
                     text = stringResource(R.string.sources_title),
+                    modifier = Modifier.weight(1f),
                     style = MaterialTheme.typography.headlineSmall,
-                    color = NuvioTheme.colors.TextPrimary
+                    color = NuvioTheme.colors.TextPrimary,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis
                 )
 
                 DialogButton(
@@ -248,10 +278,7 @@ internal fun StreamSourcesSidePanel(
                             if (event.nativeKeyEvent.action == KeyEvent.ACTION_DOWN &&
                                 event.key == Key.DirectionDown
                             ) {
-                                val activeIdx = if (uiState.sourceSelectedAddonFilter == null) 1
-                                    else (orderedAddonNames.indexOf(uiState.sourceSelectedAddonFilter) + 2).coerceAtLeast(1)
-                                requestChipFocus(activeIdx)
-                                true
+                                focusBelowHeader()
                             } else false
                         }
                 )
@@ -278,7 +305,7 @@ internal fun StreamSourcesSidePanel(
                 seasonEpisodeCode != null -> seasonEpisodeCode
                 else -> uiState.title
             }
-            PlayerPanelContext(
+            SourceContentContext(
                 uiState.contentName ?: uiState.title,
                 contentInfoText.takeIf { seasonEpisodeCode != null }
             )
@@ -294,6 +321,8 @@ internal fun StreamSourcesSidePanel(
                     chipsHasFocus = it.hasFocus
                     if (it.hasFocus) userMovedFromFirstResult = true
                 }) {
+                    Column(verticalArrangement = Arrangement.spacedBy(NuvioTheme.spacing.xs)) {
+                    SourceProvidersHeading(uiState.sourceChips)
                     AddonFilterChips(
                         addons = uiState.sourceAvailableAddons,
                         sourceChips = uiState.sourceChips,
@@ -313,6 +342,7 @@ internal fun StreamSourcesSidePanel(
                         },
                         debugTag = "SourcesSidePanel"
                     )
+                    }
                 }
             }
 
@@ -350,14 +380,19 @@ internal fun StreamSourcesSidePanel(
             }
 
             when {
-                uiState.isLoadingSourceStreams && uiState.sourceFilteredStreams.isEmpty() -> {
+                (uiState.isLoadingSourceStreams || waitingForProviders) && uiState.sourceFilteredStreams.isEmpty() -> {
                     Box(
                         modifier = Modifier
                             .fillMaxWidth()
                             .padding(vertical = NuvioTheme.spacing.xl),
                         contentAlignment = Alignment.Center
                     ) {
-                        LoadingIndicator()
+                        Column(horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(NuvioTheme.spacing.md)) {
+                            LoadingIndicator()
+                            Text(stringResource(R.string.stream_finding_source),
+                                style = MaterialTheme.typography.bodyMedium, color = NuvioTheme.colors.TextSecondary)
+                        }
                     }
                 }
 
@@ -365,16 +400,20 @@ internal fun StreamSourcesSidePanel(
                     Text(
                         text = uiState.sourceStreamsError,
                         style = MaterialTheme.typography.bodyLarge,
-                        color = Color.White.copy(alpha = 0.85f)
+                        color = NuvioTheme.colors.TextSecondary
                     )
                 }
 
                 uiState.sourceFilteredStreams.isEmpty() -> {
+                    Column(verticalArrangement = Arrangement.spacedBy(NuvioTheme.spacing.sm)) {
                     Text(
                         text = stringResource(R.string.sources_no_streams),
                         style = MaterialTheme.typography.bodyLarge,
-                        color = Color.White.copy(alpha = 0.7f)
+                        color = NuvioTheme.colors.TextPrimary
                     )
+                    Text(stringResource(R.string.stream_no_streams_hint), style = MaterialTheme.typography.bodySmall,
+                        color = NuvioTheme.colors.TextSecondary, maxLines = 3, overflow = TextOverflow.Ellipsis)
+                    }
                 }
 
                 else -> {
@@ -489,10 +528,11 @@ internal fun StreamSourcesSidePanel(
                                         firstCardHasFocus = focused
                                     }
                                 },
-                                onUpKey = if (index == 0 && chipFocusRequesters.isNotEmpty()) {{
+                                onUpKey = if (index == 0) {{
                                     val idx = if (uiState.sourceSelectedAddonFilter == null) 1
                                               else orderedAddonNames.indexOf(uiState.sourceSelectedAddonFilter) + 2
-                                    requestChipFocus(idx)
+                                    if (orderedAddonNames.isNotEmpty()) requestChipFocus(idx)
+                                    else runCatching { closeButtonFocusRequester.requestFocus() }
                                 }} else null
                             )
                         }

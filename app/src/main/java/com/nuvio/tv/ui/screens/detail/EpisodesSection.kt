@@ -62,6 +62,7 @@ import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -133,11 +134,11 @@ fun SeasonTabs(
         regularSeasons + specials
     }
 
-    val tabShape = remember { RoundedCornerShape(20.dp) }
+    val tabShape = remember { RoundedCornerShape(10.dp) }
     val tabBorder = CardDefaults.border(
         focusedBorder = Border(
             border = NuvioTheme.focusRing.border(NuvioTheme.spacing.xxs),
-            shape = RoundedCornerShape(20.dp)
+            shape = RoundedCornerShape(10.dp)
         )
     )
     val tabScale = CardDefaults.scale(focusedScale = 1.0f)
@@ -146,7 +147,7 @@ fun SeasonTabs(
     val textSecondary = NuvioTheme.extendedColors.textSecondary
     val isRtl = LocalLayoutDirection.current == LayoutDirection.Rtl
     val initialSeasonIndex = remember(sortedSeasons, selectedSeason) {
-        (sortedSeasons.indexOf(selectedSeason) - (SEASON_EDGE_PIN_COUNT - 1)).coerceAtLeast(0)
+        (sortedSeasons.indexOf(selectedSeason) + 1 - (SEASON_EDGE_PIN_COUNT - 1)).coerceAtLeast(0)
     }
     val lazyListState = rememberLazyListState(initialFirstVisibleItemIndex = initialSeasonIndex)
 
@@ -172,10 +173,11 @@ fun SeasonTabs(
     }
 
     LaunchedEffect(sortedSeasons, selectedSeason) {
-        val selectedIndex = sortedSeasons.indexOf(selectedSeason)
-        if (selectedIndex < 0) return@LaunchedEffect
-        val lastIndex = sortedSeasons.lastIndex
-        val pinToStart = selectedIndex < SEASON_EDGE_PIN_COUNT
+        val seasonIndex = sortedSeasons.indexOf(selectedSeason)
+        if (seasonIndex < 0) return@LaunchedEffect
+        val selectedIndex = seasonIndex + 1
+        val lastIndex = sortedSeasons.size
+        val pinToStart = seasonIndex < SEASON_EDGE_PIN_COUNT
         val pinToEnd = selectedIndex > lastIndex - SEASON_EDGE_PIN_COUNT
         var attempts = 0
         while (attempts < 2) {
@@ -260,6 +262,9 @@ fun SeasonTabs(
     LazyRow(
         modifier = Modifier
             .fillMaxWidth()
+            .padding(horizontal = 32.dp)
+            .background(NuvioTheme.colors.BackgroundElevated, RoundedCornerShape(topStart = 18.dp, topEnd = 18.dp))
+            .testTag("details_seasons")
             .focusRestorer {
                 if (suppressFocusSwitch || pendingSeason != null) {
                     FocusRequester.Cancel
@@ -269,9 +274,15 @@ fun SeasonTabs(
             }
             .focusGroup(),
         state = lazyListState,
-        contentPadding = PaddingValues(horizontal = NuvioTheme.spacing.xxxl, vertical = NuvioTheme.spacing.xl),
+        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
         horizontalArrangement = Arrangement.spacedBy(NuvioTheme.spacing.md)
     ) {
+        item(key = "episodes_heading") {
+            Text(stringResource(R.string.episodes_panel_title),
+                style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold),
+                color = NuvioTheme.colors.TextPrimary,
+                modifier = Modifier.padding(end = 8.dp, top = 10.dp, bottom = 10.dp))
+        }
         items(sortedSeasons, key = { it }) { season ->
             val isSelected = season == selectedSeason
             val isRightEdge = if (isRtl) season == sortedSeasons.first() else season == sortedSeasons.last()
@@ -493,6 +504,9 @@ fun EpisodesRow(
     LazyRow(
         modifier = Modifier
             .fillMaxWidth()
+            .padding(horizontal = 32.dp)
+            .background(NuvioTheme.colors.BackgroundElevated, RoundedCornerShape(bottomStart = 18.dp, bottomEnd = 18.dp))
+            .testTag("details_episodes")
             .onPreviewKeyEvent { event ->
                 val native = event.nativeKeyEvent
                 val isHorizontalKey = native.keyCode == AndroidKeyEvent.KEYCODE_DPAD_LEFT ||
@@ -512,7 +526,7 @@ fun EpisodesRow(
             },
         state = lazyListState,
         contentPadding = PaddingValues(
-            horizontal = cardMetrics.rowHorizontalPadding,
+            horizontal = 16.dp,
             vertical = cardMetrics.rowVerticalPadding
         ),
         horizontalArrangement = Arrangement.spacedBy(cardMetrics.itemSpacing)
@@ -1175,7 +1189,6 @@ fun SeasonOptionsDialog(
 }
 
 private data class EpisodeCardMetrics(
-    val rowHorizontalPadding: Dp,
     val rowVerticalPadding: Dp,
     val itemSpacing: Dp,
     val cardWidth: Dp,
@@ -1206,7 +1219,6 @@ private fun rememberEpisodeCardMetrics(posterCardCornerRadiusDp: Int = 12): Epis
     return remember(screenWidthDp, userCornerRadius) {
         when {
             screenWidthDp >= 1300 -> EpisodeCardMetrics(
-                rowHorizontalPadding = NuvioTheme.spacing.huge,
                 rowVerticalPadding = 18.dp,
                 itemSpacing = 20.dp,
                 cardWidth = 400.dp,
@@ -1231,7 +1243,6 @@ private fun rememberEpisodeCardMetrics(posterCardCornerRadiusDp: Int = 12): Epis
             )
 
             screenWidthDp >= 1000 -> EpisodeCardMetrics(
-                rowHorizontalPadding = 52.dp,
                 rowVerticalPadding = 18.dp,
                 itemSpacing = 18.dp,
                 cardWidth = 360.dp,
@@ -1256,7 +1267,6 @@ private fun rememberEpisodeCardMetrics(posterCardCornerRadiusDp: Int = 12): Epis
             )
 
             screenWidthDp >= 760 -> EpisodeCardMetrics(
-                rowHorizontalPadding = NuvioTheme.spacing.xxxl,
                 rowVerticalPadding = NuvioTheme.spacing.lg,
                 itemSpacing = NuvioTheme.spacing.lg,
                 cardWidth = 320.dp,
@@ -1281,7 +1291,6 @@ private fun rememberEpisodeCardMetrics(posterCardCornerRadiusDp: Int = 12): Epis
             )
 
             else -> EpisodeCardMetrics(
-                rowHorizontalPadding = NuvioTheme.spacing.xxl,
                 rowVerticalPadding = 14.dp,
                 itemSpacing = 14.dp,
                 cardWidth = 280.dp,

@@ -593,7 +593,16 @@ private fun PlaybackNavHost(
                     val streamContentId = streamArgs?.getString("contentId").orEmpty()
                     val season = streamArgs?.getString("season")?.toIntOrNull()
                     val episode = streamArgs?.getString("episode")?.toIntOrNull()
-                    if (streamContentType.equals("series", ignoreCase = true) && streamContentId.isNotBlank()) {
+                    val callerDetail = navController.previousBackStackEntry?.takeIf {
+                        it.destination.route?.startsWith("detail/") == true
+                    }
+                    val manualSourceReturn = streamArgs?.getString("manualSelection")?.toBooleanStrictOrNull() == true &&
+                        callerDetail != null && (callerDetail.arguments?.getString("itemId") != streamContentId ||
+                            callerDetail.arguments?.getString("playOnLoad")?.toBooleanStrictOrNull() != true)
+                    if (manualSourceReturn) {
+                        // The existing Details caller owns its exact hero or episode focus target, including nested Details.
+                        navController.popBackStack()
+                    } else if (streamContentType.equals("series", ignoreCase = true) && streamContentId.isNotBlank()) {
                         val detailEntry = runCatching { navController.getBackStackEntry(Screen.Detail.route) }.getOrNull()
                         if (detailEntry != null) {
                             detailEntry.savedStateHandle["returnFocusSeason"] = season

@@ -1764,6 +1764,10 @@ private fun MetaDetailsContent(
         if (request?.season == null || request.episode == null) {
             return@LaunchedEffect
         }
+        if (pendingRestoreType == RestoreTarget.HERO && restoreHeroSources) {
+            onDetailReturnEpisodeFocusConsumed()
+            return@LaunchedEffect
+        }
         val targetEpisode = resolveDetailReturnEpisodeFocusTarget(
             meta = meta,
             request = request
@@ -2331,6 +2335,9 @@ private fun MetaDetailsContent(
 
     // Always-composed bottom gradient alpha (avoids add/remove during scroll)
 
+    var backgroundTrailerFirstFrameRendered by remember(meta.id, trailerUrl, isBackgroundTrailerPlaying) {
+        mutableStateOf(false)
+    }
     Box(
         modifier = modifier
             .fillMaxSize()
@@ -2345,6 +2352,8 @@ private fun MetaDetailsContent(
             trailerAudioUrl = trailerAudioUrl,
             isTrailerPlaying = isTrailerPlaying,
             isBackgroundTrailerPlaying = isBackgroundTrailerPlaying,
+            isBackgroundTrailerRendered = backgroundTrailerFirstFrameRendered,
+            onBackgroundTrailerFirstFrameRendered = { backgroundTrailerFirstFrameRendered = true },
             pauseBackgroundTrailerOnScroll = pauseBackgroundTrailerOnScroll,
             isTrailerPaused = isTrailerPaused,
             showTrailerControls = showTrailerControls,
@@ -2567,6 +2576,10 @@ private fun MetaDetailsContent(
                         randomEpisodeFocusRequester = randomEpisodeFocusRequester,
                         hideLogoDuringTrailer = hideLogoDuringTrailer,
                         isTrailerPlaying = isTrailerPlaying,
+                        isBackgroundTrailerPlaying = isBackgroundTrailerPlaying && backgroundTrailerFirstFrameRendered &&
+                            !(pauseBackgroundTrailerOnScroll && isScrolledPastHero),
+                        artworkUrl = backdropDataUrl ?: seedBackdropUrl,
+                        artworkFallbackUrl = seedBackdropUrl,
                         playButtonFocusRequester = heroPlayButtonFocusRequester,
                         onHeroActionFocused = {
                             if (listState.firstVisibleItemIndex > 0 || listState.firstVisibleItemScrollOffset > 0) {
@@ -2575,7 +2588,7 @@ private fun MetaDetailsContent(
                                 }
                             }
                             initialHeroFocusRequested = true
-                            if (pendingRestoreType != RestoreTarget.HERO) {
+                            if (pendingRestoreType != RestoreTarget.HERO && pendingRestoreType != RestoreTarget.EPISODE) {
                                 clearPendingRestore()
                             }
                         },
@@ -2584,7 +2597,14 @@ private fun MetaDetailsContent(
                         onPlayFocusRestored = {
                             onPlayButtonFocused()
                             initialHeroFocusRequested = true
-                            clearPendingRestore()
+                            // Navigation can briefly focus Play before the saved Sources request runs.
+                            if (pendingRestoreType != RestoreTarget.EPISODE &&
+                                (pendingRestoreType != RestoreTarget.HERO || !restoreHeroSources)) clearPendingRestore()
+                        },
+                        onSourcesFocusRestored = {
+                            onPlayButtonFocused()
+                            initialHeroFocusRequested = true
+                            if (pendingRestoreType != RestoreTarget.EPISODE) clearPendingRestore()
                         },
                         onShowFullDescription = { showSynopsisOverlay = true },
                         onTruncationChanged = { synopsisTruncated = it }
@@ -3295,6 +3315,8 @@ private fun BackdropLayer(
     trailerAudioUrl: String?,
     isTrailerPlaying: Boolean,
     isBackgroundTrailerPlaying: Boolean,
+    isBackgroundTrailerRendered: Boolean,
+    onBackgroundTrailerFirstFrameRendered: () -> Unit,
     pauseBackgroundTrailerOnScroll: Boolean,
     isTrailerPaused: Boolean = false,
     showTrailerControls: Boolean,
@@ -3313,13 +3335,11 @@ private fun BackdropLayer(
     val isBackgroundTrailerPaused =
         isBackgroundTrailerPlaying && pauseBackgroundTrailerOnScroll && isScrolledPastHero
     val isBackgroundTrailerVisible = isBackgroundTrailerPlaying && !isBackgroundTrailerPaused
-    var isBackgroundTrailerRendered by remember(isBackgroundTrailerPlaying) { mutableStateOf(false) }
     val backdropAlphaState = animateFloatAsState(
         targetValue = when {
             isTrailerPlaying -> 0f
-            isBackgroundTrailerVisible && isBackgroundTrailerRendered -> 0f
-            isScrolledPastHero -> 0.15f
-            else -> 1f
+            isBackgroundTrailerVisible && !isBackgroundTrailerRendered -> 1f
+            else -> 0f
         },
         animationSpec = tween(durationMillis = if (isScrolledPastHero) 300 else 800),
         label = "backdropFade"
@@ -3334,32 +3354,34 @@ private fun BackdropLayer(
         label = "backgroundTrailerFade"
     )
     val gradientAlphaState = animateFloatAsState(
-        targetValue = if (isTrailerPlaying || isScrolledPastHero) 0f else 1f,
+        targetValue = if (!isBackgroundTrailerPlaying || isTrailerPlaying || isScrolledPastHero) 0f else 1f,
         animationSpec = tween(durationMillis = if (isScrolledPastHero) 300 else 800),
         label = "gradientFade"
     )
     Box(modifier = Modifier.fillMaxSize()) {
-        // Show hero backdrop from previous screen as persistent underlay
-        // to prevent flash/re-render during navigation transition
-        if (showHeroBackdropUnderlay && heroBackdropRequest != null) {
+        // Keep a still until the background trailer renders its first frame.
+        // Normal browsing artwork belongs to the framed hero, avoiding a second full-screen decode.
+        if (isBackgroundTrailerPlaying) {
+            if (showHeroBackdropUnderlay && heroBackdropRequest != null) {
+                AsyncImage(
+                    model = heroBackdropRequest,
+                    contentDescription = null,
+                    modifier = Modifier.fillMaxSize(),
+                    alpha = backdropAlphaState.value,
+                    contentScale = ContentScale.Crop,
+                    alignment = Alignment.TopEnd
+                )
+            }
             AsyncImage(
-                model = heroBackdropRequest,
+                model = backdropRequest,
                 contentDescription = null,
                 modifier = Modifier.fillMaxSize(),
                 alpha = backdropAlphaState.value,
+                onSuccess = { showHeroBackdropUnderlay = false },
                 contentScale = ContentScale.Crop,
                 alignment = Alignment.TopEnd
             )
         }
-        AsyncImage(
-            model = backdropRequest,
-            contentDescription = null,
-            modifier = Modifier.fillMaxSize(),
-            alpha = backdropAlphaState.value,
-            onSuccess = { showHeroBackdropUnderlay = false },
-            contentScale = ContentScale.Crop,
-            alignment = Alignment.TopEnd
-        )
         TrailerPlayer(
             trailerUrl = trailerUrl,
             trailerAudioUrl = trailerAudioUrl,
@@ -3370,7 +3392,7 @@ private fun BackdropLayer(
             onRemoteKey = onTrailerControlKey,
             onProgressChanged = onTrailerProgressChanged,
             onEnded = onTrailerEnded,
-            onFirstFrameRendered = { isBackgroundTrailerRendered = true },
+            onFirstFrameRendered = onBackgroundTrailerFirstFrameRendered,
             cropToFill = isBackgroundTrailerPlaying,
             autoCropLetterbox = isBackgroundTrailerPlaying,
             modifier = Modifier

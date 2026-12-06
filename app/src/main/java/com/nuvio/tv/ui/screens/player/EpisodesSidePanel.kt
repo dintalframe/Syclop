@@ -12,6 +12,7 @@ import androidx.compose.animation.fadeOut
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -124,8 +125,9 @@ internal fun EpisodesSidePanel(
         modifier = modifier
             .fillMaxHeight()
             .width(520.dp)
-            .clip(RoundedCornerShape(topStart = NuvioTheme.spacing.lg, bottomStart = NuvioTheme.spacing.lg))
+            .clip(RoundedCornerShape(topStart = 18.dp, bottomStart = 18.dp))
             .background(NuvioTheme.colors.BackgroundElevated)
+            .border(1.dp, NuvioTheme.colors.BorderMuted, RoundedCornerShape(topStart = 18.dp, bottomStart = 18.dp))
     ) {
         Column(modifier = Modifier.padding(NuvioTheme.spacing.xl)) {
                 Row(
@@ -135,8 +137,11 @@ internal fun EpisodesSidePanel(
                 ) {
                     Text(
                         text = if (uiState.showEpisodeStreams) stringResource(R.string.episodes_panel_streams_title) else stringResource(R.string.episodes_panel_title),
+                        modifier = Modifier.weight(1f),
                         style = MaterialTheme.typography.headlineSmall,
-                        color = NuvioTheme.colors.TextPrimary
+                        color = NuvioTheme.colors.TextPrimary,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis
                     )
 
                     DialogButton(
@@ -231,9 +236,24 @@ private fun EpisodeStreamsView(
     var backButtonHasFocus by remember { mutableStateOf(false) }
     var chipsHasFocus by remember { mutableStateOf(false) }
     var recoveryActionsHaveFocus by remember { mutableStateOf(false) }
+    val retryFocusRequester = remember { FocusRequester() }
+    val waitingForProviders = uiState.episodeStreamsError == null && uiState.episodeSourceChips.any { chip ->
+        chip.status == SourceChipStatus.LOADING &&
+            (uiState.episodeSelectedAddonFilter == null || chip.name == uiState.episodeSelectedAddonFilter)
+    }
+    val terminalEmpty = !uiState.isLoadingEpisodeStreams && !waitingForProviders &&
+        uiState.episodeFilteredStreams.isEmpty() && uiState.episodeResolutionFailure == null
+    LaunchedEffect(terminalEmpty, userMovedFromFirstResult, backButtonHasFocus, chipsHasFocus) {
+        if (!terminalEmpty || userMovedFromFirstResult || backButtonHasFocus || chipsHasFocus) return@LaunchedEffect
+        repeat(12) {
+            withFrameNanos { }
+            if (userMovedFromFirstResult || backButtonHasFocus || chipsHasFocus) return@LaunchedEffect
+            if (runCatching { retryFocusRequester.requestFocus() }.getOrDefault(false)) return@LaunchedEffect
+        }
+    }
 
-    LaunchedEffect(streamKeys, focusedStreamKey, userMovedFromFirstResult, listHasFocus) {
-        if (!userMovedFromFirstResult || !listHasFocus) return@LaunchedEffect
+    LaunchedEffect(streamKeys, focusedStreamKey, listHasFocus, backButtonHasFocus, chipsHasFocus) {
+        if (!listHasFocus || backButtonHasFocus || chipsHasFocus || recoveryActionsHaveFocus) return@LaunchedEffect
         val key = focusedStreamKey ?: return@LaunchedEffect
         val newIndex = streamKeys.indexOf(key)
         if (newIndex < 0) return@LaunchedEffect
@@ -246,6 +266,7 @@ private fun EpisodeStreamsView(
         val requester = streamFocusRequesters[key]
         if (requester != null) {
             withFrameNanos { }
+            if (!listHasFocus || backButtonHasFocus || chipsHasFocus || recoveryActionsHaveFocus || focusedStreamKey != key) return@LaunchedEffect
             runCatching { requester.requestFocus() }
         }
     }
@@ -257,21 +278,6 @@ private fun EpisodeStreamsView(
             firstResultFocusAssigned = true
             firstStreamFocusRequestId += 1
         }
-    }
-
-    var trackedFirstStreamKey by remember { mutableStateOf<String?>(null) }
-    LaunchedEffect(firstStreamKey, uiState.episodeSelectedAddonFilter, listHasFocus) {
-        if (uiState.episodeSelectedAddonFilter != null) {
-            trackedFirstStreamKey = firstStreamKey
-            return@LaunchedEffect
-        }
-        if (firstStreamKey != null && trackedFirstStreamKey != null &&
-            firstStreamKey != trackedFirstStreamKey &&
-            listHasFocus && !userMovedFromFirstResult
-        ) {
-            firstStreamFocusRequestId += 1
-        }
-        trackedFirstStreamKey = firstStreamKey
     }
 
     LaunchedEffect(firstStreamFocusRequestId, uiState.episodeResolutionFailure) {
@@ -293,6 +299,28 @@ private fun EpisodeStreamsView(
             withFrameNanos { }
             runCatching { chipFocusRequesters[index].requestFocus() }
         }
+    }
+
+    fun focusBelowBack(): Boolean {
+        if (orderedAddonNames.isNotEmpty()) {
+            val index = if (uiState.episodeSelectedAddonFilter == null) 1
+                else (orderedAddonNames.indexOf(uiState.episodeSelectedAddonFilter) + 2).coerceAtLeast(1)
+            requestChipFocus(index)
+            return true
+        }
+        val firstKey = streamKeys.firstOrNull()
+        if (firstKey == null && !terminalEmpty) return false
+        userMovedFromFirstResult = true
+        focusJob?.cancel()
+        focusJob = scope.coroutineLaunch {
+            if (firstKey != null) streamListState.scrollToItem(0)
+            withFrameNanos { }
+            runCatching {
+                if (firstKey != null) streamFocusRequesters[firstKey]?.requestFocus()
+                else retryFocusRequester.requestFocus()
+            }
+        }
+        return true
     }
 
     fun onAddonFilterSelectedGuarded(addon: String?) {
@@ -330,33 +358,21 @@ private fun EpisodeStreamsView(
                     if (event.nativeKeyEvent.action == KeyEvent.ACTION_DOWN &&
                         event.key == androidx.compose.ui.input.key.Key.DirectionDown
                     ) {
-                        val activeIdx = if (uiState.episodeSelectedAddonFilter == null) 1
-                            else (orderedAddonNames.indexOf(uiState.episodeSelectedAddonFilter) + 2).coerceAtLeast(1)
-                        requestChipFocus(activeIdx)
-                        true
+                        focusBelowBack()
                     } else false
                 }
         )
 
-        val season = uiState.episodeStreamsSeason
-        val episode = uiState.episodeStreamsEpisode
-        val title = uiState.episodeStreamsTitle
-        Text(
-            text = buildString {
-                if (season != null && episode != null) append("S$season E$episode")
-                if (!title.isNullOrBlank()) {
-                    if (isNotEmpty()) append(" • ")
-                    append(title)
-                }
-            },
-            style = MaterialTheme.typography.bodyLarge,
-            color = NuvioTheme.extendedColors.textSecondary,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis
-        )
     }
-
-    Spacer(modifier = Modifier.height(NuvioTheme.spacing.lg))
+    Spacer(modifier = Modifier.height(NuvioTheme.spacing.md))
+    val season = uiState.episodeStreamsSeason
+    val episode = uiState.episodeStreamsEpisode
+    val episodeCode = if (season != null && episode != null) {
+        stringResource(R.string.season_episode_format, season, episode)
+    } else null
+    val episodeTitle = uiState.episodeStreamsTitle?.localizeEpisodeTitle(LocalContext.current)
+    SourceContentContext(uiState.contentName ?: uiState.title,
+        listOfNotNull(episodeCode, episodeTitle?.takeIf(String::isNotBlank)).joinToString(" · "))
 
     // --- Filter chips ---
     AnimatedVisibility(
@@ -365,6 +381,8 @@ private fun EpisodeStreamsView(
         exit = fadeOut(animationSpec = tween(120))
     ) {
         Box(modifier = Modifier.onFocusChanged { chipsHasFocus = it.hasFocus }) {
+            Column(verticalArrangement = Arrangement.spacedBy(NuvioTheme.spacing.xs)) {
+            SourceProvidersHeading(uiState.episodeSourceChips)
             AddonFilterChips(
                 addons = uiState.episodeAvailableAddons,
                 sourceChips = uiState.episodeSourceChips,
@@ -376,7 +394,7 @@ private fun EpisodeStreamsView(
                     firstResultFocusAssigned = false
                     onReload()
                 },
-                onAddonSelected = { onAddonFilterSelected(it) },
+                onAddonSelected = { onAddonFilterSelectedGuarded(it) },
                 externalFocusRequesters = chipFocusRequesters,
                 externalOrderedNames = orderedAddonNames,
                 onUpKey = {
@@ -384,6 +402,7 @@ private fun EpisodeStreamsView(
                 },
                 debugTag = "EpisodeSidePanel"
             )
+            }
         }
     }
 
@@ -423,14 +442,19 @@ private fun EpisodeStreamsView(
 
     // --- Content ---
     when {
-        uiState.isLoadingEpisodeStreams && uiState.episodeFilteredStreams.isEmpty() -> {
+        (uiState.isLoadingEpisodeStreams || waitingForProviders) && uiState.episodeFilteredStreams.isEmpty() -> {
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
                     .padding(vertical = NuvioTheme.spacing.xl),
                 contentAlignment = Alignment.Center
             ) {
-                LoadingIndicator()
+                Column(horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(NuvioTheme.spacing.md)) {
+                    LoadingIndicator()
+                    Text(stringResource(R.string.stream_finding_source),
+                        style = MaterialTheme.typography.bodyMedium, color = NuvioTheme.colors.TextSecondary)
+                }
             }
         }
 
@@ -438,16 +462,20 @@ private fun EpisodeStreamsView(
             Text(
                 text = uiState.episodeStreamsError,
                 style = MaterialTheme.typography.bodyLarge,
-                color = Color.White.copy(alpha = 0.85f)
+                color = NuvioTheme.colors.TextSecondary
             )
         }
 
         uiState.episodeFilteredStreams.isEmpty() -> {
+            Column(verticalArrangement = Arrangement.spacedBy(NuvioTheme.spacing.sm)) {
             Text(
                 text = stringResource(R.string.episodes_panel_no_streams),
                 style = MaterialTheme.typography.bodyLarge,
-                color = Color.White.copy(alpha = 0.7f)
+                color = NuvioTheme.colors.TextPrimary
             )
+            Text(stringResource(R.string.stream_no_streams_hint), style = MaterialTheme.typography.bodySmall,
+                color = NuvioTheme.colors.TextSecondary, maxLines = 3, overflow = TextOverflow.Ellipsis)
+            }
         }
 
         else -> {
@@ -529,15 +557,27 @@ private fun EpisodeStreamsView(
                                 firstCardHasFocus = focused
                             }
                         },
-                        onUpKey = if (index == 0 && chipFocusRequesters.isNotEmpty()) {{
+                        onUpKey = if (index == 0) {{
                             val idx = if (uiState.episodeSelectedAddonFilter == null) 1
                                       else orderedAddonNames.indexOf(uiState.episodeSelectedAddonFilter) + 2
-                            requestChipFocus(idx)
+                            if (orderedAddonNames.isNotEmpty()) requestChipFocus(idx)
+                            else runCatching { backButtonFocusRequester.requestFocus() }
                         }} else null
                     )
                 }
             }
         }
+    }
+    if (terminalEmpty) {
+        Spacer(Modifier.height(NuvioTheme.spacing.md))
+        DialogButton(text = stringResource(R.string.stream_retry), isPrimary = true,
+            modifier = Modifier.focusRequester(retryFocusRequester),
+            onClick = {
+                focusJob?.cancel()
+                userMovedFromFirstResult = false
+                firstResultFocusAssigned = false
+                onReload()
+            })
     }
 }
 

@@ -6,4 +6,11 @@
     <string name="source_anime_catalog_failed">MyAnimeList details could not be verified.</string>
     <string name="source_search_request_limit">The source search reached its request limit.</string>
     <string name="source_search_providers_incomplete">Some providers could not be searched. See Search details.</string>
+    <string name="source_provider_heading">Providers</string>
+    <string name="source_provider_name">From %1$s</string>
+    <string name="source_provider_progress">%1$d of %2$d checked</string>
+    <string name="source_picker_context">Choose how to watch</string>
+    <string name="source_checked_file">Checked source file: %1$s</string>
+    <string name="source_reported_quality">Reported quality (unverified): %1$s</string>
+    <string name="source_selected_file">Selected file: %1$s</string>
 </resources>
