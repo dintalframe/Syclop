@@ -72,7 +72,9 @@ internal fun StreamSourcesSidePanel(
     onStreamSelected: (Stream) -> Unit,
     onExpandStreams: () -> Unit = {},
     onOpenSettings: () -> Unit = {},
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    resumePositionMs: Long? = null,
+    positionContent: (@Composable () -> Unit)? = null
 ) {
     val isRtl = androidx.compose.ui.platform.LocalLayoutDirection.current == androidx.compose.ui.unit.LayoutDirection.Rtl
     val streamListState = rememberLazyListState()
@@ -126,6 +128,19 @@ internal fun StreamSourcesSidePanel(
     var closeButtonHasFocus by remember { mutableStateOf(false) }
     var chipsHasFocus by remember { mutableStateOf(false) }
     var recoveryActionsHaveFocus by remember { mutableStateOf(false) }
+    val retryFocusRequester = remember { FocusRequester() }
+    val terminalEmpty = !uiState.isLoadingSourceStreams && uiState.sourceFilteredStreams.isEmpty() &&
+        uiState.sourceResolutionFailure == null && (uiState.sourceStreamsError != null ||
+        uiState.sourceChips.none { chip -> chip.status == SourceChipStatus.LOADING &&
+            (uiState.sourceSelectedAddonFilter == null || chip.name == uiState.sourceSelectedAddonFilter) })
+    LaunchedEffect(terminalEmpty, userMovedFromFirstResult, closeButtonHasFocus, chipsHasFocus) {
+        if (!terminalEmpty || userMovedFromFirstResult || closeButtonHasFocus || chipsHasFocus) return@LaunchedEffect
+        repeat(12) {
+            withFrameNanos { }
+            if (userMovedFromFirstResult || closeButtonHasFocus || chipsHasFocus) return@LaunchedEffect
+            if (runCatching { retryFocusRequester.requestFocus() }.getOrDefault(false)) return@LaunchedEffect
+        }
+    }
 
     LaunchedEffect(streamKeys, focusedStreamKey, listHasFocus, closeButtonHasFocus, chipsHasFocus) {
         if (!listHasFocus || closeButtonHasFocus || chipsHasFocus || recoveryActionsHaveFocus) return@LaunchedEffect
@@ -263,24 +278,12 @@ internal fun StreamSourcesSidePanel(
                 seasonEpisodeCode != null -> seasonEpisodeCode
                 else -> uiState.title
             }
-            Text(
-                text = contentInfoText,
-                style = MaterialTheme.typography.bodyLarge,
-                color = NuvioTheme.extendedColors.textSecondary,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis
+            PlayerPanelContext(
+                uiState.contentName ?: uiState.title,
+                contentInfoText.takeIf { seasonEpisodeCode != null }
             )
-
-            Spacer(modifier = Modifier.height(NuvioTheme.spacing.lg))
-
-            Text(
-                text = "Bitrate confidence: native file estimate → reported estimate → unknown",
-                style = MaterialTheme.typography.labelSmall,
-                color = NuvioTheme.extendedColors.textSecondary,
-                maxLines = 2,
-                overflow = TextOverflow.Ellipsis
-            )
-            Spacer(modifier = Modifier.height(NuvioTheme.spacing.sm))
+            if (positionContent != null) positionContent()
+            else resumePositionMs?.takeIf { !uiState.isLive }?.let { PlayerSourcePosition(it) }
 
             AnimatedVisibility(
                 visible = uiState.sourceChips.isNotEmpty() || uiState.sourceAvailableAddons.isNotEmpty(),
@@ -495,6 +498,20 @@ internal fun StreamSourcesSidePanel(
                         }
                     }
                 }
+            }
+            if (terminalEmpty) {
+                Spacer(Modifier.height(NuvioTheme.spacing.md))
+                DialogButton(
+                    text = stringResource(R.string.stream_retry),
+                    isPrimary = true,
+                    onClick = {
+                        focusJob?.cancel()
+                        userMovedFromFirstResult = false
+                        firstResultFocusAssigned = false
+                        onReload()
+                    },
+                    modifier = Modifier.focusRequester(retryFocusRequester)
+                )
             }
         }
     }

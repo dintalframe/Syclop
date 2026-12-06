@@ -5,6 +5,7 @@ package com.nuvio.tv.ui.screens.player
 import com.nuvio.tv.ui.theme.NuvioTheme
 
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
@@ -76,7 +77,9 @@ internal fun AudioSelectionOverlay(
     onCenterMixLevelChange: (Int) -> Unit,
     onPersistAmplificationChange: (Boolean) -> Unit,
     onDismiss: () -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    contentTitle: String? = null,
+    episodeContext: String? = null
 ) {
     val tracksFocusRequester = remember { FocusRequester() }
     val delayMinusFocusRequester = remember { FocusRequester() }
@@ -159,13 +162,15 @@ internal fun AudioSelectionOverlay(
         onDismiss = onDismiss,
         modifier = modifier,
         captureKeys = false,
-        contentPadding = PaddingValues(start = 44.dp, end = 44.dp, top = 28.dp, bottom = 64.dp)
+        contentPadding = PaddingValues(start = 32.dp, end = 32.dp, top = 24.dp, bottom = 24.dp)
     ) {
         Column(
             modifier = Modifier
-                .width(724.dp)
-                .align(Alignment.BottomStart)
-                .fillMaxHeight(),
+                .width(776.dp)
+                .align(Alignment.CenterEnd)
+                .fillMaxHeight()
+                .background(NuvioTheme.colors.BackgroundElevated, RoundedCornerShape(12.dp))
+                .padding(24.dp),
             verticalArrangement = Arrangement.Bottom
         ) {
             Text(
@@ -174,6 +179,7 @@ internal fun AudioSelectionOverlay(
                 color = Color.White,
                 modifier = Modifier.padding(bottom = NuvioTheme.spacing.sm)
             )
+            PlayerPanelContext(contentTitle, episodeContext)
 
             Row(
                 horizontalArrangement = Arrangement.spacedBy(NuvioTheme.spacing.md),

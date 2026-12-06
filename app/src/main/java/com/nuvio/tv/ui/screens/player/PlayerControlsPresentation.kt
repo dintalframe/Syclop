@@ -33,6 +33,7 @@ import com.nuvio.tv.R
 import com.nuvio.tv.domain.model.StreamBadge
 import com.nuvio.tv.ui.theme.NuvioTheme
 import com.nuvio.tv.ui.util.localizeEpisodeTitle
+import com.nuvio.tv.ui.screens.detail.formatPlaybackTime
 
 @Composable
 internal fun PlayerControlCaption(label: String?) {
@@ -48,6 +49,44 @@ internal fun PlayerControlCaption(label: String?) {
             )
         }
     }
+}
+
+@Composable
+internal fun playbackEpisodeLabel(uiState: PlayerUiState): String? {
+    val episode = uiState.currentEpisode ?: return null
+    val code = if (uiState.currentSeason == null) {
+        stringResource(R.string.playback_episode_number, episode)
+    } else {
+        stringResource(R.string.season_episode_format, uiState.currentSeason, episode)
+    }
+    val title = uiState.currentEpisodeTitle?.takeIf { it.isNotBlank() }
+        ?.localizeEpisodeTitle(LocalContext.current)
+    return if (title != null) "$code · $title" else code
+}
+
+@Composable
+internal fun PlayerPanelContext(contentTitle: String?, episodeContext: String?) {
+    listOfNotNull(contentTitle?.takeIf { it.isNotBlank() }, episodeContext)
+        .takeIf { it.isNotEmpty() }?.let { context ->
+            Text(
+                text = context.joinToString(" · "),
+                style = MaterialTheme.typography.bodyMedium,
+                color = NuvioTheme.extendedColors.textSecondary,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.padding(bottom = NuvioTheme.spacing.md)
+            )
+        }
+}
+
+@Composable
+internal fun PlayerSourcePosition(positionMs: Long) {
+    Text(
+        text = stringResource(R.string.split_watch_current_position, formatPlaybackTime(positionMs)),
+        style = MaterialTheme.typography.labelLarge,
+        color = NuvioTheme.colors.Secondary,
+        modifier = Modifier.padding(bottom = NuvioTheme.spacing.md)
+    )
 }
 
 @Composable

@@ -1380,6 +1380,8 @@ private fun MetaDetailsContent(
     }
     val selectedSeasonFocusRequester = remember { FocusRequester() }
     val heroPlayButtonFocusRequester = remember { FocusRequester() }
+    val heroSourcesFocusRequester = remember { FocusRequester() }
+    var restoreHeroSources by rememberSaveable(meta.id) { mutableStateOf(false) }
     var synopsisTruncated by remember(meta.id, meta.description) { mutableStateOf(false) }
     val heroPlayFocusRequester = if (synopsisTruncated) null else heroPlayButtonFocusRequester
     val randomEpisodeFocusRequester = remember { FocusRequester() }
@@ -1566,6 +1568,7 @@ private fun MetaDetailsContent(
     }
 
     fun clearPendingRestore() {
+        restoreHeroSources = false
         savedRestoreScrollIndex = -1
         savedRestoreScrollOffset = 0
         val shouldConsumeReturnFocus = consumeReturnEpisodeFocusOnClear
@@ -1584,7 +1587,8 @@ private fun MetaDetailsContent(
         }
     }
 
-    fun markHeroRestore() {
+    fun markHeroRestore(sources: Boolean = false) {
+        restoreHeroSources = sources
         restoreOnNextResume = lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)
         pendingRestoreType = RestoreTarget.HERO
         pendingRestoreEpisodeId = null
@@ -2121,6 +2125,16 @@ private fun MetaDetailsContent(
             }
         }
     }
+    val heroSourcesClick = remember(heroVideo, meta.id, onEpisodeManualPlayClick, onPlayManuallyClick, isPlayEnabled) {
+        {
+            if (isPlayEnabled) markHeroRestore(sources = true)
+            if (heroVideo != null) {
+                onEpisodeManualPlayClick(heroVideo)
+            } else {
+                onPlayManuallyClick(meta.id)
+            }
+        }
+    }
     val heroPlayStartFromBeginningClick = remember(heroVideo, meta.id, onEpisodeStartFromBeginningClick, onPlayStartFromBeginningClick, isPlayEnabled) {
         {
             if (isPlayEnabled) markHeroRestore()
@@ -2513,6 +2527,11 @@ private fun MetaDetailsContent(
                             null
                         },
                         onStartFromBeginning = if (!shufflePoolEmpty && isPlayEnabled) heroPlayStartFromBeginningClick else null,
+                        onSourcesClick = heroSourcesClick.takeIf {
+                            !shufflePoolEmpty && isPlayEnabled && showManualPlayOption
+                        },
+                        sourcesFocusRequester = heroSourcesFocusRequester,
+                        restoreSourcesFocusToken = if (pendingRestoreType == RestoreTarget.HERO && restoreHeroSources) restoreFocusToken else 0,
                         isInLibrary = isInLibrary,
                         showTraktActions = showTraktActions,
                         onTraktActions = onTraktActions,
@@ -2560,7 +2579,7 @@ private fun MetaDetailsContent(
                                 clearPendingRestore()
                             }
                         },
-                        restorePlayFocusToken = (if (pendingRestoreType == RestoreTarget.HERO) restoreFocusToken else 0) +
+                        restorePlayFocusToken = (if (pendingRestoreType == RestoreTarget.HERO && !restoreHeroSources) restoreFocusToken else 0) +
                                 restorePlayFocusAfterTrailerBackToken,
                         onPlayFocusRestored = {
                             onPlayButtonFocused()

@@ -97,6 +97,8 @@ import com.nuvio.tv.domain.model.SettingsUiStyle
 import com.nuvio.tv.ui.components.FocusMarqueeText
 import com.nuvio.tv.ui.components.BrandWordmark
 import com.nuvio.tv.ui.util.contentTextDirection
+import com.nuvio.tv.ui.components.ScreenHeader
+import com.nuvio.tv.ui.components.browseBackground
 import com.nuvio.tv.ui.components.NuvioDialog
 import com.nuvio.tv.ui.screens.detail.requestFocusAfterFrames
 import com.nuvio.tv.ui.theme.NuvioComponents
@@ -132,7 +134,7 @@ internal fun isFlatSettingsStyle(): Boolean = NuvioTheme.settingsUiStyle != Sett
 
 @Composable
 @androidx.compose.runtime.ReadOnlyComposable
-internal fun settingsFocusFillColor(): Color = NuvioTheme.colors.TextPrimary.copy(alpha = 0.1f)
+internal fun settingsFocusFillColor(): Color = NuvioTheme.colors.FocusBackground
 
 @Composable
 @androidx.compose.runtime.ReadOnlyComposable
@@ -173,7 +175,10 @@ internal fun settingsRowBorder(
     contentAlpha: Float = 1f,
     shape: RoundedCornerShape = settingsRowShape()
 ): CardBorder = if (isFlatSettingsStyle()) {
-    CardDefaults.border(border = Border.None, focusedBorder = Border.None)
+    CardDefaults.border(border = Border.None, focusedBorder = Border(
+        border = NuvioTheme.focusRing.border(NuvioTheme.spacing.xxs, alpha = contentAlpha),
+        shape = shape
+    ))
 } else {
     CardDefaults.border(
         focusedBorder = Border(
@@ -223,6 +228,7 @@ internal fun SettingsStandaloneScaffold(
     Box(
         modifier = Modifier
             .fillMaxSize()
+            .browseBackground()
             .padding(horizontal = NuvioTheme.spacing.xxl, vertical = NuvioTheme.spacing.xl)
     ) {
         SettingsWorkspaceSurface(
@@ -397,7 +403,9 @@ internal fun SettingsRailButton(
             focusedContainerColor = if (zen) settingsFocusFillColor() else NuvioTheme.colors.BackgroundCard
         ),
         border = if (zen) {
-            CardDefaults.border(border = Border.None, focusedBorder = Border.None)
+            CardDefaults.border(border = Border.None, focusedBorder = Border(
+                border = NuvioTheme.focusRing.border(NuvioTheme.spacing.xxs), shape = railShape
+            ))
         } else {
             CardDefaults.border(
                 border = if (showSelected) Border(
@@ -599,57 +607,14 @@ internal fun SettingsDetailHeader(
     subtitle: String,
     modifier: Modifier = Modifier
 ) {
-    when (NuvioTheme.settingsUiStyle) {
-        SettingsUiStyle.ZEN -> Column(
-            modifier = modifier
-                .fillMaxWidth()
-                .padding(start = settingsHeaderInset(), bottom = NuvioTheme.spacing.sm),
-            verticalArrangement = Arrangement.spacedBy(NuvioTheme.spacing.sm)
-        ) {
-            Text(
-                text = title,
-                style = MaterialTheme.typography.headlineMedium.copy(fontWeight = FontWeight.SemiBold),
-                color = NuvioTheme.colors.TextPrimary
-            )
-            Text(
-                text = subtitle,
-                style = MaterialTheme.typography.bodyMedium,
-                color = NuvioTheme.colors.TextTertiary
-            )
-        }
-        SettingsUiStyle.HORIZON -> Column(
-            modifier = modifier
-                .fillMaxWidth()
-                .padding(start = settingsHeaderInset(), bottom = NuvioTheme.spacing.sm),
-            verticalArrangement = Arrangement.spacedBy(NuvioTheme.spacing.xs)
-        ) {
-            Text(
-                text = title,
-                style = MaterialTheme.typography.headlineLarge.copy(fontWeight = FontWeight.SemiBold),
-                color = NuvioTheme.colors.TextPrimary
-            )
-            Text(
-                text = subtitle,
-                style = MaterialTheme.typography.bodyMedium,
-                color = NuvioTheme.colors.TextSecondary
-            )
-        }
-        SettingsUiStyle.CLASSIC -> Column(
-            modifier = modifier.fillMaxWidth(),
-            verticalArrangement = Arrangement.spacedBy(6.dp)
-        ) {
-            Text(
-                text = title,
-                style = MaterialTheme.typography.headlineMedium,
-                color = NuvioTheme.colors.TextPrimary
-            )
-            Text(
-                text = subtitle,
-                style = MaterialTheme.typography.bodyMedium,
-                color = NuvioTheme.colors.TextSecondary
-            )
-        }
-    }
+    ScreenHeader(
+        title = title,
+        subtitle = subtitle,
+
+        modifier = modifier
+            .fillMaxWidth()
+            .padding(start = settingsHeaderInset(), bottom = NuvioTheme.spacing.sm)
+    )
 }
 
 @Composable

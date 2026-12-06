@@ -1,6 +1,8 @@
 package com.nuvio.tv.ui.screens.addon
 
 import com.nuvio.tv.ui.theme.NuvioPrimitives
+import com.nuvio.tv.ui.components.ScreenHeader
+import com.nuvio.tv.ui.components.browseBackground
 import com.nuvio.tv.ui.theme.NuvioTheme
 
 import android.graphics.Bitmap
@@ -148,7 +150,7 @@ fun AddonManagerScreen(
         Box(
             modifier = Modifier
                 .fillMaxSize()
-                .background(NuvioTheme.colors.Background),
+                .browseBackground(),
             contentAlignment = Alignment.Center
         ) {
             LoadingIndicator()
@@ -278,11 +280,9 @@ fun AddonManagerScreen(
             verticalArrangement = Arrangement.spacedBy(20.dp)
         ) {
             item {
-                Text(
-                    text = stringResource(R.string.addon_title),
-                    style = MaterialTheme.typography.headlineMedium,
-                    color = if (showBuiltInHeader) NuvioTheme.colors.TextPrimary else Color.Transparent
-                )
+                if (showBuiltInHeader) {
+                    ScreenHeader(title = stringResource(R.string.addon_title))
+                }
             }
 
             if (viewModel.isReadOnly) {

@@ -41,7 +41,7 @@ import androidx.tv.material3.Card
 import androidx.tv.material3.CardDefaults
 import com.nuvio.tv.R
 import com.nuvio.tv.ui.theme.NuvioTheme
-import kotlinx.coroutines.delay
+import com.nuvio.tv.ui.screens.detail.requestFocusAfterFrames
 
 /**
  * The file's chapters, from the right edge like the episodes panel. Focus opens on the chapter
@@ -58,6 +58,7 @@ internal fun ChaptersSidePanel(
     modifier: Modifier = Modifier
 ) {
     val listState = rememberLazyListState()
+    val closeFocusRequester = remember { FocusRequester() }
     // Fixed while the panel is open: it marks where focus starts, not a live highlight.
     val openedAtIndex = remember(chapters) {
         PlayerChapters.indexAt(chapters, positionMs).coerceAtLeast(0)
@@ -65,10 +66,11 @@ internal fun ChaptersSidePanel(
     val currentIndex = PlayerChapters.indexAt(chapters, positionMs)
 
     LaunchedEffect(chapters) {
-        runCatching {
+        if (chapters.isNotEmpty()) {
             listState.scrollToItem((openedAtIndex - 2).coerceAtLeast(0))
-            delay(32)
-            focusRequester.requestFocus()
+            focusRequester.requestFocusAfterFrames(frames = 0)
+        } else {
+            closeFocusRequester.requestFocusAfterFrames(frames = 0)
         }
     }
 
@@ -93,7 +95,8 @@ internal fun ChaptersSidePanel(
                 DialogButton(
                     text = stringResource(R.string.episodes_panel_close),
                     onClick = onClose,
-                    isPrimary = false
+                    isPrimary = false,
+                    modifier = Modifier.focusRequester(closeFocusRequester)
                 )
             }
 

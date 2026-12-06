@@ -2,6 +2,7 @@
 
 package com.nuvio.tv.ui.screens.account
 
+import com.nuvio.tv.ui.components.browseBackground
 import com.nuvio.tv.ui.theme.NuvioTheme
 
 import androidx.activity.compose.BackHandler
@@ -52,7 +53,7 @@ fun SyncCodeGenerateScreen(
     val keyboardController = LocalSoftwareKeyboardController.current
 
     Box(
-            modifier = Modifier.fillMaxSize(),
+            modifier = Modifier.fillMaxSize().browseBackground(),
         contentAlignment = Alignment.Center
     ) {
         Column(
@@ -67,7 +68,7 @@ fun SyncCodeGenerateScreen(
         ) {
             Text(
                 text = stringResource(R.string.sync_generate_title),
-                style = MaterialTheme.typography.headlineSmall,
+                style = NuvioTheme.textStyles.sectionTitle,
                 color = NuvioTheme.colors.TextPrimary,
                 fontWeight = FontWeight.SemiBold
             )

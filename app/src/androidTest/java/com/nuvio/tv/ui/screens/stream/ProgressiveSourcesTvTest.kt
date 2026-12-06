@@ -62,6 +62,21 @@ class ProgressiveSourcesTvTest {
         compose.onNodeWithText(instrumentation.targetContext.getString(R.string.stream_review_filters)).assertDoesNotExist()
     }
 
+    @Test fun completedEmptySearchFocusesRetryAndRemoteSelectStartsAFreshSearch() {
+        var retries = 0
+        show(streams = { emptyList() }, onRetry = { retries++ })
+        val retry = instrumentation.targetContext.getString(R.string.stream_retry)
+        compose.onNodeWithText(retry).assertIsDisplayed().assertIsFocused()
+        instrumentation.sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_CENTER)
+        compose.runOnIdle { assertEquals(1, retries) }
+    }
+
+    @Test fun terminalErrorFocusesRetryWithoutAFirstResult() {
+        show(streams = { emptyList() }, error = "Synthetic terminal failure")
+        compose.onNodeWithText(instrumentation.targetContext.getString(R.string.stream_retry))
+            .assertIsDisplayed().assertIsFocused()
+    }
+
     @Test fun explicitSearchErrorDoesNotOfferFilterReviewForAnOldHiddenCount() {
         show(streams = { emptyList() }, error = "Synthetic search failure", hiddenByPreferencesCount = { 3 })
 

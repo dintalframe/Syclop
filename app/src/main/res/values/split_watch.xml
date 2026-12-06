@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="split_watch_sources">Sources</string>
+    <string name="split_watch_choose_source">Choose a source</string>
+    <string name="split_watch_continue_at">Continue at %1$s</string>
+    <string name="split_watch_current_position">Current position · %1$s</string>
+    <string name="split_watch_episode_context">%1$s · %2$s</string>
+    <plurals name="split_watch_source_count">
+        <item quantity="one">%d source</item>
+        <item quantity="other">%d sources</item>
+    </plurals>
+</resources>

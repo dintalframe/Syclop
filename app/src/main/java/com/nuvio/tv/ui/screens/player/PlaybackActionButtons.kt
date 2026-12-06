@@ -2,10 +2,12 @@ package com.nuvio.tv.ui.screens.player
 
 import android.view.KeyEvent
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Replay
 import androidx.compose.material.icons.filled.SkipNext
@@ -19,6 +21,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.tv.material3.Button
 import androidx.tv.material3.ButtonDefaults
 import androidx.tv.material3.ExperimentalTvMaterial3Api
@@ -48,7 +51,8 @@ internal fun PlaybackActionButtons(
     downFocusRequester: FocusRequester? = null,
     upFocusRequester: FocusRequester? = null,
     onUpAtTop: (() -> Unit)? = null,
-    onFocused: (() -> Unit)? = null
+    onFocused: (() -> Unit)? = null,
+    nextEpisodeDescription: String? = null
 ) {
     val actionModifier = Modifier
         .focusProperties {
@@ -89,7 +93,13 @@ internal fun PlaybackActionButtons(
             Button(onClick = onNextEpisode, modifier = actionModifier, colors = colors) {
                 Icon(Icons.Default.SkipNext, contentDescription = null, modifier = Modifier.size(20.dp))
                 Spacer(Modifier.width(8.dp))
-                Text(stringResource(R.string.next_episode_label), style = MaterialTheme.typography.labelLarge)
+                Column(modifier = Modifier.widthIn(max = 300.dp)) {
+                    Text(stringResource(R.string.next_episode_label), style = MaterialTheme.typography.labelLarge)
+                    nextEpisodeDescription?.let { description ->
+                        Text(description, style = MaterialTheme.typography.bodySmall,
+                            maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    }
+                }
             }
         }
     }

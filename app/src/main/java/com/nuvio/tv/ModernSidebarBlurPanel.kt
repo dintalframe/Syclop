@@ -112,14 +112,14 @@ internal fun ModernSidebarBlurPanel(
     val borderBase = colors.Border
     val isAmoledBlack = bgElevated == Color.Black
     val panelBackgroundBrush = remember(blurEnabled, isAmoledBlack, bgElevated, bgCard) {
-        val baseColor = if (isAmoledBlack) Color.Black else Color(0xFF161618)
+        val baseColor = bgElevated
         val alpha = when {
             blurEnabled -> 0.65f
             isAmoledBlack -> 1f
             else -> 0.97f
         }
         Brush.verticalGradient(listOf(
-            baseColor.copy(alpha = alpha),
+            bgCard.copy(alpha = alpha),
             baseColor.copy(alpha = alpha)
         ))
     }
@@ -239,12 +239,12 @@ private fun SidebarNavigationItem(
 ) {
     var isFocused by remember { mutableStateOf(false) }
     val colors = NuvioTheme.colors
-    val shape = RoundedCornerShape(NuvioRadii.tokens.full)
+    val shape = RoundedCornerShape(12.dp)
     val palette = NuvioTheme.palette
     val accentColor = palette.secondary
     val backgroundColorTarget = when {
         isFocused && selected -> accentColor.copy(alpha = 0.28f)
-        isFocused -> Color.White.copy(alpha = 0.12f)
+        isFocused -> colors.FocusBackground
         selected -> accentColor.copy(alpha = 0.15f)
         else -> Color.Transparent
     }
@@ -255,7 +255,7 @@ private fun SidebarNavigationItem(
     )
 
     val contentColorTarget = when {
-        isFocused || selected -> colors.text.onOverlay
+        isFocused || selected -> colors.TextPrimary
         else -> colors.TextSecondary
     }
     val contentColor by animateColorAsState(

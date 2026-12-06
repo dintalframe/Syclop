@@ -81,23 +81,23 @@ object ThemeColors {
         backgroundCard = Color(0xFF241A1F)
     )
 
-    // The eye mark's visor blue carries into focus on the charcoal canvas.
+    // Midnight Cyan from the selected Split Home direction; stored theme identity is unchanged.
     val Syclop = ThemeColorPalette(
-        secondary = Color(0xFFF2F2F7),
-        secondaryVariant = Color(0xFFD1D1D9),
+        secondary = Color(0xFF73E8EF),
+        secondaryVariant = Color(0xFF4FC4D0),
         onSecondary = NuvioPrimitives.neutral925,
         onSecondaryVariant = NuvioPrimitives.neutral925,
-        focusRing = Color(0xFF9DE8F2),
-        focusBackground = Color(0xFF203139),
-        background = Color.Black,
-        backgroundElevated = Color(0xFF111114),
-        backgroundCard = Color(0xFF1A1A1F),
-        surface = Color(0xFF16161B),
-        surfaceVariant = Color(0xFF232329),
-        panel = Color(0xFF111114),
-        field = Color(0xFF202026),
-        menu = Color(0xFF1C1C22),
-        modal = Color(0xFF19191F)
+        focusRing = Color(0xFF9DF4F5),
+        focusBackground = Color(0xFF17353F),
+        background = Color(0xFF071019),
+        backgroundElevated = Color(0xFF0D1B26),
+        backgroundCard = Color(0xFF142431),
+        surface = Color(0xFF10212D),
+        surfaceVariant = Color(0xFF203441),
+        panel = Color(0xFF0D1B26),
+        field = Color(0xFF172A37),
+        menu = Color(0xFF142733),
+        modal = Color(0xFF112430)
     )
 
     // Retain the stored enum/API identity so existing profile selections stay compatible.

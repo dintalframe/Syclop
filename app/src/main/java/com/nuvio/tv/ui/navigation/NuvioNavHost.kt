@@ -246,6 +246,7 @@ private fun PlaybackNavHost(
             }
 
             HomeScreen(
+                onNavigateToSearch = { navController.navigate(Screen.Search.route) { launchSingleTop = true } },
                 onNavigateToDetail = { itemId, itemType, addonBaseUrl ->
                     val heroBackdrop = HeroBackdropState.consumeAndClear()
                     navController.navigate(
@@ -1155,6 +1156,8 @@ private fun PlaybackNavHost(
                         currentOwner = currentOwner,
                         retainedStreamOwner = playerSourceSelectionOwner(retainedStream?.arguments),
                         arguments = backStackEntry.arguments,
+                        retainedStreamStartFromBeginning = retainedStream?.arguments
+                            ?.getString("startFromBeginning")?.toBooleanStrictOrNull() == true,
                         popBackToStream = ::popBackToStream,
                         navigateToStream = { route ->
                             navController.navigate(route) {
@@ -1215,6 +1218,7 @@ private fun PlaybackNavHost(
         composable(Screen.Library.route) {
             LibraryScreen(
                 showBuiltInHeader = !hideBuiltInHeaders,
+                onFindTitle = { navController.navigate(Screen.Search.route) { launchSingleTop = true } },
                 onNavigateToDetail = { itemId, itemType, addonBaseUrl ->
                     navController.navigate(Screen.Detail.createRoute(itemId, itemType, addonBaseUrl))
                 },

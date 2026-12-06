@@ -47,6 +47,25 @@ class PlayerErrorSourceNavigationTest {
         assertEquals(0, f.backs)
     }
 
+    @Test fun `same-owner restart picker is replaced by a manual resume picker after a playback error`() {
+        val f = exit(current, current, arguments(current) + ("startFromBeginning" to "true"),
+            retainedStreamStartFromBeginning = true)
+
+        assertEquals(0, f.pops)
+        assertCurrentRoute(f, current)
+        assertEquals("false", query(f.routes.single())["startFromBeginning"])
+    }
+
+    @Test fun `fresh recovery clears a restart request for both an absent and a different retained owner`() {
+        for (retained in listOf(null, initial)) {
+            val f = exit(current, retained, arguments(current) + ("startFromBeginning" to "true"),
+                retainedStreamStartFromBeginning = true)
+            assertEquals(0, f.pops)
+            assertCurrentRoute(f, current)
+            assertEquals("false", query(f.routes.single())["startFromBeginning"])
+        }
+    }
+
     @Test fun `a retained entry for another profile content or type is not reused`() {
         for (retained in listOf(current.copy(profileId = 8), current.copy(contentId = "tt-other"),
             current.copy(contentType = "tv"), current.copy(season = 2))) {
@@ -115,9 +134,11 @@ class PlayerErrorSourceNavigationTest {
     }
 
     private fun exit(owner: PlayerProgressWriteOwner?, retained: PlayerProgressWriteOwner?,
-        args: Map<String, String?> = arguments(initial)): Effects {
+        args: Map<String, String?> = arguments(initial),
+        retainedStreamStartFromBeginning: Boolean = false): Effects {
         val effects = Effects()
         returnFromPlaybackError(owner, retained, bundle(args),
+            retainedStreamStartFromBeginning = retainedStreamStartFromBeginning,
             popBackToStream = { effects.pops++; retained != null },
             navigateToStream = { effects.routes += it }, goBack = { effects.backs++ })
         return effects

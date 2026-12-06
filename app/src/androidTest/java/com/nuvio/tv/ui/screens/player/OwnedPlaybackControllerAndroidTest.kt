@@ -133,16 +133,22 @@ class OwnedPlaybackControllerAndroidTest {
             "1" -> true
             else -> error("Read fault requires explicit owned_playback_read_fault=1.")
         }
+        val failedSourceSwitchMode = when (arguments.getString("owned_playback_failed_source_switch")) {
+            null -> false
+            "1" -> true
+            else -> error("Failed source switch requires explicit owned_playback_failed_source_switch=1.")
+        }
         val soakMode = when (arguments.getString("owned_playback_soak")) {
             null -> false
             "1" -> true
             else -> error("Soak requires explicit owned_playback_soak=1.")
         }
-        require(listOf(nextMode, readFaultMode, soakMode).count { it } <= 1) { "Owned modes are separate qualifications." }
+        require(listOf(nextMode, readFaultMode, failedSourceSwitchMode, soakMode).count { it } <= 1) { "Owned modes are separate qualifications." }
+        val episodeMode = nextMode || failedSourceSwitchMode
         if (soakMode) require(actualHash == NEXT_SOURCE_SHA256) { "Soak requires the exact owned 130s media." }
-        if (readFaultMode) {
+        if (readFaultMode || failedSourceSwitchMode) {
             require(actualHash == NEXT_SOURCE_SHA256) { "Read fault requires the exact owned 130s source media." }
-            report.put("readFaultMode", true)
+            report.put(if (failedSourceSwitchMode) "failedSourceSwitchMode" else "readFaultMode", true)
         }
         val nextBytes = if (nextMode) {
             require(actualHash == NEXT_SOURCE_SHA256) { "Next requires the exact owned source media." }
@@ -155,7 +161,7 @@ class OwnedPlaybackControllerAndroidTest {
                 report.put("nextMode", true).put("nextMediaSha256", sha256(it)).put("nextMediaBytes", it.size)
             }
         } else null
-        val source = OwnedBytes(bytes, nextBytes)
+        val source = OwnedBytes(bytes, nextBytes, faultOnlyUrl = if (failedSourceSwitchMode) URL_B else null)
         val images = AtomicInteger()
         val soakImages = if (soakMode) OwnedSoakImages(images) else null
         val soakReport = if (soakMode) JSONObject().put("passed", false).put("status", "preparing")
@@ -205,9 +211,9 @@ class OwnedPlaybackControllerAndroidTest {
                 }
                 val job = SupervisorJob()
                 val scope = CoroutineScope(job + Dispatchers.Main.immediate)
-                val catalog = if (nextMode) OwnedNextPlaybackCatalog(CONTENT_ID, EPISODE_TWO_ID, INPUT_URL_NEXT) else null
+                val catalog = if (episodeMode) OwnedNextPlaybackCatalog(CONTENT_ID, EPISODE_TWO_ID, INPUT_URL_NEXT) else null
                 val api = OwnedNativeApi(bytes.size.toLong(), nextBytes?.size?.toLong())
-                var progress = OwnedProgress(template.watchProgressRepository, profile, nextMode)
+                var progress = OwnedProgress(template.watchProgressRepository, profile, episodeMode)
                 var controllerChild: Job? = if (soakMode) SupervisorJob(job) else null
                 var controller: PlayerRuntimeController? = null
                 try {
@@ -233,7 +239,7 @@ class OwnedPlaybackControllerAndroidTest {
                             setParentalGuideEnabled(false)
                             setUseLibass(false)
                             setStreamReuseLastLinkEnabled(false)
-                            if (nextMode) {
+                            if (episodeMode) {
                                 setStreamAutoPlayMode(StreamAutoPlayMode.FIRST_STREAM)
                                 setStreamAutoPlaySource(StreamAutoPlaySource.ALL_SOURCES)
                                 setStreamAutoPlayTimeoutSeconds(0)
@@ -397,24 +403,27 @@ class OwnedPlaybackControllerAndroidTest {
                                 .put("sourceBOpens", source.sourceBOpens.get())
                                 .put("sourceBBytesRead", source.sourceBBytesRead.get())
                         }
-                        if (readFaultMode) {
-                            val faultPhase = JSONObject().put("phase", "actual-byte-read-error-paused-tr-audio-en-text-retry").put("passed", false)
-                            report.put("realByteFaultPhase", faultPhase)
+                        if (readFaultMode || failedSourceSwitchMode) {
+                            val faultPhase = JSONObject().put("phase", if (failedSourceSwitchMode)
+                                "actual-byte-read-error-episode-1-source-b-to-a-paused-tr-audio-en-text"
+                                else "actual-byte-read-error-paused-tr-audio-en-text-retry").put("passed", false)
+                            report.put(if (failedSourceSwitchMode) "realFailedSourceSwitchPhase" else "realByteFaultPhase", faultPhase)
                             try {
-                                realByteFaultThenRetry(target, profiles, profile, store, reader, images, source, faultPhase)
+                                realByteFaultThenRecover(target, profiles, profile, store, reader, images, source, faultPhase,
+                                    alternateStream = if (failedSourceSwitchMode) requireNotNull(catalog).episodeStream(INPUT_URL, 1) else null)
                             } finally {
                                 source.readFaultArmed.set(false)
                                 faultPhase.put("byteFaultDiagnostics", source.faultDiagnostics())
                             }
                         }
-                        if (catalog != null) {
+                        if (nextMode) {
                             val nextPhase = JSONObject().put("phase", "explicit-next-e1-to-e2-cross-file-tr-audio-en-text").put("passed", false)
                             report.put("nextPhase", nextPhase)
                             assertBlockedBeforeRead(mediaFactory, context, source, URL_NEXT)
                             try {
-                                explicitNext(target, profiles, profile, store, resolver, reader, images, source, progress, catalog, api, nextPhase)
+                                explicitNext(target, profiles, profile, store, resolver, reader, images, source, progress, requireNotNull(catalog), api, nextPhase)
                             } finally {
-                                nextPhase.put("catalogAudit", catalog.snapshotAudit()).put("progressAudit", progress.snapshotAudit())
+                                nextPhase.put("catalogAudit", requireNotNull(catalog).snapshotAudit()).put("progressAudit", progress.snapshotAudit())
                                     .put("nextSourceOpens", source.nextOpens.get()).put("nextSourceBytesRead", source.nextBytesRead.get())
                                     .put("nextNativeCalls", api.nextCalls.get())
                             }
@@ -989,10 +998,14 @@ class OwnedPlaybackControllerAndroidTest {
         }
     }
 
-    private fun realByteFaultThenRetry(target: PlayerRuntimeController, profiles: ProfileManager, profile: Int,
-        store: DebridSettingsDataStore, reader: ImageReader, images: AtomicInteger, source: OwnedBytes, phase: JSONObject) {
+    private fun realByteFaultThenRecover(target: PlayerRuntimeController, profiles: ProfileManager, profile: Int,
+        store: DebridSettingsDataStore, reader: ImageReader, images: AtomicInteger, source: OwnedBytes, phase: JSONObject,
+        alternateStream: Stream? = null) {
+        val recoveryUrl = if (alternateStream == null) URL_B else URL
+        val recoveryName = if (alternateStream == null) "Retry" else "source switch"
         phase.put("faultKind", "synthetic-http-shaped-404-on-owned-byte-read").put("syntheticTerminalUiError", false)
             .put("realHttpResponseObserved", false).put("networkRecoveryObserved", false).put("inconclusive", false)
+            .put("recoveryAction", if (alternateStream == null) "retry" else "select-different-source")
         onMain {
             val text = target.uiState.value.subtitleTracks.indexOfFirst { it.language in setOf("en", "eng") }
             assertTrue(text >= 0)
@@ -1014,6 +1027,7 @@ class OwnedPlaybackControllerAndroidTest {
         val outgoing = onMain { requireNotNull(target.exoPlayer) }
         val owner = onMain { requireNotNull(target.currentProgressWriteOwner()) }
         val origin = onMain { target.playbackOrigin }
+        val identity = onMain { target.uiState.value }
         val account = Triple(store.activeProfileId.value, store.activeProfileSelectionRevision, store.activeCredentialRevision)
         val audioId = onMain { selectedFormat(outgoing, C.TRACK_TYPE_AUDIO)?.id }
         val textId = onMain { selectedFormat(outgoing, C.TRACK_TYPE_TEXT)?.id }
@@ -1028,14 +1042,19 @@ class OwnedPlaybackControllerAndroidTest {
         }
         SystemClock.sleep(500L)
         if (onMain { outgoing.isLoading || outgoing.bufferedPosition != bufferEdge }) inconclusive("paused-buffer-edge-not-stable")
-        fun assertBinding() {
+        fun assertBinding(expectedUrl: String = URL_B) {
             assertEquals(owner, target.currentProgressWriteOwner())
             assertSame(origin, target.playbackOrigin)
             assertEquals(profile, profiles.activeProfileId.value)
             assertEquals(account, Triple(store.activeProfileId.value, store.activeProfileSelectionRevision, store.activeCredentialRevision))
-            assertEquals(URL_B, target.getCurrentStreamUrl())
-            assertTrue(ConnectedServicePlaybackGrants.registry.permits(URL_B))
+            assertEquals(expectedUrl, target.getCurrentStreamUrl())
+            assertTrue(ConnectedServicePlaybackGrants.registry.permits(expectedUrl))
             assertTrue(target.userPausedManually)
+            assertEquals(identity.title, target.uiState.value.title)
+            assertEquals(identity.currentVideoId, target.currentVideoId)
+            assertEquals(identity.currentSeason, target.currentSeason)
+            assertEquals(identity.currentEpisode, target.currentEpisode)
+            assertEquals(identity.currentEpisodeTitle, target.currentEpisodeTitle)
         }
         val errors = JSONArray()
         val loads = JSONArray()
@@ -1068,6 +1087,14 @@ class OwnedPlaybackControllerAndroidTest {
             .put("seekTargetMs", READ_FAULT_SEEK_MS).put("actualByteSourceFaultInjected", false)
         onMain {
             assertBinding()
+            if (alternateStream != null) {
+                assertEquals(PlayerProgressWriteOwner(profile, CONTENT_ID, "series", CONTENT_ID, 1, 1), owner)
+                assertEquals("Owned controller fixture", target.title)
+                assertEquals("Owned episode 1", target.currentEpisodeTitle)
+                assertEquals(INPUT_URL, alternateStream.getStreamUrl())
+                phase.put("contentIdentity", JSONObject().put("title", identity.title).put("videoId", target.currentVideoId)
+                    .put("season", target.currentSeason).put("episode", target.currentEpisode).put("episodeTitle", target.currentEpisodeTitle))
+            }
             assertSame(outgoing, target.continuationRetryPlayer())
             assertFalse(target.parsingErrorProbeAttempted)
             assertEquals(0, target.errorRetryCount)
@@ -1128,29 +1155,39 @@ class OwnedPlaybackControllerAndroidTest {
                 SystemClock.sleep(20L)
             } while (SystemClock.elapsedRealtime() < terminalUntil)
             val imagesBeforeRetry = images.get()
+            val failedSourceBytesBeforeRecovery = source.sourceBBytesRead.get()
             onMain {
-                phase.put("beforeRetry", playbackSnapshot(target, URL_B)).put("successfulBytesWhileArmed", source.bytesRead.get() - bytesBeforeArm)
-                source.readFaultArmed.set(false)
-                target.onEvent(PlayerEvent.OnRetry)
+                phase.put(if (alternateStream == null) "beforeRetry" else "beforeSourceSwitch", playbackSnapshot(target, URL_B))
+                    .put("successfulBytesWhileArmed", source.bytesRead.get() - bytesBeforeArm)
+                if (alternateStream == null) {
+                    source.readFaultArmed.set(false)
+                    target.onEvent(PlayerEvent.OnRetry)
+                } else {
+                    // Keep B broken while the controller resolves and selects the different owned source.
+                    target.onEvent(PlayerEvent.OnSourceStreamSelected(alternateStream))
+                }
             }
-            await(target, "real-byte-error manual Retry replacement") { target.exoPlayer != null && target.exoPlayer !== outgoing }
+            if (alternateStream != null) runBlocking { withTimeout(10_000L) {
+                while (onMain { target.exoPlayer == null || target.exoPlayer === outgoing }) kotlinx.coroutines.delay(20L)
+            } }
+            await(target, "real-byte-error $recoveryName replacement") { target.exoPlayer != null && target.exoPlayer !== outgoing }
             val replacement = onMain { requireNotNull(target.exoPlayer) }
             var renderedFrame = false
             val cues = mutableListOf<String>()
             val listener = object : Player.Listener {
                 override fun onRenderedFirstFrame() { renderedFrame = true }
                 override fun onPlayerError(error: PlaybackException) { recordPlayerError(error) }
-                override fun onTracksChanged(tracks: Tracks) { observations.put(playbackSnapshot(target, URL_B).put("event", "tracks")) }
+                override fun onTracksChanged(tracks: Tracks) { observations.put(playbackSnapshot(target, recoveryUrl).put("event", "tracks")) }
                 override fun onCues(cueGroup: CueGroup) {
                     val text = cueGroup.cues.mapNotNull { it.text?.toString() }.joinToString("\n")
                     cues += text
-                    observations.put(playbackSnapshot(target, URL_B).put("event", "cues").put("cueEventText", text))
+                    observations.put(playbackSnapshot(target, recoveryUrl).put("event", "cues").put("cueEventText", text))
                 }
             }
             onMain { replacement.addListener(listener) }
             try {
                 onMain {
-                    phase.put("initialNewPlayer", playbackSnapshot(target, URL_B))
+                    phase.put("initialNewPlayer", playbackSnapshot(target, recoveryUrl))
                     assertTrue(outgoing.isReleased)
                     assertTrue(kotlin.math.abs(replacement.currentPosition - position) <= 2_000L)
                     assertFalse(replacement.playWhenReady)
@@ -1158,7 +1195,7 @@ class OwnedPlaybackControllerAndroidTest {
                     replacement.volume = 0f
                     replacement.setVideoSurface(reader.surface)
                 }
-                await(target, "real-byte-error Retry decoded output at actual seek position") {
+                await(target, "real-byte-error $recoveryName decoded output at actual seek position") {
                     replacement.videoDecoderCounters?.ensureUpdated()
                     target.exoPlayer === replacement && replacement.playbackState == Player.STATE_READY &&
                         renderedFrame && target.hasRenderedFirstFrame && images.get() > imagesBeforeRetry &&
@@ -1172,7 +1209,7 @@ class OwnedPlaybackControllerAndroidTest {
                 val stableUntil = SystemClock.elapsedRealtime() + 500L
                 do {
                     onMain {
-                        assertBinding()
+                        assertBinding(recoveryUrl)
                         assertFalse(replacement.playWhenReady)
                         assertTrue(kotlin.math.abs(replacement.currentPosition - position) <= 2_000L)
                         assertTrue(replacement.audioFormat?.language in setOf("tr", "tur"))
@@ -1189,11 +1226,18 @@ class OwnedPlaybackControllerAndroidTest {
                     assertEquals(ENGLISH_CUE_AT_110_SECONDS, cues.firstOrNull { it.isNotEmpty() })
                     assertNull(target.firstWatchCapture)
                     assertEquals(MimeTypes.AUDIO_AAC, replacement.audioFormat?.sampleMimeType)
-                    phase.put("after", playbackSnapshot(target, URL_B)).put("oldPlayerReleased", outgoing.isReleased)
+                    phase.put("after", playbackSnapshot(target, recoveryUrl)).put("oldPlayerReleased", outgoing.isReleased)
                         .put("newPlayerRenderedFrame", renderedFrame).put("surfaceImagesAfter", images.get())
                         .put("videoRenderedBuffers", replacement.videoDecoderCounters?.renderedOutputBufferCount)
                         .put("audioInputMimeType", replacement.audioFormat?.sampleMimeType)
-                        .put("successfulBytesAfterClearingFault", source.bytesRead.get() - bytesBeforeArm)
+                        .put(if (alternateStream == null) "successfulBytesAfterClearingFault" else "alternateBytesWhileFailedSourceArmed",
+                            source.bytesRead.get() - bytesBeforeArm)
+                    if (alternateStream != null) {
+                        assertTrue(source.readFaultArmed.get())
+                        assertEquals(failedSourceBytesBeforeRecovery, source.sourceBBytesRead.get())
+                        assertNull(target.uiState.value.error)
+                        phase.put("failedSourceStillArmed", true).put("sameEpisodeAndTitle", true)
+                    }
                     assertTrue(source.bytesRead.get() > bytesBeforeArm)
                     phase.put("passed", true)
                 }
@@ -1675,7 +1719,8 @@ class OwnedPlaybackControllerAndroidTest {
         }
     }
 
-    private class OwnedBytes(private val bytes: ByteArray, private val nextBytes: ByteArray? = null) : DataSource.Factory {
+    private class OwnedBytes(private val bytes: ByteArray, private val nextBytes: ByteArray? = null,
+        private val faultOnlyUrl: String? = null) : DataSource.Factory {
         val opens = AtomicInteger()
         val bytesRead = AtomicLong()
         val sourceBOpens = AtomicInteger()
@@ -1720,7 +1765,8 @@ class OwnedPlaybackControllerAndroidTest {
                 return source.open(spec)
             }
             override fun read(buffer: ByteArray, offset: Int, length: Int): Int {
-                if (length > 0 && readFaultArmed.get()) {
+                if (length > 0 && readFaultArmed.get() &&
+                    (faultOnlyUrl == null || openedSpec?.uri.toString() == faultOnlyUrl)) {
                     val spec = requireNotNull(openedSpec)
                     faultFailures.incrementAndGet()
                     lastFaultOffset.set(readOffset)

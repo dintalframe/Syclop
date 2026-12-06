@@ -38,6 +38,7 @@ internal fun returnFromPlaybackError(
     currentOwner: PlayerProgressWriteOwner?,
     retainedStreamOwner: PlayerProgressWriteOwner?,
     arguments: Bundle?,
+    retainedStreamStartFromBeginning: Boolean = false,
     popBackToStream: () -> Boolean,
     navigateToStream: (String) -> Unit,
     goBack: () -> Unit
@@ -52,7 +53,9 @@ internal fun returnFromPlaybackError(
         goBack()
         return
     }
-    if (retainedStreamOwner == currentOwner && popBackToStream()) return
+    // Restart applies to the original selection only. Reusing that picker after playback
+    // has progressed would forward its old restart flag into the replacement source.
+    if (retainedStreamOwner == currentOwner && !retainedStreamStartFromBeginning && popBackToStream()) return
     val sameEpisode = arguments?.getString("videoId") == currentOwner.videoId &&
         arguments?.getString("season")?.toIntOrNull() == currentOwner.season &&
         arguments?.getString("episode")?.toIntOrNull() == currentOwner.episode
@@ -72,6 +75,7 @@ internal fun returnFromPlaybackError(
         contentName = arguments?.getString("contentName"),
         runtime = null,
         manualSelection = true,
+        startFromBeginning = false,
         returnToDetailOnBack = arguments?.getString("returnToDetailOnBack")?.toBooleanStrictOrNull() == true,
         returnToHomeOnBack = arguments?.getString("returnToHomeOnBack")?.toBooleanStrictOrNull() == true,
         profileId = currentOwner.profileId

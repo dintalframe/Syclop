@@ -134,6 +134,8 @@ import androidx.tv.material3.IconButton
 import androidx.tv.material3.IconButtonDefaults
 import androidx.tv.material3.MaterialTheme
 import androidx.tv.material3.Text
+import androidx.compose.ui.semantics.hideFromAccessibility
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.res.stringResource
 import com.nuvio.tv.R
 import com.nuvio.tv.core.party.PartyAction
@@ -240,7 +242,16 @@ fun PlayerScreen(
         }
     }
     val containerFocusRequester = remember { FocusRequester() }
-    val playPauseFocusRequester = remember { FocusRequester() }
+    val controlsFocusState = remember { PlayerControlsFocusState() }
+    val playPauseFocusRequester = controlsFocusState.requester(PlayerControlTarget.PLAY_PAUSE)
+    val sourcesControlFocusRequester = controlsFocusState.requester(PlayerControlTarget.SOURCES)
+    val chaptersControlFocusRequester = controlsFocusState.requester(PlayerControlTarget.CHAPTERS)
+    val episodesControlFocusRequester = controlsFocusState.requester(PlayerControlTarget.EPISODES)
+    val partyControlFocusRequester = controlsFocusState.requester(PlayerControlTarget.PARTY)
+    val audioControlFocusRequester = controlsFocusState.requester(PlayerControlTarget.AUDIO)
+    val subtitleControlFocusRequester = controlsFocusState.requester(PlayerControlTarget.SUBTITLES)
+    val moreButtonFocusRequester = controlsFocusState.requester(PlayerControlTarget.MORE)
+    val moreActionsFocusRequester = controlsFocusState.requester(PlayerControlTarget.SPEED)
     val progressBarFocusRequester = remember { FocusRequester() }
     val episodesFocusRequester = remember { FocusRequester() }
     val chaptersFocusRequester = remember { FocusRequester() }
@@ -252,7 +263,7 @@ fun PlayerScreen(
     val postPlayRecommendationPlayerWindowFocusRequester = remember { FocusRequester() }
     var skipButtonActuallyVisible by remember { mutableStateOf(false) }
     var restoreStreamInfoFocus by remember { mutableStateOf(false) }
-    var focusPlayAfterMoreBack by remember { mutableStateOf(false) }
+    var focusMoreAfterBack by remember { mutableStateOf(false) }
     var hideControlsAfterStreamInfo by remember { mutableStateOf(false) }
     val nextEpisodeFocusRequester = remember { FocusRequester() }
     var subtitleDelayFocusTarget by remember { mutableStateOf(SubtitleDelayFocusTarget.SLIDER) }
@@ -384,7 +395,7 @@ fun PlayerScreen(
         } else if (uiState.showPauseOverlay) {
             viewModel.onEvent(PlayerEvent.OnDismissPauseOverlay)
         } else if (uiState.showMoreDialog) {
-            focusPlayAfterMoreBack = true
+            focusMoreAfterBack = true
             viewModel.onEvent(PlayerEvent.OnDismissMoreDialog)
         } else if (uiState.showSubtitleTimingDialog) {
             viewModel.onEvent(PlayerEvent.OnDismissSubtitleTimingDialog)
@@ -560,6 +571,13 @@ fun PlayerScreen(
         }
     }
 
+    PlayerOverlayFocusRestorer(
+        uiState = uiState,
+        focusState = controlsFocusState,
+        suppressRestore = shouldConfirmNextEpisodeOnEnd || postPlayRecommendationState.isVisible,
+        onReopenMore = { viewModel.onEvent(PlayerEvent.OnShowMoreDialog) }
+    )
+
     // Request focus for key events when controls visibility or panel state changes
     LaunchedEffect(
         uiState.showControls,
@@ -579,20 +597,7 @@ fun PlayerScreen(
         if (shouldConfirmNextEpisodeOnEnd || postPlayRecommendationState.isVisible) return@LaunchedEffect
         if (uiState.error != null) return@LaunchedEffect
         if (uiState.showPartyPanel) return@LaunchedEffect
-        if (uiState.showControls && !uiState.showEpisodesPanel && !uiState.showSourcesPanel && !uiState.showChaptersPanel &&
-            !uiState.showAudioOverlay && !uiState.showSubtitleOverlay &&
-            !uiState.showSubtitleStylePanel && !uiState.showSubtitleDelayOverlay &&
-            !uiState.showSubtitleTimingDialog &&
-            !uiState.showSpeedDialog
-        ) {
-            // Wait for AnimatedVisibility animation to complete before focusing play/pause button
-            kotlinx.coroutines.delay(250)
-            try {
-                playPauseFocusRequester.requestFocus()
-            } catch (e: Exception) {
-                // Focus requester may not be ready yet
-            }
-        } else if (!uiState.showControls) {
+        if (!uiState.showControls) {
             // When controls are hidden, let skip intro button take focus if visible
             val skipVisible = uiState.activeSkipInterval != null && !uiState.skipIntervalDismissed
             val nextEpisodeVisible = uiState.postPlayMode is PostPlayMode.AutoPlay
@@ -607,12 +612,6 @@ fun PlayerScreen(
         }
     }
 
-    // Initial focus on container - the LaunchedEffect above will handle focusing controls
-    LaunchedEffect(Unit) {
-        if (uiState.error == null) {
-            containerFocusRequester.requestFocus()
-        }
-    }
     LaunchedEffect(uiState.showSubtitleDelayOverlay) {
         subtitleDelayFocusTarget = SubtitleDelayFocusTarget.SLIDER
     }
@@ -631,14 +630,14 @@ fun PlayerScreen(
     val moreDialogOpen by rememberUpdatedState(uiState.showMoreDialog)
     val controlsVisibleForMoreBack by rememberUpdatedState(uiState.showControls)
     val playerHasError by rememberUpdatedState(uiState.error != null)
-    LaunchedEffect(focusPlayAfterMoreBack) {
-        if (!focusPlayAfterMoreBack) return@LaunchedEffect
-        runCatching { playPauseFocusRequester.requestFocus() }
+    LaunchedEffect(focusMoreAfterBack) {
+        if (!focusMoreAfterBack) return@LaunchedEffect
+        runCatching { moreButtonFocusRequester.requestFocus() }
         delay(200)
         if (!moreDialogOpen && controlsVisibleForMoreBack && !playerHasError) {
-            playPauseFocusRequester.requestFocusAfterFrames(frames = 0)
+            moreButtonFocusRequester.requestFocusAfterFrames(frames = 0)
         }
-        focusPlayAfterMoreBack = false
+        focusMoreAfterBack = false
     }
 
     val transparentLetterbox = uiState.transparentLetterbox &&
@@ -1406,13 +1405,15 @@ fun PlayerScreen(
 
         // Error state
         if (uiState.error != null) {
+            val sourceActionAvailable = viewModel.canChooseCurrentPlaybackErrorSource()
             ErrorOverlay(
                 message = stringResource(R.string.player_error_stopped),
                 onRetry = if (viewModel.canRetryCurrentPlaybackError()) ({
                     if (viewModel.canRetryCurrentPlaybackError()) viewModel.onEvent(PlayerEvent.OnRetry)
                 }) else null,
-                backActionLabel = stringResource(if (viewModel.canChooseCurrentPlaybackErrorSource())
+                backActionLabel = stringResource(if (sourceActionAvailable)
                     R.string.source_repair_choose_another else R.string.player_go_back),
+                sourceActionAvailable = sourceActionAvailable,
                 showSwitchToMpvAction = uiState.showSwitchToMpvErrorAction &&
                     uiState.internalPlayerEngine != InternalPlayerEngine.MVP_PLAYER,
                 onSwitchToMpv = { viewModel.onEvent(PlayerEvent.OnSwitchToMpvPlayer) },
@@ -1580,6 +1581,14 @@ fun PlayerScreen(
                     }
                 },
                 playPauseFocusRequester = playPauseFocusRequester,
+                sourcesControlFocusRequester = sourcesControlFocusRequester,
+                chaptersControlFocusRequester = chaptersControlFocusRequester,
+                episodesControlFocusRequester = episodesControlFocusRequester,
+                partyControlFocusRequester = partyControlFocusRequester,
+                audioControlFocusRequester = audioControlFocusRequester,
+                subtitleControlFocusRequester = subtitleControlFocusRequester,
+                moreButtonFocusRequester = moreButtonFocusRequester,
+                moreActionsFocusRequester = moreActionsFocusRequester,
                 progressBarFocusRequester = progressBarFocusRequester,
                 streamInfoFocusRequester = streamInfoFocusRequester,
                 reportCodeVisible = reportCodeVisible,
@@ -1595,18 +1604,39 @@ fun PlayerScreen(
                 onSeekForward = { viewModel.onEvent(PlayerEvent.OnSeekForward) },
                 onSeekBackward = { viewModel.onEvent(PlayerEvent.OnSeekBackward) },
                 onSeekTo = { viewModel.onEvent(PlayerEvent.OnSeekTo(it)) },
-                onShowChaptersPanel = { viewModel.onEvent(PlayerEvent.OnShowChaptersPanel) },
-                onShowEpisodesPanel = { viewModel.onEvent(PlayerEvent.OnShowEpisodesPanel) },
-                onShowSourcesPanel = { viewModel.onEvent(PlayerEvent.OnShowSourcesPanel) },
+                onShowChaptersPanel = {
+                    controlsFocusState.recordOpener(PlayerControlTarget.CHAPTERS)
+                    viewModel.onEvent(PlayerEvent.OnShowChaptersPanel)
+                },
+                onShowEpisodesPanel = {
+                    controlsFocusState.recordOpener(PlayerControlTarget.EPISODES)
+                    viewModel.onEvent(PlayerEvent.OnShowEpisodesPanel)
+                },
+                onShowSourcesPanel = {
+                    controlsFocusState.recordOpener(PlayerControlTarget.SOURCES)
+                    viewModel.onEvent(PlayerEvent.OnShowSourcesPanel)
+                },
                 onShowPartyPanel = if (partyAvailable && viewModel.canUseParty) {
-                    { viewModel.onEvent(PlayerEvent.OnShowPartyPanel) }
+                    {
+                        controlsFocusState.recordOpener(PlayerControlTarget.PARTY)
+                        viewModel.onEvent(PlayerEvent.OnShowPartyPanel)
+                    }
                 } else {
                     null
                 },
                 partyActive = partyState.party != null,
-                onShowAudioDialog = { viewModel.onEvent(PlayerEvent.OnShowAudioOverlay) },
-                onShowSubtitleDialog = { viewModel.onEvent(PlayerEvent.OnShowSubtitleOverlay) },
-                onShowSpeedDialog = { viewModel.onEvent(PlayerEvent.OnShowSpeedDialog) },
+                onShowAudioDialog = {
+                    controlsFocusState.recordOpener(PlayerControlTarget.AUDIO)
+                    viewModel.onEvent(PlayerEvent.OnShowAudioOverlay)
+                },
+                onShowSubtitleDialog = {
+                    controlsFocusState.recordOpener(PlayerControlTarget.SUBTITLES)
+                    viewModel.onEvent(PlayerEvent.OnShowSubtitleOverlay)
+                },
+                onShowSpeedDialog = {
+                    controlsFocusState.recordOpener(PlayerControlTarget.SPEED)
+                    viewModel.onEvent(PlayerEvent.OnShowSpeedDialog)
+                },
                 onToggleAspectRatio = {
                     Log.d("PlayerScreen", "onToggleAspectRatio called - dispatching event")
                     viewModel.onEvent(PlayerEvent.OnToggleAspectRatio)
@@ -1882,6 +1912,7 @@ fun PlayerScreen(
                 StreamSourcesSidePanel(
                     uiState = uiState,
                     streamsFocusRequester = sourceStreamsFocusRequester,
+                    positionContent = { PlayerSourcePositionHost(viewModel) },
                     onClose = {
                         if (uiState.currentStreamUrl.isNullOrBlank()) {
                             exitPlayer()
@@ -2019,6 +2050,8 @@ fun PlayerScreen(
         // Audio track dialog
         AudioSelectionOverlay(
             visible = uiState.showAudioOverlay,
+            contentTitle = uiState.contentName ?: uiState.title,
+            episodeContext = playbackEpisodeLabel(uiState),
             tracks = uiState.serverAudioTracks.ifEmpty { uiState.audioTracks },
             selectedIndex = uiState.serverAudioTracks.firstOrNull { it.isSelected }?.index ?: uiState.selectedAudioTrackIndex,
             audioDelayMs = uiState.audioDelayMs,
@@ -2044,6 +2077,8 @@ fun PlayerScreen(
 
         SubtitleSelectionOverlay(
             visible = uiState.showSubtitleOverlay,
+            contentTitle = uiState.contentName ?: uiState.title,
+            episodeContext = playbackEpisodeLabel(uiState),
             internalTracks = uiState.serverSubtitleTracks.ifEmpty { uiState.subtitleTracks },
             selectedInternalIndex = if (uiState.serverSubtitleTracks.isEmpty()) {
                 uiState.selectedSubtitleTrackIndex
@@ -2632,6 +2667,14 @@ private fun PlayerControlsOverlay(
     playbackBadgeMediaInfo: PlayerMediaInfo,
     viewModel: PlayerViewModel,
     playPauseFocusRequester: FocusRequester,
+    sourcesControlFocusRequester: FocusRequester,
+    chaptersControlFocusRequester: FocusRequester,
+    episodesControlFocusRequester: FocusRequester,
+    partyControlFocusRequester: FocusRequester,
+    audioControlFocusRequester: FocusRequester,
+    subtitleControlFocusRequester: FocusRequester,
+    moreButtonFocusRequester: FocusRequester,
+    moreActionsFocusRequester: FocusRequester,
     progressBarFocusRequester: FocusRequester,
     streamInfoFocusRequester: FocusRequester,
     progressBarUpFocusRequester: FocusRequester? = null,
@@ -2694,6 +2737,12 @@ private fun PlayerControlsOverlay(
     }
     val isLivePlayback by livePlayback.collectAsState(initial = viewModel.playbackTimeline.value.isLive)
     val startFromBeginningFocusRequester = remember { FocusRequester() }
+    var moreWasOpen by remember { mutableStateOf(false) }
+    LaunchedEffect(uiState.showMoreDialog) {
+        if (uiState.showMoreDialog) moreActionsFocusRequester.requestFocusAfterFrames()
+        else if (moreWasOpen && !uiState.showSpeedDialog) moreButtonFocusRequester.requestFocusAfterFrames()
+        moreWasOpen = uiState.showMoreDialog
+    }
     val showNextEpisodeButton = uiState.canManuallyPlayNextEpisode()
     val progressUpTarget = if (isLivePlayback) {
         progressBarUpFocusRequester ?: playPauseFocusRequester
@@ -2740,12 +2789,101 @@ private fun PlayerControlsOverlay(
                 )
             }
 
+            AnimatedVisibility(
+                visible = uiState.showMoreDialog,
+                enter = slideInHorizontally(
+                    animationSpec = tween(NuvioMotion.tokens.durations.fast),
+                    initialOffsetX = { it / 2 }
+                ) + fadeIn(animationSpec = tween(NuvioMotion.tokens.durations.fast)),
+                exit = slideOutHorizontally(
+                    animationSpec = tween(160),
+                    targetOffsetX = { it / 2 }
+                ) + fadeOut(animationSpec = tween(160))
+            ) {
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(NuvioTheme.spacing.xs),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    ControlButton(
+                        icon = Icons.Default.Speed,
+                        focusRequester = moreActionsFocusRequester,
+                        contentDescription = stringResource(R.string.cd_playback_speed),
+                        focusedLabel = focusedControlLabel,
+                        onClick = {
+                            onShowSpeedDialog()
+                        },
+                        upFocusRequester = null,
+                        onDownKey = { moreButtonFocusRequester.requestFocus() },
+                        onFocused = onResetHideTimer
+                    )
+                    ControlButton(
+                        icon = Icons.Default.AspectRatio,
+                        iconPainter = customAspectPainter,
+                        contentDescription = stringResource(R.string.cd_aspect_ratio),
+                        focusedLabel = focusedControlLabel,
+                        onClick = {
+                            onToggleAspectRatio()
+                        },
+                        upFocusRequester = null,
+                        onDownKey = { moreButtonFocusRequester.requestFocus() },
+                        onFocused = onResetHideTimer
+                    )
+                    ControlButton(
+                        icon = Icons.Default.SwapHoriz,
+                        contentDescription = stringResource(R.string.cd_switch_player_engine),
+                        focusedLabel = focusedControlLabel,
+                        onClick = { showEngineSwitchConfirm = true },
+                        upFocusRequester = null,
+                        onDownKey = { moreButtonFocusRequester.requestFocus() },
+                        onFocused = onResetHideTimer
+                    )
+                    onOpenInExternalPlayer?.let { openInExternalPlayer ->
+                        ControlButton(
+                            icon = Icons.AutoMirrored.Filled.OpenInNew,
+                            contentDescription = stringResource(R.string.cd_open_external_player),
+                            focusedLabel = focusedControlLabel,
+                            onClick = openInExternalPlayer,
+                            upFocusRequester = null,
+                            onDownKey = { moreButtonFocusRequester.requestFocus() },
+                            onFocused = onResetHideTimer
+                        )
+                    }
+                    ControlButton(
+                        icon = Icons.Default.Info,
+                        contentDescription = stringResource(R.string.cd_stream_info),
+                        focusedLabel = focusedControlLabel,
+                        onClick = {
+                            onShowStreamInfo()
+                        },
+                        focusRequester = streamInfoFocusRequester,
+                        upFocusRequester = null,
+                        onDownKey = { moreButtonFocusRequester.requestFocus() },
+                        onFocused = onResetHideTimer
+                    )
+                    if (uiState.playbackIssueReportsEnabled) {
+                        ReportControlButton(
+                            reportId = uiState.playbackIssueReportId,
+                            showReportId = reportCodeVisible,
+                            focusedLabel = focusedControlLabel,
+                            onClick = onReportPlaybackIssue,
+                            enabled = uiState.playbackIssueReportStatus != PlaybackIssueReportStatus.Sending &&
+                                uiState.playbackIssueReportStatus != PlaybackIssueReportStatus.Sent,
+                            upFocusRequester = null,
+                            onDownKey = { moreButtonFocusRequester.requestFocus() },
+                            onFocused = onResetHideTimer
+                        )
+                    }
+                }
+            }
+
+
             Spacer(modifier = Modifier.height(NuvioTheme.spacing.md))
 
             if (!isLivePlayback) {
                 PlaybackActionButtons(
                     showStartFromBeginning = true,
                     showNextEpisode = showNextEpisodeButton,
+                    nextEpisodeDescription = uiState.nextEpisode?.let { nextEpisodeDisplayLabel(it) },
                     onStartFromBeginning = onStartFromBeginning,
                     onNextEpisode = onPlayNextEpisode,
                     startFocusRequester = startFromBeginningFocusRequester,
@@ -2810,6 +2948,7 @@ private fun PlayerControlsOverlay(
                         icon = if (uiState.isPlaying) Icons.Default.Pause else Icons.Default.PlayArrow,
                         iconPainter = if (uiState.isPlaying) customPausePainter else customPlayPainter,
                         contentDescription = if (uiState.isPlaying) stringResource(R.string.cd_pause) else stringResource(R.string.cd_play),
+                        label = if (uiState.isPlaying) stringResource(R.string.cd_pause) else stringResource(R.string.cd_play),
                         focusedLabel = focusedControlLabel,
                         onClick = onPlayPause,
                         focusRequester = playPauseFocusRequester,
@@ -2823,6 +2962,8 @@ private fun PlayerControlsOverlay(
                             icon = Icons.Default.ClosedCaption,
                             iconPainter = customSubtitlePainter,
                             contentDescription = stringResource(R.string.cd_subtitles),
+                        label = stringResource(R.string.cd_subtitles),
+                        focusRequester = subtitleControlFocusRequester,
                             focusedLabel = focusedControlLabel,
                             onClick = onShowSubtitleDialog,
                             upFocusRequester = progressUpTarget,
@@ -2836,6 +2977,8 @@ private fun PlayerControlsOverlay(
                             icon = Icons.AutoMirrored.Filled.VolumeUp,
                             iconPainter = customAudioPainter,
                             contentDescription = stringResource(R.string.cd_audio_tracks),
+                        label = stringResource(R.string.cd_audio_tracks),
+                        focusRequester = audioControlFocusRequester,
                             focusedLabel = focusedControlLabel,
                             onClick = onShowAudioDialog,
                             upFocusRequester = progressUpTarget,
@@ -2848,6 +2991,7 @@ private fun PlayerControlsOverlay(
                         ControlButton(
                             icon = Icons.AutoMirrored.Filled.Toc,
                             contentDescription = stringResource(R.string.player_chapters),
+                            focusRequester = chaptersControlFocusRequester,
                             focusedLabel = focusedControlLabel,
                             onClick = onShowChaptersPanel,
                             upFocusRequester = progressUpTarget,
@@ -2860,6 +3004,8 @@ private fun PlayerControlsOverlay(
                         icon = Icons.Default.SwapHoriz,
                         iconPainter = customSourcePainter,
                         contentDescription = stringResource(R.string.cd_sources),
+                        label = stringResource(R.string.cd_sources),
+                        focusRequester = sourcesControlFocusRequester,
                         focusedLabel = focusedControlLabel,
                         onClick = onShowSourcesPanel,
                         upFocusRequester = progressUpTarget,
@@ -2872,6 +3018,7 @@ private fun PlayerControlsOverlay(
                             icon = Icons.AutoMirrored.Filled.List,
                             iconPainter = customEpisodesPainter,
                             contentDescription = stringResource(R.string.cd_episodes),
+                            focusRequester = episodesControlFocusRequester,
                             focusedLabel = focusedControlLabel,
                             onClick = onShowEpisodesPanel,
                             upFocusRequester = progressUpTarget,
@@ -2884,6 +3031,7 @@ private fun PlayerControlsOverlay(
                         ControlButton(
                             icon = Icons.Rounded.Groups,
                             contentDescription = stringResource(R.string.party_title),
+                            focusRequester = partyControlFocusRequester,
                             focusedLabel = focusedControlLabel,
                             onClick = onShowPartyPanel,
                             upFocusRequester = progressUpTarget,
@@ -2893,92 +3041,6 @@ private fun PlayerControlsOverlay(
                         )
                     }
 
-                    AnimatedVisibility(
-                        visible = uiState.showMoreDialog,
-                        enter = slideInHorizontally(
-                            animationSpec = tween(NuvioMotion.tokens.durations.fast),
-                            initialOffsetX = { it / 2 }
-                        ) + fadeIn(animationSpec = tween(NuvioMotion.tokens.durations.fast)),
-                        exit = slideOutHorizontally(
-                            animationSpec = tween(160),
-                            targetOffsetX = { it / 2 }
-                        ) + fadeOut(animationSpec = tween(160))
-                    ) {
-                        Row(
-                            horizontalArrangement = Arrangement.spacedBy(NuvioTheme.spacing.xs),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            ControlButton(
-                                icon = Icons.Default.Speed,
-                                contentDescription = stringResource(R.string.cd_playback_speed),
-                                focusedLabel = focusedControlLabel,
-                                onClick = {
-                                    onShowSpeedDialog()
-                                },
-                                upFocusRequester = progressUpTarget,
-                                onDownKey = onHideControls,
-                                onFocused = onResetHideTimer
-                            )
-                            ControlButton(
-                                icon = Icons.Default.AspectRatio,
-                                iconPainter = customAspectPainter,
-                                contentDescription = stringResource(R.string.cd_aspect_ratio),
-                                focusedLabel = focusedControlLabel,
-                                onClick = {
-                                    onToggleAspectRatio()
-                                },
-                                upFocusRequester = progressUpTarget,
-                                onDownKey = onHideControls,
-                                onFocused = onResetHideTimer
-                            )
-                            ControlButton(
-                                icon = Icons.Default.SwapHoriz,
-                                contentDescription = stringResource(R.string.cd_switch_player_engine),
-                                focusedLabel = focusedControlLabel,
-                                onClick = { showEngineSwitchConfirm = true },
-                                upFocusRequester = progressUpTarget,
-                                onDownKey = onHideControls,
-                                onFocused = onResetHideTimer
-                            )
-                            onOpenInExternalPlayer?.let { openInExternalPlayer ->
-                                ControlButton(
-                                    icon = Icons.AutoMirrored.Filled.OpenInNew,
-                                    contentDescription = stringResource(R.string.cd_open_external_player),
-                                    focusedLabel = focusedControlLabel,
-                                    onClick = openInExternalPlayer,
-                                    upFocusRequester = progressUpTarget,
-                                    onDownKey = onHideControls,
-                                    onFocused = onResetHideTimer
-                                )
-                            }
-                            ControlButton(
-                                icon = Icons.Default.Info,
-                                contentDescription = stringResource(R.string.cd_stream_info),
-                                focusedLabel = focusedControlLabel,
-                                onClick = {
-                                    onShowStreamInfo()
-                                },
-                                focusRequester = streamInfoFocusRequester,
-                                upFocusRequester = progressUpTarget,
-                                onDownKey = onHideControls,
-                                onFocused = onResetHideTimer
-                            )
-                            if (uiState.playbackIssueReportsEnabled) {
-                                ReportControlButton(
-                                    reportId = uiState.playbackIssueReportId,
-                                    showReportId = reportCodeVisible,
-                                    focusedLabel = focusedControlLabel,
-                                    onClick = onReportPlaybackIssue,
-                                    enabled = uiState.playbackIssueReportStatus != PlaybackIssueReportStatus.Sending &&
-                                        uiState.playbackIssueReportStatus != PlaybackIssueReportStatus.Sent,
-                                    upFocusRequester = progressUpTarget,
-                                    onDownKey = onHideControls,
-                                    onFocused = onResetHideTimer
-                                )
-                            }
-                        }
-                    }
-
                     ControlButton(
                         icon = if (uiState.showMoreDialog) {
                             Icons.AutoMirrored.Filled.KeyboardArrowLeft
@@ -2986,6 +3048,7 @@ private fun PlayerControlsOverlay(
                             Icons.Default.MoreHoriz
                         },
                         contentDescription = if (uiState.showMoreDialog) stringResource(R.string.cd_close_more_actions) else stringResource(R.string.cd_more_actions),
+                        focusRequester = moreButtonFocusRequester,
                         focusedLabel = focusedControlLabel,
                         onClick = onToggleMoreActions,
                         upFocusRequester = progressUpTarget,
@@ -3069,13 +3132,26 @@ private fun PlayerControlsTimeTextHost(viewModel: PlayerViewModel) {
 }
 
 @Composable
+private fun PlayerSourcePositionHost(viewModel: PlayerViewModel) {
+    val positionSeconds = remember(viewModel) {
+        viewModel.playbackTimeline.map { timeline ->
+            if (timeline.isLive) null else timeline.currentPosition / 1000L
+        }.distinctUntilChanged()
+    }
+    val seconds by positionSeconds.collectAsState(initial = viewModel.playbackTimeline.value.let {
+        if (it.isLive) null else it.currentPosition / 1000L
+    })
+    seconds?.let { PlayerSourcePosition(it * 1000L) }
+}
+
+@Composable
 private fun ReportControlButton(
     reportId: String?,
     showReportId: Boolean,
     focusedLabel: MutableState<State<String>?>,
     onClick: () -> Unit,
     enabled: Boolean,
-    upFocusRequester: FocusRequester,
+    upFocusRequester: FocusRequester?,
     onDownKey: () -> Unit,
     onFocused: () -> Unit
 ) {
@@ -3123,80 +3199,90 @@ internal fun ControlButton(
     enabled: Boolean = true,
     onDownKey: (() -> Unit)? = null,
     onFocused: (() -> Unit)? = null,
-    contentColor: Color = Color.White
+    contentColor: Color = Color.White,
+    label: String? = null
 ) {
-    val label = rememberUpdatedState(contentDescription)
-    DisposableEffect(focusedLabel, label) {
+    val focusedText = rememberUpdatedState(contentDescription)
+    DisposableEffect(focusedLabel, focusedText) {
         onDispose {
-            if (focusedLabel.value === label) focusedLabel.value = null
+            if (focusedLabel.value === focusedText) focusedLabel.value = null
         }
     }
 
-    IconButton(
-        onClick = onClick,
-        enabled = enabled,
-        modifier = Modifier
-            .size(NuvioTheme.spacing.xxxl)
-            .then(
-                if (focusRequester != null) Modifier.focusRequester(focusRequester)
-                else Modifier
-            )
-            .then(
-                if (upFocusRequester != null) {
-                    Modifier.focusProperties { up = upFocusRequester }
-                } else {
-                    Modifier
+    Column(horizontalAlignment = Alignment.CenterHorizontally, modifier = Modifier.width(if (label != null) 80.dp else NuvioTheme.spacing.xxxl)) {
+        IconButton(
+            onClick = onClick,
+            enabled = enabled,
+            modifier = Modifier
+                .size(NuvioTheme.spacing.xxxl)
+                .then(
+                    if (focusRequester != null) Modifier.focusRequester(focusRequester)
+                    else Modifier
+                )
+                .then(
+                    if (upFocusRequester != null) {
+                        Modifier.focusProperties { up = upFocusRequester }
+                    } else {
+                        Modifier
+                    }
+                )
+                .onPreviewKeyEvent { keyEvent ->
+                    if (
+                        upFocusRequester != null &&
+                        keyEvent.nativeKeyEvent.action == KeyEvent.ACTION_DOWN &&
+                        keyEvent.nativeKeyEvent.keyCode == KeyEvent.KEYCODE_DPAD_UP
+                    ) {
+                        try {
+                            upFocusRequester.requestFocus()
+                        } catch (_: Exception) {}
+                        true
+                    } else if (
+                        onDownKey != null &&
+                        keyEvent.nativeKeyEvent.action == KeyEvent.ACTION_DOWN &&
+                        keyEvent.nativeKeyEvent.keyCode == KeyEvent.KEYCODE_DPAD_DOWN
+                    ) {
+                        onDownKey.invoke()
+                        true
+                    } else {
+                        false
+                    }
                 }
-            )
-            .onPreviewKeyEvent { keyEvent ->
-                if (
-                    upFocusRequester != null &&
-                    keyEvent.nativeKeyEvent.action == KeyEvent.ACTION_DOWN &&
-                    keyEvent.nativeKeyEvent.keyCode == KeyEvent.KEYCODE_DPAD_UP
-                ) {
-                    try {
-                        upFocusRequester.requestFocus()
-                    } catch (_: Exception) {}
-                    true
-                } else if (
-                    onDownKey != null &&
-                    keyEvent.nativeKeyEvent.action == KeyEvent.ACTION_DOWN &&
-                    keyEvent.nativeKeyEvent.keyCode == KeyEvent.KEYCODE_DPAD_DOWN
-                ) {
-                    onDownKey.invoke()
-                    true
-                } else {
-                    false
-                }
+                .onFocusChanged {
+                    if (it.isFocused) {
+                        focusedLabel.value = if (label == null) focusedText else null
+                        onFocused?.invoke()
+                    } else if (focusedLabel.value === focusedText) {
+                        focusedLabel.value = null
+                    }
+                },
+            colors = IconButtonDefaults.colors(
+                containerColor = if (label != null) NuvioTheme.colors.BackgroundCard else Color.Transparent,
+                focusedContainerColor = NuvioTheme.colors.Secondary,
+                contentColor = contentColor,
+                focusedContentColor = NuvioTheme.colors.OnSecondary
+            ),
+            shape = IconButtonDefaults.shape(shape = RoundedCornerShape(8.dp)),
+            border = IconButtonDefaults.border(focusedBorder = Border(
+                border = NuvioTheme.focusRing.border(NuvioTheme.spacing.xxs), shape = RoundedCornerShape(8.dp)))
+        ) {
+            if (iconPainter != null) {
+                Icon(
+                    painter = iconPainter,
+                    contentDescription = contentDescription,
+                    modifier = Modifier.size(NuvioTheme.spacing.xl)
+                )
+            } else {
+                Icon(
+                    imageVector = icon,
+                    contentDescription = contentDescription,
+                    modifier = Modifier.size(28.dp)
+                )
             }
-            .onFocusChanged {
-                if (it.isFocused) {
-                    focusedLabel.value = label
-                    onFocused?.invoke()
-                } else if (focusedLabel.value === label) {
-                    focusedLabel.value = null
-                }
-            },
-        colors = IconButtonDefaults.colors(
-            containerColor = Color.Transparent,
-            focusedContainerColor = Color.White,
-            contentColor = contentColor,
-            focusedContentColor = Color.Black
-        ),
-        shape = IconButtonDefaults.shape(shape = CircleShape)
-    ) {
-        if (iconPainter != null) {
-            Icon(
-                painter = iconPainter,
-                contentDescription = contentDescription,
-                modifier = Modifier.size(NuvioTheme.spacing.xl)
-            )
-        } else {
-            Icon(
-                imageVector = icon,
-                contentDescription = contentDescription,
-                modifier = Modifier.size(28.dp)
-            )
+        }
+        if (label != null) {
+            Text(text = label, style = MaterialTheme.typography.labelMedium,
+                color = NuvioTheme.colors.TextPrimary, maxLines = 1, overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.padding(top = 6.dp).semantics { hideFromAccessibility() })
         }
     }
 }
@@ -3864,6 +3950,7 @@ internal fun ErrorOverlay(
     message: String,
     onRetry: (() -> Unit)? = null,
     backActionLabel: String? = null,
+    sourceActionAvailable: Boolean = false,
     showSwitchToMpvAction: Boolean = false,
     onSwitchToMpv: (() -> Unit)? = null,
     showReportAction: Boolean,
@@ -3881,19 +3968,40 @@ internal fun ErrorOverlay(
     val hasRetry = onRetry != null
     val reportEnabled = showReportAction && reportStatus != PlaybackIssueReportStatus.Sending &&
         reportStatus != PlaybackIssueReportStatus.Sent
-    val targetFocusRequester = if (hasRetry) retryFocusRequester else exitFocusRequester
+    val targetFocusRequester = if (sourceActionAvailable || !hasRetry) exitFocusRequester else retryFocusRequester
 
-    var targetButtonPlaced by remember(hasRetry) { mutableStateOf(false) }
+    var targetButtonPlaced by remember(targetFocusRequester) { mutableStateOf(false) }
     var retryFocused by remember(hasRetry) { mutableStateOf(false) }
-    var mpvFocused by remember(hasRetry) { mutableStateOf(false) }
-    var reportFocused by remember(hasRetry) { mutableStateOf(false) }
-    var exitFocused by remember(hasRetry) { mutableStateOf(false) }
+    var mpvFocused by remember { mutableStateOf(false) }
+    var reportFocused by remember { mutableStateOf(false) }
+    var exitFocused by remember { mutableStateOf(false) }
     val hasOverlayFocus = retryFocused || mpvFocused || reportFocused || exitFocused
 
-    LaunchedEffect(targetButtonPlaced, hasRetry) {
+    val actionOrder = buildList {
+        if (sourceActionAvailable) add(exitFocusRequester)
+        if (hasRetry) add(retryFocusRequester)
+        if (!sourceActionAvailable) add(exitFocusRequester)
+        if (onSwitchMpvAction != null) add(mpvFocusRequester)
+        if (reportEnabled) add(reportFocusRequester)
+    }
+    fun actionNavigation(requester: FocusRequester) = Modifier.focusProperties {
+        val index = actionOrder.indexOf(requester)
+        start = actionOrder.getOrNull(index - 1) ?: requester
+        end = actionOrder.getOrNull(index + 1) ?: requester
+    }
+
+    LaunchedEffect(targetButtonPlaced, targetFocusRequester) {
         if (!targetButtonPlaced) return@LaunchedEffect
         val focused = targetFocusRequester.requestFocusAfterFrames(frames = 0)
         if (!focused) targetFocusRequester.requestFocusAfterFrames(frames = 2)
+    }
+    LaunchedEffect(hasRetry) {
+        if (!hasRetry) {
+            androidx.compose.runtime.withFrameNanos { }
+            if (!retryFocused && !mpvFocused && !reportFocused && !exitFocused) {
+                targetFocusRequester.requestFocusAfterFrames()
+            }
+        }
     }
 
     Box(
@@ -3956,42 +4064,36 @@ internal fun ErrorOverlay(
                 )
             }
 
+            val sourceOrBackAction: @Composable () -> Unit = {
+                PlayerOverlayButton(
+                    text = backActionLabel ?: stringResource(R.string.player_go_back),
+                    onClick = onBack,
+                    primary = sourceActionAvailable || !hasRetry,
+                    modifier = Modifier
+                        .focusRequester(exitFocusRequester)
+                        .onPlaced { if (targetFocusRequester == exitFocusRequester) targetButtonPlaced = true }
+                        .onFocusChanged { exitFocused = it.isFocused }
+                        .then(actionNavigation(exitFocusRequester))
+                )
+            }
             Row(
                 horizontalArrangement = Arrangement.spacedBy(NuvioTheme.spacing.lg),
                 verticalAlignment = Alignment.CenterVertically
             ) {
+                if (sourceActionAvailable) sourceOrBackAction()
                 if (onRetry != null) {
                     PlayerOverlayButton(
                         text = stringResource(R.string.action_retry),
                         onClick = onRetry,
-                        primary = true,
+                        primary = !sourceActionAvailable,
                         modifier = Modifier
                             .focusRequester(retryFocusRequester)
-                            .onPlaced { targetButtonPlaced = true }
+                            .onPlaced { if (targetFocusRequester == retryFocusRequester) targetButtonPlaced = true }
                             .onFocusChanged { retryFocused = it.isFocused }
-                            .focusProperties {
-                                start = retryFocusRequester
-                                end = exitFocusRequester
-                            }
+                            .then(actionNavigation(retryFocusRequester))
                     )
                 }
-                PlayerOverlayButton(
-                    text = backActionLabel ?: stringResource(R.string.player_go_back),
-                    onClick = onBack,
-                    primary = !hasRetry,
-                    modifier = Modifier
-                        .focusRequester(exitFocusRequester)
-                        .onPlaced { if (!hasRetry) targetButtonPlaced = true }
-                        .onFocusChanged { exitFocused = it.isFocused }
-                        .focusProperties {
-                            start = if (hasRetry) retryFocusRequester else exitFocusRequester
-                            end = when {
-                                onSwitchMpvAction != null -> mpvFocusRequester
-                                reportEnabled -> reportFocusRequester
-                                else -> exitFocusRequester
-                            }
-                        }
-                )
+                if (!sourceActionAvailable) sourceOrBackAction()
                 if (onSwitchMpvAction != null) {
                     PlayerOverlayButton(
                         text = stringResource(R.string.player_switch_to_mpv),
@@ -4000,10 +4102,7 @@ internal fun ErrorOverlay(
                         modifier = Modifier
                             .focusRequester(mpvFocusRequester)
                             .onFocusChanged { mpvFocused = it.isFocused }
-                            .focusProperties {
-                                start = exitFocusRequester
-                                end = if (reportEnabled) reportFocusRequester else mpvFocusRequester
-                            }
+                            .then(actionNavigation(mpvFocusRequester))
                     )
                 }
                 if (showReportAction) {
@@ -4019,10 +4118,7 @@ internal fun ErrorOverlay(
                         modifier = Modifier
                             .focusRequester(reportFocusRequester)
                             .onFocusChanged { reportFocused = it.isFocused }
-                            .focusProperties {
-                                start = if (onSwitchMpvAction != null) mpvFocusRequester else exitFocusRequester
-                                end = reportFocusRequester
-                            }
+                            .then(actionNavigation(reportFocusRequester))
                     )
                 }
             }
@@ -4038,16 +4134,16 @@ internal fun PlayerOverlayButton(
     modifier: Modifier = Modifier,
     enabled: Boolean = true
 ) {
-    val shape = RoundedCornerShape(NuvioTheme.spacing.xxl)
+    val shape = RoundedCornerShape(8.dp)
     Button(
         onClick = onClick,
         enabled = enabled,
         modifier = modifier,
         colors = ButtonDefaults.colors(
-            containerColor = if (primary) Color.White else NuvioTheme.colors.BackgroundCard,
-            focusedContainerColor = if (primary) Color.White else NuvioTheme.colors.Secondary,
-            contentColor = if (primary) Color.Black else NuvioTheme.colors.TextPrimary,
-            focusedContentColor = if (primary) Color.Black else NuvioTheme.colors.OnSecondary
+            containerColor = if (primary) NuvioTheme.colors.Secondary else NuvioTheme.colors.BackgroundCard,
+            focusedContainerColor = if (primary) NuvioTheme.colors.Secondary else NuvioTheme.colors.Secondary,
+            contentColor = if (primary) NuvioTheme.colors.OnSecondary else NuvioTheme.colors.TextPrimary,
+            focusedContentColor = if (primary) NuvioTheme.colors.OnSecondary else NuvioTheme.colors.OnSecondary
         ),
         shape = ButtonDefaults.shape(shape = shape),
         border = ButtonDefaults.border(
@@ -4072,7 +4168,7 @@ internal fun PlayerOverlayButton(
 }
 
 @Composable
-private fun SpeedSelectionDialog(
+internal fun SpeedSelectionDialog(
     currentSpeed: Float,
     onSpeedSelected: (Float) -> Unit,
     onDismiss: () -> Unit

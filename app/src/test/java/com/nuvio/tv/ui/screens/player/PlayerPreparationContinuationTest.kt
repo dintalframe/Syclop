@@ -2,12 +2,16 @@ package com.nuvio.tv.ui.screens.player
 
 // The real preparation runs; native initialization, service API and local preference reads are boundaries.
 import androidx.media3.common.Player
+import android.os.Bundle
+import androidx.lifecycle.SavedStateHandle
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.session.MediaSession
 import com.nuvio.tv.core.party.PartyPlayback
 import com.nuvio.tv.core.profile.ProfileManager
 import com.nuvio.tv.core.party.PartyUiState
 import com.nuvio.tv.core.tracking.TrackingPlaybackOrigin
+import com.nuvio.tv.core.streams.ConnectedServicePlaybackGrants
+import com.nuvio.tv.core.streams.ServicePlaybackOrigin
 import com.nuvio.tv.data.local.BingeGroupCacheDataStore
 import com.nuvio.tv.data.local.InternalPlayerEngine
 import com.nuvio.tv.data.local.PersistedTrackPreference
@@ -15,6 +19,8 @@ import com.nuvio.tv.data.local.TrackPreferenceDataStore
 import com.nuvio.tv.domain.model.Stream
 import com.nuvio.tv.domain.model.Video
 import com.nuvio.tv.domain.model.WatchProgress
+import com.nuvio.tv.ui.navigation.Screen
+import com.nuvio.tv.ui.navigation.returnFromPlaybackError
 import io.mockk.Runs
 import io.mockk.coEvery
 import io.mockk.coVerify
@@ -26,6 +32,7 @@ import io.mockk.spyk
 import io.mockk.unmockkStatic
 import io.mockk.verify
 import java.util.concurrent.atomic.AtomicLong
+import java.net.URLDecoder
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
@@ -46,11 +53,84 @@ import org.junit.Test
 @OptIn(ExperimentalCoroutinesApi::class)
 class PlayerPreparationContinuationTest {
     @After fun cleanup() {
+        ConnectedServicePlaybackGrants.registry.clear()
         unmockkStatic("com.nuvio.tv.ui.screens.player.PlayerRuntimeControllerInitializationKt")
         unmockkStatic("com.nuvio.tv.ui.screens.player.PlayerLoadingDiagnosticsKt")
         unmockkStatic("com.nuvio.tv.ui.screens.player.PlayerRuntimeControllerTorrentKt")
         unmockkStatic("com.nuvio.tv.ui.screens.player.PlayerRuntimeControllerMetadataKt")
         unmockkStatic("com.nuvio.tv.ui.screens.player.PlayerRuntimeControllerPlaybackEventsKt")
+    }
+
+    @Test fun `restart error recovery routes source B to actual startup at the saved millisecond anchor`() = runTest {
+        val f = fixture(Phase.AUTH)
+        val owner = checkNotNull(f.controller.currentProgressWriteOwner())
+        val sourceAPlayerArgs = mapOf(
+            "title" to "Owned series", "contentId" to owner.contentId,
+            "contentType" to owner.contentType, "videoId" to owner.videoId,
+            "season" to owner.season.toString(), "episode" to owner.episode.toString(),
+            "profileId" to owner.profileId.toString(), "startFromBeginning" to "true")
+        val args = mockk<Bundle>()
+        every { args.getString(any()) } answers { sourceAPlayerArgs[firstArg<String>()] }
+        var pops = 0
+        val recoveryRoutes = mutableListOf<String>()
+        returnFromPlaybackError(owner, owner, args, retainedStreamStartFromBeginning = true,
+            popBackToStream = { pops++; true }, navigateToStream = { recoveryRoutes += it },
+            goBack = { error("The same valid owner has a source destination") })
+        assertEquals(0, pops)
+        val sourceRoute = recoveryRoutes.single()
+        fun decode(value: String) = URLDecoder.decode(value, "UTF-8")
+        fun query(route: String) = route.substringAfter('?').split('&').associate {
+            decode(it.substringBefore('=')) to decode(it.substringAfter('=', ""))
+        }
+        val sourceValues = query(sourceRoute)
+        val sourcePath = sourceRoute.substringBefore('?').split('/').map(::decode)
+        assertEquals("true", sourceValues["manualSelection"])
+        assertEquals("false", sourceValues["startFromBeginning"])
+        val sourceBUrl = "https://owned.example.test/source-b.mp4"
+        val playerRoute = Screen.Player.createRoute(
+            streamUrl = sourceBUrl, title = sourcePath[3], contentId = sourceValues["contentId"],
+            contentType = sourcePath[2], videoId = sourcePath[1],
+            season = sourceValues["season"]?.toIntOrNull(), episode = sourceValues["episode"]?.toIntOrNull(),
+            profileId = sourceValues["profileId"]?.toIntOrNull(),
+            startFromBeginning = sourceValues["startFromBeginning"]?.toBooleanStrictOrNull() == true)
+        val playerPath = playerRoute.substringBefore('?').split('/').map(::decode)
+        val navigation = PlayerNavigationArgs.from(SavedStateHandle(query(playerRoute) + mapOf(
+            "streamUrl" to playerPath[1], "title" to playerPath[2])))
+        assertEquals(sourceBUrl, navigation.streamUrl)
+        assertEquals(false, navigation.startFromBeginning)
+        val anchor = WatchProgress(owner.contentId, owner.contentType, "Owned series", null, null, null,
+            owner.videoId, owner.season, owner.episode, "Episode 2", 1_934_123L, 2_880_000L, 123L)
+        var pendingResume: WatchProgress? = null
+        var started = false
+        every { f.controller.navigationArgs } returns navigation
+        every { f.controller.initialStreamUrl } returns sourceBUrl
+        every { f.controller.launchStartedAtElapsedMs } returns null
+        every { f.controller.initialPlaybackStarted } answers { started }
+        every { f.controller.initialPlaybackStarted = any() } answers { started = firstArg() }
+        every { f.controller.pendingResumeProgress } answers { pendingResume }
+        every { f.controller.pendingResumeProgress = any() } answers { pendingResume = firstArg() }
+        every { f.controller.watchProgressRepository.getEpisodeProgress(owner.contentId, 1, 2, owner.profileId) } returns flowOf(anchor)
+        val handoffs = mutableListOf<Pair<String, Long>>()
+        every { f.controller.initializePlayer(any(), any(), any(), any(), any()) } answers {
+            handoffs += arg<String>(1) to f.controller.resolvePendingInitialResumePosition()
+        }
+        f.url.value = navigation.streamUrl
+        val grants = ConnectedServicePlaybackGrants.registry
+        grants.bindLiveOrigin { ServicePlaybackOrigin(owner.profileId, 0, 0) }
+        val nativeScope = grants.observe(owner.profileId, mapOf("realdebrid" to "owned-key"), 0, 0)
+        assertTrue(grants.issue(sourceBUrl, "realdebrid", nativeScope))
+
+        // The real startup chooses whether to read progress; the real preparation and saved read
+        // complete before the existing native-player construction boundary is observed.
+        f.controller.startInitialPlaybackIfNeeded()
+        runCurrent()
+        assertTrue(f.entered.isCompleted)
+        f.release.complete(Unit)
+        runCurrent()
+
+        assertEquals(listOf(sourceBUrl to anchor.position), handoffs)
+        assertEquals(owner, f.controller.currentProgressWriteOwner())
+        verify(exactly = 1) { f.controller.watchProgressRepository.getEpisodeProgress(owner.contentId, 1, 2, owner.profileId) }
     }
 
     @Test fun `canceled outgoing authorization cannot replace the current screen with its rejection`() = runTest {

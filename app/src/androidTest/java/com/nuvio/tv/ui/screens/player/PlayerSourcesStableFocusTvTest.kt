@@ -84,12 +84,37 @@ class PlayerSourcesStableFocusTvTest {
         compose.onNodeWithText("First result").assertIsDisplayed()
     }
 
-    private fun show(state: MutableState<PlayerUiState>, onSelected: (Stream) -> Unit = {}) {
+    @Test fun sourcePanelKeepsTheTitleEpisodeAndExactResumePositionVisible() {
+        val state = mutableStateOf(state(listOf(source("Selected source", 'a'))).copy(
+            title = "Episode stream", contentName = "Orbit", currentSeason = 1,
+            currentEpisode = 3, currentEpisodeTitle = "The Other Side"))
+        show(state, resumePositionMs = 1_934_000L)
+
+        compose.onNodeWithText("Orbit", substring = true).assertIsDisplayed()
+        compose.onNodeWithText("The Other Side", substring = true).assertIsDisplayed()
+        compose.onNodeWithText(instrumentation.targetContext.getString(
+            R.string.split_watch_current_position, "32:14")).assertIsDisplayed()
+        focus("Selected source")
+    }
+
+    @Test fun completedEmptyPlayerSearchFocusesARemoteRetryAction() {
+        var reloads = 0
+        show(mutableStateOf(state(emptyList())), onReload = { reloads++ })
+        val retry = instrumentation.targetContext.getString(R.string.stream_retry)
+        compose.onNodeWithText(retry).assertIsDisplayed().assertIsFocused()
+        instrumentation.sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_CENTER)
+        compose.runOnIdle { assertEquals(1, reloads) }
+    }
+
+    private fun show(state: MutableState<PlayerUiState>, resumePositionMs: Long? = null,
+        onReload: () -> Unit = {},
+        onSelected: (Stream) -> Unit = {}) {
         compose.setContent {
             NuvioTheme {
                 Box(Modifier.fillMaxSize().background(NuvioTheme.colors.Background), contentAlignment = Alignment.CenterEnd) {
                     StreamSourcesSidePanel(state.value, remember { FocusRequester() }, onClose = {},
-                        onReload = {}, onAddonFilterSelected = {}, onStreamSelected = onSelected)
+                        onReload = onReload, onAddonFilterSelected = {}, onStreamSelected = onSelected,
+                        resumePositionMs = resumePositionMs)
                 }
             }
         }

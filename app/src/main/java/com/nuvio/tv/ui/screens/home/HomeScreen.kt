@@ -32,6 +32,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusProperties
@@ -92,8 +93,13 @@ internal fun HomeStartupIndicator() {
 internal fun HomeSourceEmptyState(
     message: String,
     tabFocus: FocusRequester,
-    onSetupSources: (() -> Unit)?
+    onSetupSources: (() -> Unit)?,
+    onNavigateToSearch: (() -> Unit)? = null,
+    claimFreshFocus: Boolean = false
 ) {
+    val entryRequester = LocalContentFocusRequester.current
+    ClaimFreshHomeContent(ready = claimFreshFocus && (onSetupSources != null || onNavigateToSearch != null),
+        requester = entryRequester)
     Box(
         modifier = Modifier.fillMaxSize().padding(horizontal = NuvioTheme.spacing.xl),
         contentAlignment = Alignment.Center
@@ -112,11 +118,19 @@ internal fun HomeSourceEmptyState(
                 Button(
                     onClick = onSetupSources,
                     modifier = Modifier
-                        .focusRequester(LocalContentFocusRequester.current)
+                        .testTag("home_empty_setup")
+                        .focusRequester(entryRequester)
                         .focusProperties { up = tabFocus }
                 ) {
                     Text(stringResource(R.string.essential_addon_setup_title))
                 }
+            }
+            if (onNavigateToSearch != null) {
+                Button(onClick = onNavigateToSearch,
+                    modifier = Modifier.testTag("home_empty_search")
+                        .then(if (onSetupSources == null) Modifier.focusRequester(entryRequester) else Modifier)
+                        .focusProperties { up = if (onSetupSources == null) tabFocus else entryRequester }
+                ) { Text(stringResource(R.string.nav_search)) }
             }
         }
     }
@@ -144,7 +158,8 @@ fun HomeScreen(
     onContinueWatchingPlayManually: (ContinueWatchingItem) -> Unit = onContinueWatchingClick,
     onNavigateToCatalogSeeAll: (String, String, String) -> Unit = { _, _, _ -> },
     onNavigateToFolderDetail: (String, String) -> Unit = { _, _ -> },
-    onSetupContentSources: (() -> Unit)? = null
+    onSetupContentSources: (() -> Unit)? = null,
+    onNavigateToSearch: (() -> Unit)? = null
 ) {
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
     val setupSources = onSetupContentSources.takeUnless {
@@ -336,7 +351,9 @@ fun HomeScreen(
                     HomeSourceEmptyState(
                         message = stringResource(if (setupSources == null) R.string.home_empty_no_sources_title else R.string.home_no_addons),
                         tabFocus = tabFocus,
-                        onSetupSources = setupSources
+                        onSetupSources = setupSources,
+                        onNavigateToSearch = onNavigateToSearch,
+                        claimFreshFocus = uiState.homeLayout == HomeLayout.MODERN
                     )
                 }
             }
@@ -346,7 +363,9 @@ fun HomeScreen(
                     HomeSourceEmptyState(
                         message = stringResource(if (setupSources == null) R.string.web_no_catalogs else R.string.home_no_catalog_addons),
                         tabFocus = tabFocus,
-                        onSetupSources = setupSources
+                        onSetupSources = setupSources,
+                        onNavigateToSearch = onNavigateToSearch,
+                        claimFreshFocus = uiState.homeLayout == HomeLayout.MODERN
                     )
                 }
             }
@@ -364,16 +383,13 @@ fun HomeScreen(
                 if (!homeStableGateReleased) {
                     Unit
                 } else {
-                    Box(
-                        modifier = Modifier.fillMaxSize(),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        Text(
-                            text = stringResource(R.string.web_no_catalogs),
-                            style = MaterialTheme.typography.bodyLarge,
-                            color = NuvioTheme.colors.TextSecondary
-                        )
-                    }
+                    HomeSourceEmptyState(
+                        message = stringResource(R.string.web_no_catalogs),
+                        tabFocus = tabFocus,
+                        onSetupSources = setupSources,
+                        onNavigateToSearch = onNavigateToSearch,
+                        claimFreshFocus = uiState.homeLayout == HomeLayout.MODERN
+                    )
                 }
             }
 
@@ -731,6 +747,7 @@ private fun ModernHomeRoute(
     ModernHomeContent(
         uiState = uiState,
         modernPresentation = modernPresentation,
+        splitHomeEnabled = true,
         focusState = focusState,
         scrollToTopTrigger = scrollToTopTrigger,
         enrichingItemId = enrichingItemId,

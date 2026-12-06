@@ -35,7 +35,6 @@ import org.junit.runner.RunWith
 
 /**
  * Production overlay focus/dispatch regression; no account, media or navigation graph.
- * During RED the mechanical API intentionally retains old buttons and labels.
  * This tests production overlay focus/dispatch; it does not qualify controller recovery.
  */
 @RunWith(AndroidJUnit4::class)
@@ -43,28 +42,10 @@ class PlayerErrorRepairTvTest {
     @get:Rule val compose = createComposeRule()
     private val instrumentation get() = InstrumentationRegistry.getInstrumentation()
 
-    @Test fun qualifiedRetryStartsFocusedAndOneCenterDispatchesOnlyRetry() {
+    @Test fun usableSourceStartsFocusedAndOneCenterChoosesOnlyAnotherSource() {
         val f = show(retryAvailable = true, sourceDestination = true)
-        compose.onNodeWithText(label(R.string.action_retry)).assertIsFocused()
-        compose.onNodeWithText(label(R.string.source_repair_choose_another)).assertIsDisplayed()
-
-        press(KeyEvent.KEYCODE_DPAD_CENTER)
-        compose.waitUntil { f.retries == 1 }
-
-        compose.onNodeWithText(label(R.string.action_retry)).assertDoesNotExist()
-        compose.runOnIdle {
-            assertEquals(1, f.retries)
-            assertEquals(0, f.exits)
-            assertEquals(0, f.mpv)
-            assertEquals(0, f.reports)
-        }
-    }
-
-    @Test fun rightFromRetryChoosesTheSourceExitWithoutRetryOrEngineSwitch() {
-        val f = show(retryAvailable = true, sourceDestination = true)
-        compose.onNodeWithText(label(R.string.action_retry)).assertIsFocused()
-        press(KeyEvent.KEYCODE_DPAD_RIGHT)
         compose.onNodeWithText(label(R.string.source_repair_choose_another)).assertIsFocused()
+        compose.onNodeWithText(label(R.string.action_retry)).assertIsDisplayed()
 
         press(KeyEvent.KEYCODE_DPAD_CENTER)
         compose.waitUntil { f.exits == 1 }
@@ -75,6 +56,32 @@ class PlayerErrorRepairTvTest {
             assertEquals(0, f.mpv)
             assertEquals(0, f.reports)
         }
+    }
+
+    @Test fun rightFromSourceReachesRetryWithoutOpeningSourcesOrSwitchingEngines() {
+        val f = show(retryAvailable = true, sourceDestination = true)
+        compose.onNodeWithText(label(R.string.source_repair_choose_another)).assertIsFocused()
+        press(KeyEvent.KEYCODE_DPAD_RIGHT)
+        compose.onNodeWithText(label(R.string.action_retry)).assertIsFocused()
+
+        press(KeyEvent.KEYCODE_DPAD_CENTER)
+        compose.waitUntil { f.retries == 1 }
+
+        compose.runOnIdle {
+            assertEquals(1, f.retries)
+            assertEquals(0, f.exits)
+            assertEquals(0, f.mpv)
+            assertEquals(0, f.reports)
+        }
+    }
+
+    @Test fun retryStartsFocusedWhenNoSourceDestinationIsAvailable() {
+        val f = show(retryAvailable = true, sourceDestination = false)
+        compose.onNodeWithText(label(R.string.action_retry)).assertIsFocused()
+        compose.onNodeWithText(label(R.string.player_go_back)).assertIsDisplayed()
+        press(KeyEvent.KEYCODE_DPAD_CENTER)
+        compose.waitUntil { f.retries == 1 }
+        compose.runOnIdle { assertEquals(0, f.exits) }
     }
 
     @Test fun anUnqualifiedFileOffersSourceSelectionAsTheFirstAction() {
@@ -105,6 +112,8 @@ class PlayerErrorRepairTvTest {
 
     @Test fun losingRetryEligibilityMovesFocusToTheRemainingCurrentSourceAction() {
         val f = show(retryAvailable = true, sourceDestination = true)
+        compose.onNodeWithText(label(R.string.source_repair_choose_another)).assertIsFocused()
+        press(KeyEvent.KEYCODE_DPAD_RIGHT)
         compose.onNodeWithText(label(R.string.action_retry)).assertIsFocused()
 
         compose.runOnIdle { f.retryAvailable = false }
@@ -119,18 +128,17 @@ class PlayerErrorRepairTvTest {
     @Test fun disabledReportCannotTrapTheDpadBetweenSourceAndExistingMpvAction() {
         val f = show(retryAvailable = true, sourceDestination = true,
             showMpv = true, showReport = true, reportStatus = PlaybackIssueReportStatus.Sending)
-        compose.onNodeWithText(label(R.string.action_retry)).assertIsFocused()
-        press(KeyEvent.KEYCODE_DPAD_RIGHT)
         compose.onNodeWithText(label(R.string.source_repair_choose_another)).assertIsFocused()
+        press(KeyEvent.KEYCODE_DPAD_RIGHT)
+        compose.onNodeWithText(label(R.string.action_retry)).assertIsFocused()
         press(KeyEvent.KEYCODE_DPAD_RIGHT)
         compose.onNodeWithText(label(R.string.player_switch_to_mpv)).assertIsFocused()
         press(KeyEvent.KEYCODE_DPAD_RIGHT)
-        // Disabled Sending must not steal focus or dispatch a report.
         compose.onNodeWithText(label(R.string.player_switch_to_mpv)).assertIsFocused()
         press(KeyEvent.KEYCODE_DPAD_LEFT)
-        compose.onNodeWithText(label(R.string.source_repair_choose_another)).assertIsFocused()
-        press(KeyEvent.KEYCODE_DPAD_LEFT)
         compose.onNodeWithText(label(R.string.action_retry)).assertIsFocused()
+        press(KeyEvent.KEYCODE_DPAD_LEFT)
+        compose.onNodeWithText(label(R.string.source_repair_choose_another)).assertIsFocused()
 
         compose.runOnIdle {
             assertEquals(0, f.retries)
@@ -164,16 +172,18 @@ class PlayerErrorRepairTvTest {
             layoutDirection = LayoutDirection.Rtl)
         assertNativeRtlFixture(f)
         compose.onNodeWithText(label(R.string.player_report_issue_sending_button)).assertIsNotEnabled()
+        compose.onNodeWithText(label(R.string.source_repair_choose_another)).assertIsFocused()
+        press(KeyEvent.KEYCODE_DPAD_LEFT)
         compose.onNodeWithText(label(R.string.action_retry)).assertIsFocused()
         press(KeyEvent.KEYCODE_DPAD_LEFT)
-        compose.onNodeWithText(label(R.string.source_repair_choose_another)).assertIsFocused()
-        press(KeyEvent.KEYCODE_DPAD_LEFT)
         compose.onNodeWithText(label(R.string.player_switch_to_mpv)).assertIsFocused()
         press(KeyEvent.KEYCODE_DPAD_LEFT)
         compose.onNodeWithText(label(R.string.player_switch_to_mpv)).assertIsFocused()
         press(KeyEvent.KEYCODE_DPAD_RIGHT)
-        compose.onNodeWithText(label(R.string.source_repair_choose_another)).assertIsFocused()
+        compose.onNodeWithText(label(R.string.action_retry)).assertIsFocused()
         press(KeyEvent.KEYCODE_DPAD_RIGHT)
+        compose.onNodeWithText(label(R.string.source_repair_choose_another)).assertIsFocused()
+        press(KeyEvent.KEYCODE_DPAD_LEFT)
         compose.onNodeWithText(label(R.string.action_retry)).assertIsFocused()
 
         press(KeyEvent.KEYCODE_DPAD_CENTER)
@@ -227,6 +237,7 @@ class PlayerErrorRepairTvTest {
                             // Proposed plain body; final localized key is approved with the design.
                             message = "Playback stopped.",
                             onRetry = if (f.retryAvailable) ({ f.retries++; f.errorVisible = false }) else null,
+                            sourceActionAvailable = sourceDestination,
                             backActionLabel = label(if (sourceDestination)
                                 R.string.source_repair_choose_another else R.string.player_go_back),
                             showSwitchToMpvAction = showMpv,

@@ -859,10 +859,8 @@ private fun ProfileSelectionBackground(
         animationSpec = tween(durationMillis = 520),
         label = "focusedAvatarColor"
     )
-    // Use fixed dark colors so the gradient is consistent.
-    // Otherwise, profile selector and splash screen needs to know about user template
-    val baseBg = Color(0xFF121212)
-    val baseBgElevated = NuvioPrimitives.neutral875
+    val baseBg = NuvioTheme.colors.Background
+    val baseBgElevated = NuvioTheme.colors.BackgroundElevated
     val gradientTop = lerp(baseBgElevated, animatedAvatarColor, 0.3f)
     val gradientMid = lerp(baseBg, animatedAvatarColor, 0.14f)
     val halfFadeStrong = animatedAvatarColor.copy(alpha = 0.26f)
@@ -962,9 +960,8 @@ private fun ProfileSelectionMainContent(
 
         Text(
             text = screenTitle,
+            style = NuvioTheme.textStyles.displayCompact,
             color = NuvioTheme.colors.TextPrimary,
-            fontSize = 44.sp,
-            fontWeight = FontWeight.Bold,
             letterSpacing = (-0.5).sp
         )
 
@@ -973,8 +970,7 @@ private fun ProfileSelectionMainContent(
         Text(
             text = screenSubtitle,
             color = NuvioTheme.colors.TextSecondary,
-            fontSize = 18.sp,
-            fontWeight = FontWeight.Medium
+            style = NuvioTheme.textStyles.body
         )
 
         Spacer(modifier = Modifier.weight(1f, fill = true))
@@ -998,9 +994,8 @@ private fun ProfileSelectionMainContent(
 
         Text(
             text = screenHint,
-            color = NuvioTheme.colors.TextTertiary.copy(alpha = 0.9f),
-            fontSize = 14.sp,
-            fontWeight = FontWeight.Medium
+            color = NuvioTheme.colors.TextSecondary,
+            style = NuvioTheme.textStyles.bodyCompact
         )
     }
 }

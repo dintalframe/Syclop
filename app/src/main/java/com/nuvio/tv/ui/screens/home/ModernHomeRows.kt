@@ -55,6 +55,8 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.CompositingStrategy
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.foundation.focusGroup
@@ -488,6 +490,7 @@ internal fun ModernRowSection(
     onExpandedCatalogFocusKeyChange: (String?) -> Unit,
     sharedPlaceholderShimmerOffsetState: State<Float>?,
     itemFocusRequesters: StableRef<MutableMap<Int, FocusRequester>> = StableRef(mutableMapOf()),
+    rowHorizontalPadding: Dp = 52.dp,
     contentFocusEnabled: Boolean = true
 ) {
     // Unwrap StableRef wrappers
@@ -546,8 +549,8 @@ internal fun ModernRowSection(
         }
         val rowTitle = row.title
         val textColor = NuvioTheme.colors.TextPrimary
-        val textModifier = remember(rowTitleBottom) {
-            Modifier.padding(start = 52.dp, bottom = rowTitleBottom)
+        val textModifier = remember(rowTitleBottom, rowHorizontalPadding) {
+            Modifier.padding(start = rowHorizontalPadding, bottom = rowTitleBottom)
         }
         Text(
             text = rowTitle,
@@ -653,7 +656,7 @@ internal fun ModernRowSection(
         }
 
         val density = LocalDensity.current
-        val rowStartPadding = 52.dp
+        val rowStartPadding = rowHorizontalPadding
         val context = LocalContext.current
         val imageLoader = context.imageLoader
 
@@ -1328,6 +1331,7 @@ private fun ModernCarouselCard(
             modifier = Modifier
                 .fillMaxWidth()
                 .height(cardHeight)
+                .semantics { contentDescription = item.title }
                 .focusRequester(focusRequester)
                 .onFocusChanged {
                     isFocused = it.isFocused
@@ -1413,7 +1417,7 @@ private fun ModernCarouselCard(
                     } else if (hasImage) {
                         AsyncImage(
                             model = imageModel,
-                            contentDescription = item.title,
+                            contentDescription = null,
                             modifier = Modifier.fillMaxSize(),
                             placeholder = backgroundPainter,
                             error = backgroundPainter,
@@ -1485,7 +1489,7 @@ private fun ModernCarouselCard(
                 if (hasLandscapeLogo) {
                     AsyncImage(
                         model = logoModel,
-                        contentDescription = item.title,
+                        contentDescription = null,
                         onError = { landscapeLogoLoadFailed = true },
                         modifier = Modifier
                             .align(Alignment.BottomStart)

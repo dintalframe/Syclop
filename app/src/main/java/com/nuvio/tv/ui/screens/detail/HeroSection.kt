@@ -81,6 +81,7 @@ import androidx.compose.ui.graphics.painter.Painter
 import coil3.request.ImageRequest
 import coil3.request.crossfade
 import com.nuvio.tv.ui.util.localizedGenreLabel
+import com.nuvio.tv.ui.util.localizeEpisodeTitle
 import com.nuvio.tv.ui.util.rememberLongPressKeyTracker
 import com.nuvio.tv.ui.util.contentTextDirection
 import com.nuvio.tv.ui.util.rememberRawSvgPainter
@@ -98,6 +99,9 @@ fun HeroContentSection(
     isPlayEnabled: Boolean = true,
     onSetupPlayback: (() -> Unit)? = null,
     onPlayLongPress: (() -> Unit)? = null,
+    onSourcesClick: (() -> Unit)? = null,
+    sourcesFocusRequester: FocusRequester? = null,
+    restoreSourcesFocusToken: Int = 0,
     onStartFromBeginning: (() -> Unit)? = null,
     isInLibrary: Boolean,
     onToggleLibrary: () -> Unit,
@@ -180,6 +184,9 @@ fun HeroContentSection(
     // During a trailer the hero fills the screen so the logo sits at the bottom
     // on screens taller than the hero (lower-density TV boxes).
     val screenHeight = LocalConfiguration.current.screenHeightDp.dp
+    LaunchedEffect(restoreSourcesFocusToken) {
+        if (restoreSourcesFocusToken > 0) sourcesFocusRequester?.requestFocusAfterFrames()
+    }
     val heroHeight by animateDpAsState(
         targetValue = if (isTrailerPlaying) maxOf(540.dp, screenHeight) else 540.dp,
         animationSpec = tween(600),
@@ -261,6 +268,46 @@ fun HeroContentSection(
                 exit = fadeOut(tween(NuvioMotion.tokens.durations.overlay))
             ) {
                 Column {
+                    MetaInfoRow(
+                        meta = meta,
+                        hideImdbRating = hideMetaInfoImdb,
+                        showFullReleaseDate = showFullReleaseDate,
+                        tmdbRating = tmdbRating
+                    )
+                    Spacer(Modifier.height(NuvioTheme.spacing.md))
+                    val playbackEpisode = nextEpisode?.takeIf { episode ->
+                        nextToWatch?.nextVideoId == null || episode.id == nextToWatch.nextVideoId
+                    } ?: meta.videos.firstOrNull { it.id == nextToWatch?.nextVideoId }
+                    if (isSeriesApi && playbackEpisode != null) {
+                        val season = playbackEpisode.season ?: nextToWatch?.nextSeason
+                        val episodeNumber = playbackEpisode.episode ?: nextToWatch?.nextEpisode
+                        val episodeCode = when {
+                            season != null && episodeNumber != null ->
+                                stringResource(R.string.season_episode_format, season, episodeNumber)
+                            episodeNumber != null -> stringResource(R.string.playback_episode_number, episodeNumber)
+                            else -> null
+                        }
+                        val episodeTitle = playbackEpisode.title.localizeEpisodeTitle(context)
+                        Text(
+                            text = if (episodeCode != null) {
+                                stringResource(R.string.split_watch_episode_context, episodeCode, episodeTitle)
+                            } else episodeTitle,
+                            style = MaterialTheme.typography.titleMedium,
+                            color = NuvioTheme.colors.TextPrimary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.fillMaxWidth(0.65f)
+                        )
+                        Spacer(Modifier.height(NuvioTheme.spacing.sm))
+                    }
+                    nextToWatch?.watchProgress?.takeIf { nextToWatch.isResume }?.let { progress ->
+                        Text(
+                            text = stringResource(R.string.split_watch_continue_at, formatPlaybackTime(progress.position)),
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = NuvioTheme.extendedColors.textSecondary
+                        )
+                        Spacer(Modifier.height(NuvioTheme.spacing.md))
+                    }
                     Row(
                         horizontalArrangement = Arrangement.spacedBy(NuvioTheme.spacing.md),
                         verticalAlignment = Alignment.CenterVertically
@@ -293,6 +340,30 @@ fun HeroContentSection(
                                 Text(stringResource(R.string.cw_action_start_from_beginning))
                             }
                         }
+
+                        if (onSourcesClick != null) {
+                            Button(
+                                onClick = onSourcesClick,
+                                enabled = isPlayEnabled,
+                                modifier = Modifier
+                                    .then(if (sourcesFocusRequester != null) Modifier.focusRequester(sourcesFocusRequester) else Modifier)
+                                    .onFocusChanged {
+                                        if (it.isFocused) {
+                                            onHeroActionFocused()
+                                            onPlayFocusRestored()
+                                        }
+                                    }
+                            ) {
+                                Text(stringResource(R.string.split_watch_sources))
+                            }
+                        }
+                    }
+
+                    Spacer(Modifier.height(NuvioTheme.spacing.md))
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(NuvioTheme.spacing.md),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
 
                         ActionIconButton(
                             icon = if (isInLibrary) Icons.Default.Check else null,
@@ -389,12 +460,6 @@ fun HeroContentSection(
                         )
                     }
 
-                    MetaInfoRow(
-                        meta = meta,
-                        hideImdbRating = hideMetaInfoImdb,
-                        showFullReleaseDate = showFullReleaseDate,
-                        tmdbRating = tmdbRating
-                    )
                 }
             }
         }
@@ -474,18 +539,18 @@ internal fun PlayButton(
             }
             .focusProperties { up = FocusRequester.Cancel },
         colors = ButtonDefaults.colors(
-            containerColor = androidx.compose.ui.graphics.Color.White,
-            focusedContainerColor = androidx.compose.ui.graphics.Color.White,
-            contentColor = androidx.compose.ui.graphics.Color.Black,
-            focusedContentColor = androidx.compose.ui.graphics.Color.Black
+            containerColor = NuvioTheme.colors.Secondary,
+            focusedContainerColor = NuvioTheme.colors.Secondary,
+            contentColor = NuvioTheme.colors.OnSecondary,
+            focusedContentColor = NuvioTheme.colors.OnSecondary
         ),
         shape = ButtonDefaults.shape(
-            shape = RoundedCornerShape(NuvioTheme.spacing.xxl)
+            shape = RoundedCornerShape(8.dp)
         ),
         border = ButtonDefaults.border(
             focusedBorder = Border(
                 border = NuvioTheme.focusRing.border(NuvioTheme.spacing.xxs),
-                shape = RoundedCornerShape(NuvioTheme.spacing.xxl)
+                shape = RoundedCornerShape(8.dp)
             )
         ),
         contentPadding = PaddingValues(horizontal = NuvioTheme.spacing.xl, vertical = 14.dp)

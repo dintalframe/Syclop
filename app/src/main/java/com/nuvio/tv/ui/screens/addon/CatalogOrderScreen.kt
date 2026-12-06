@@ -2,6 +2,8 @@
 
 package com.nuvio.tv.ui.screens.addon
 
+import com.nuvio.tv.ui.components.ScreenHeader
+import com.nuvio.tv.ui.components.browseBackground
 import com.nuvio.tv.ui.theme.NuvioTheme
 
 import androidx.activity.compose.BackHandler
@@ -66,6 +68,7 @@ fun CatalogOrderScreen(
     Box(
         modifier = Modifier
             .fillMaxSize()
+            .browseBackground()
             .padding(horizontal = NuvioTheme.spacing.xxxl, vertical = NuvioTheme.spacing.xl)
     ) {
         LazyColumn(
@@ -75,17 +78,8 @@ fun CatalogOrderScreen(
             verticalArrangement = Arrangement.spacedBy(NuvioTheme.spacing.lg)
         ) {
             item {
-                Text(
-                    text = stringResource(R.string.catalog_order_title),
-                    style = MaterialTheme.typography.headlineLarge,
-                    color = NuvioTheme.colors.TextPrimary
-                )
-                Spacer(modifier = Modifier.height(NuvioTheme.spacing.sm))
-                Text(
-                    text = stringResource(R.string.catalog_order_subtitle),
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = NuvioTheme.colors.TextSecondary
-                )
+                ScreenHeader(title = stringResource(R.string.catalog_order_title),
+                    subtitle = stringResource(R.string.catalog_order_subtitle))
                 Spacer(modifier = Modifier.height(NuvioTheme.spacing.lg))
                 val followAddonsLabel = stringResource(R.string.catalog_order_follow_addons)
                 Row(

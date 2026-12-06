@@ -44,7 +44,10 @@ import kotlinx.coroutines.launch
 internal val LocalHomeBrowseTabFocusRequester = compositionLocalOf<FocusRequester?> { null }
 private val LocalHomeBrowseEntry = compositionLocalOf<HomeBrowseEntry?> { null }
 
-internal class HomeBrowseEntry(val canEnterContent: () -> Boolean) {
+internal class HomeBrowseEntry(
+    val canEnterContent: () -> Boolean,
+    val claimFreshContent: () -> Boolean = { false }
+) {
     var enter: () -> Unit = {}
     var preferContinueWatching: () -> Boolean = { false }
     var pending = false
@@ -100,6 +103,19 @@ internal fun BindInitialContinueWatchingEntry(
     }
 }
 
+/** Android may focus the first tab while startup content is still loading. */
+@Composable
+internal fun ClaimFreshHomeContent(ready: Boolean, requester: FocusRequester) {
+    val entry = LocalHomeBrowseEntry.current ?: return
+    val sidebarExpanded = LocalSidebarExpanded.current
+    LaunchedEffect(ready, sidebarExpanded) {
+        if (ready && !sidebarExpanded && entry.claimFreshContent()) {
+            withFrameNanos { }
+            runCatching { requester.requestFocus(FocusDirection.Enter) }
+        }
+    }
+}
+
 /** The sidebar enters the selected tab; Down enters content, Up never falls through to a tile. */
 @OptIn(ExperimentalTvMaterial3Api::class)
 @Composable
@@ -108,18 +124,34 @@ internal fun HomeBrowseScaffold(section: HomeBrowseSection, onSelect: (HomeBrows
     val sidebarEntry = LocalContentFocusRequester.current
     val openSidebar = LocalOpenSidebar.current
     val tabs = remember { HomeBrowseSection.entries.associateWith { FocusRequester() } }
-    // One owner survives tab changes. Late Home/layout requests cannot leave a header
-    // that has actually received focus; Down explicitly grants entry before requesting it.
-    val headerOwnsFocus = remember { mutableStateOf(false) }
+    // One owner survives tab changes; remote input and restored header ownership block late content requests.
+    // Automatic startup tab focus can still hand off to an eligible fresh Resume action.
+    val headerOwnsFocus = rememberSaveable { mutableStateOf(false) }
+    val userInteracted = rememberSaveable { mutableStateOf(false) }
+    val restoredHeaderOwnership = remember { headerOwnsFocus.value }
     val bodyEntry = remember(section) { FocusRequester() }
     val entry = remember(section) {
-        HomeBrowseEntry(canEnterContent = { !headerOwnsFocus.value }).apply {
+        HomeBrowseEntry(
+            canEnterContent = { !headerOwnsFocus.value },
+            claimFreshContent = {
+                if (section == HomeBrowseSection.HOME && !userInteracted.value && !restoredHeaderOwnership) {
+                    headerOwnsFocus.value = false
+                    true
+                } else false
+            }
+        ).apply {
             enter = { runCatching { bodyEntry.requestFocus() }; Unit }
         }
     }
+    LaunchedEffect(section) {
+        if (headerOwnsFocus.value) tabs.getValue(section).requestFocus()
+    }
     val saved = rememberSaveableStateHolder()
     val colors = NuvioTheme.colors
-    Column(Modifier.fillMaxSize().background(colors.Background)) {
+    Column(Modifier.fillMaxSize().background(colors.Background).onPreviewKeyEvent { event ->
+        if (event.type == KeyEventType.KeyDown) userInteracted.value = true
+        false
+    }) {
         Row(Modifier.fillMaxWidth().height(58.dp).padding(horizontal = 24.dp)
             .selectableGroup()
             .focusProperties { onEnter = { tabs.getValue(section).requestFocus() } }
@@ -127,7 +159,11 @@ internal fun HomeBrowseScaffold(section: HomeBrowseSection, onSelect: (HomeBrows
             horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically) {
             HomeBrowseSection.entries.forEachIndexed { index, tab ->
                 val isSelected = section == tab
-                Button(onClick = { onSelect(tab) }, modifier = Modifier
+                Button(onClick = {
+                    userInteracted.value = true
+                    headerOwnsFocus.value = true
+                    onSelect(tab)
+                }, modifier = Modifier
                     .semantics {
                         role = Role.Tab
                         selected = isSelected

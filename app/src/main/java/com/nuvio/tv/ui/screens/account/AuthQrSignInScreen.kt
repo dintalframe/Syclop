@@ -2,6 +2,7 @@
 
 package com.nuvio.tv.ui.screens.account
 
+import com.nuvio.tv.ui.components.browseBackground
 import com.nuvio.tv.ui.theme.NuvioTheme
 
 import androidx.activity.compose.BackHandler
@@ -36,7 +37,6 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.drawBehind
-import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.geometry.Offset
@@ -64,17 +64,9 @@ import com.nuvio.tv.ui.components.BrandWordmark
 import com.nuvio.tv.ui.components.SkeletonBar
 import com.nuvio.tv.ui.components.rememberShimmerBrush
 import com.nuvio.tv.ui.screens.detail.requestFocusAfterFrames
-import kotlin.math.PI
-import kotlin.math.abs
-import kotlin.math.cos
-import kotlin.math.sin
 import kotlinx.coroutines.delay
 
-private val AuthTextPrimary = Color(0xFFF5F7F8)
-private val AuthTextSecondary = Color(0xFF969CA3)
-private val AuthPaneBackground = Color.White.copy(alpha = 0.022f)
 private val AuthPaneBorder = Color.White.copy(alpha = 0.07f)
-private val AuthSecondaryButtonBackground = Color.White.copy(alpha = 0.05f)
 private val AuthSecondaryButtonBorder = Color.White.copy(alpha = 0.09f)
 
 @Composable
@@ -177,8 +169,7 @@ fun AuthQrSignInScreen(
     Box(
         modifier = Modifier
             .fillMaxSize()
-            .background(Color.Black)
-            .authGradientBackground()
+            .browseBackground()
     ) {
         Row(
             modifier = Modifier
@@ -198,7 +189,7 @@ fun AuthQrSignInScreen(
                 modifier = Modifier
                     .width(460.dp)
                     .fillMaxHeight()
-                    .background(AuthPaneBackground)
+                    .background(NuvioTheme.colors.BackgroundElevated)
                     .drawBehind {
                         drawLine(
                             color = AuthPaneBorder,
@@ -278,7 +269,7 @@ private fun AuthQrBrandPanel(
             text = stringResource(R.string.auth_qr_tagline),
             modifier = Modifier.widthIn(max = 440.dp),
             style = MaterialTheme.typography.displayLarge.copy(
-                color = AuthTextPrimary,
+                color = NuvioTheme.colors.TextPrimary,
                 fontSize = 40.sp,
                 lineHeight = 45.sp,
                 fontWeight = FontWeight.SemiBold
@@ -294,7 +285,7 @@ private fun AuthQrBrandPanel(
                 },
                 modifier = Modifier.widthIn(max = 400.dp),
                 style = MaterialTheme.typography.bodyLarge.copy(
-                    color = AuthTextSecondary,
+                    color = NuvioTheme.colors.TextSecondary,
                     fontSize = 17.sp,
                     lineHeight = 26.sp,
                     fontWeight = FontWeight.Normal
@@ -312,7 +303,7 @@ private fun AuthQrBrandPanel(
             Text(
                 text = fullAccount.userId,
                 style = MaterialTheme.typography.bodySmall,
-                color = AuthTextSecondary
+                color = NuvioTheme.colors.TextSecondary
             )
         }
     }
@@ -347,7 +338,7 @@ private fun AuthQrLoginPane(
                 stringResource(R.string.auth_qr_scan_instruction)
             },
             style = MaterialTheme.typography.bodyLarge.copy(
-                color = AuthTextSecondary,
+                color = NuvioTheme.colors.TextSecondary,
                 fontSize = 15.sp,
                 lineHeight = 21.sp
             ),
@@ -363,8 +354,8 @@ private fun AuthQrLoginPane(
         } else if (isSignedIn && isOnboardingMode) {
             StatusPill(
                 text = stringResource(R.string.auth_qr_finishing),
-                containerColor = AuthSecondaryButtonBackground,
-                contentColor = AuthTextSecondary
+                containerColor = NuvioTheme.colors.BackgroundCard,
+                contentColor = NuvioTheme.colors.TextSecondary
             )
         } else if (useEmailLogin) {
             AuthEmailLoginForm(
@@ -387,11 +378,11 @@ private fun AuthQrLoginPane(
                     enabled = !uiState.isLoading,
                     modifier = if (focusMainAction) Modifier.focusRequester(initialFocusRequester) else Modifier,
                     colors = ButtonDefaults.colors(
-                        containerColor = AuthSecondaryButtonBackground,
+                        containerColor = NuvioTheme.colors.BackgroundCard,
                         focusedContainerColor = Color.White,
-                        contentColor = AuthTextPrimary,
+                        contentColor = NuvioTheme.colors.TextPrimary,
                         focusedContentColor = Color.Black,
-                        disabledContainerColor = AuthSecondaryButtonBackground.copy(alpha = 0.45f)
+                        disabledContainerColor = NuvioTheme.colors.BackgroundCard.copy(alpha = 0.45f)
                     ),
                     border = ButtonDefaults.border(
                         border = androidx.tv.material3.Border(
@@ -417,9 +408,9 @@ private fun AuthQrLoginPane(
                     Modifier
                 },
                 colors = ButtonDefaults.colors(
-                    containerColor = AuthSecondaryButtonBackground,
+                    containerColor = NuvioTheme.colors.BackgroundCard,
                     focusedContainerColor = Color.White,
-                    contentColor = AuthTextPrimary,
+                    contentColor = NuvioTheme.colors.TextPrimary,
                     focusedContentColor = Color.Black
                 ),
                 border = ButtonDefaults.border(
@@ -487,7 +478,7 @@ private fun AuthEmailLoginForm(
                 contentColor = Color.Black,
                 focusedContentColor = Color.Black,
                 disabledContainerColor = Color.White.copy(alpha = 0.12f),
-                disabledContentColor = AuthTextPrimary.copy(alpha = 0.58f)
+                disabledContentColor = NuvioTheme.colors.TextPrimary.copy(alpha = 0.58f)
             ),
             shape = ButtonDefaults.shape(RoundedCornerShape(16.dp))
         ) {
@@ -538,13 +529,13 @@ private fun AuthQrCodeBlock(
         Box(
             modifier = Modifier
                 .size(206.dp)
-                .background(AuthSecondaryButtonBackground, RoundedCornerShape(8.dp))
+                .background(NuvioTheme.colors.BackgroundCard, RoundedCornerShape(8.dp))
                 .border(1.dp, AuthSecondaryButtonBorder, RoundedCornerShape(8.dp)),
             contentAlignment = Alignment.Center
         ) {
             Text(
                 text = if (uiState.isLoading) stringResource(R.string.auth_qr_generating) else stringResource(R.string.auth_qr_unavailable),
-                color = AuthTextSecondary,
+                color = NuvioTheme.colors.TextSecondary,
                 textAlign = TextAlign.Center
             )
         }
@@ -571,7 +562,7 @@ private fun AuthQrCodeBlock(
             Text(
                 text = statusText,
                 style = MaterialTheme.typography.bodySmall,
-                color = AuthTextSecondary,
+                color = NuvioTheme.colors.TextSecondary,
                 textAlign = TextAlign.Center,
                 modifier = Modifier.fillMaxWidth()
             )
@@ -599,7 +590,7 @@ private fun AuthQrManualCodeDetails(
             Text(
                 text = stringResource(R.string.auth_qr_manual_instruction, displayVerificationUri(displayUri)),
                 style = MaterialTheme.typography.bodyMedium,
-                color = AuthTextSecondary,
+                color = NuvioTheme.colors.TextSecondary,
                 textAlign = TextAlign.Center
             )
             Spacer(modifier = Modifier.height(10.dp))
@@ -609,7 +600,7 @@ private fun AuthQrManualCodeDetails(
                     fontSize = if (displayCode.length == 6) 24.sp else 14.sp,
                     letterSpacing = if (displayCode.length == 6) 3.sp else 0.sp
                 ),
-                color = AuthTextPrimary,
+                color = NuvioTheme.colors.TextPrimary,
                 fontWeight = FontWeight.SemiBold,
                 textAlign = TextAlign.Center
             )
@@ -618,7 +609,7 @@ private fun AuthQrManualCodeDetails(
                 Text(
                     text = stringResource(R.string.auth_qr_expires, formatDuration(remainingMillis)),
                     style = MaterialTheme.typography.bodySmall,
-                    color = AuthTextSecondary
+                    color = NuvioTheme.colors.TextSecondary
                 )
             }
         } else if (isLoading) {
@@ -773,38 +764,6 @@ private fun AccountStatItem(
     }
 }
 
-private fun Modifier.authGradientBackground(): Modifier = drawWithCache {
-    val angleRadians = 122.0 * PI / 180.0
-    val directionX = sin(angleRadians).toFloat()
-    val directionY = (-cos(angleRadians)).toFloat()
-    val halfLength = (abs(size.width * directionX) + abs(size.height * directionY)) / 2f
-    val center = Offset(size.width / 2f, size.height / 2f)
-    val start = Offset(
-        x = center.x - directionX * halfLength,
-        y = center.y - directionY * halfLength
-    )
-    val end = Offset(
-        x = center.x + directionX * halfLength,
-        y = center.y + directionY * halfLength
-    )
-    val brush = Brush.linearGradient(
-        colorStops = arrayOf(
-            0f to Color(0xFF21113B),
-            0.14f to Color(0xFF21113B),
-            0.26f to Color(0xFF1A0E2F),
-            0.36f to Color(0xFF130A23),
-            0.48f to Color(0xFF0A060F),
-            0.60f to Color(0xFF050408),
-            0.70f to Color.Black,
-            1f to Color.Black
-        ),
-        start = start,
-        end = end
-    )
-    onDrawBehind {
-        drawRect(brush = brush)
-    }
-}
 
 private fun formatDuration(millis: Long): String {
     val totalSeconds = (millis / 1000).coerceAtLeast(0L)

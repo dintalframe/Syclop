@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <plurals name="split_library_count">
+        <item quantity="one">%1$d title</item>
+        <item quantity="other">%1$d titles</item>
+    </plurals>
+    <string name="split_setup_connect">Connect your sources</string>
+    <string name="split_setup_options">Choose how to begin</string>
+    <string name="split_providers_title">Source providers</string>
+</resources>

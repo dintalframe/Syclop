@@ -63,7 +63,9 @@ fun NuvioDialog(
     val maxDialogHeight = (LocalConfiguration.current.screenHeightDp.dp - NuvioTheme.spacing.xxxl).coerceAtLeast(320.dp)
     val containerShape = RoundedCornerShape(containerCornerRadius)
     val backgroundModifier = if (containerBrush == null) {
-        Modifier.background(NuvioTheme.colors.BackgroundElevated, containerShape)
+        Modifier.background(Brush.verticalGradient(listOf(
+            NuvioTheme.colors.Modal, NuvioTheme.colors.BackgroundElevated
+        )), containerShape)
     } else {
         Modifier.background(containerBrush, containerShape)
     }
@@ -81,7 +83,7 @@ fun NuvioDialog(
                 .then(backgroundModifier)
                 .border(
                     containerBorderWidth,
-                    containerBorderColor ?: NuvioTheme.colors.Border,
+                    containerBorderColor ?: NuvioTheme.colors.TextSecondary.copy(alpha = 0.24f),
                     containerShape
                 )
                 .onPreviewKeyEvent { event ->
@@ -107,7 +109,7 @@ fun NuvioDialog(
                 if (title.isNotBlank()) {
                     Text(
                         text = title,
-                        style = MaterialTheme.typography.titleLarge.copy(
+                        style = NuvioTheme.textStyles.sectionTitle.copy(
                             textDirection = title.contentTextDirection()
                         ),
                         color = NuvioTheme.colors.TextPrimary,

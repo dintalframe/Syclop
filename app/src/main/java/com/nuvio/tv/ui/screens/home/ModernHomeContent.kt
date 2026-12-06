@@ -12,12 +12,15 @@ import androidx.activity.compose.BackHandler
 import androidx.compose.animation.core.AnimationSpec
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
+import androidx.compose.foundation.focusGroup
 import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.BringIntoViewSpec
 import androidx.compose.foundation.gestures.LocalBringIntoViewSpec
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.offset
@@ -42,9 +45,12 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.platform.testTag
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.metrics.performance.PerformanceMetricsState
@@ -58,6 +64,7 @@ import kotlin.math.abs
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.zIndex
@@ -73,7 +80,6 @@ import coil3.compose.AsyncImage
 import coil3.imageLoader
 import coil3.memory.MemoryCache
 import coil3.request.ImageRequest
-import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import com.nuvio.tv.domain.model.ContinueWatchingCardStyle
 import com.nuvio.tv.domain.model.FocusedPosterTrailerPlaybackTarget
@@ -149,6 +155,7 @@ fun ModernHomeContent(
     autoFocusOnEntry: Boolean = true,
     contentEntryRequest: Int = 0,
     inheritPreviousHeroBackdrop: Boolean = true,
+    splitHomeEnabled: Boolean = false,
     catalogFooter: (@Composable () -> Unit)? = null
 ) {
     val onRowItemFocusedPassedDown = rememberUpdatedState(onRowItemFocusedCallback)
@@ -175,7 +182,21 @@ fun ModernHomeContent(
             (effectiveAutoplayEnabled &&
                 trailerPlaybackTarget == FocusedPosterTrailerPlaybackTarget.HERO_MEDIA)
     val presentation = modernPresentation
-    val carouselRows = presentation.rows
+    val carouselRows = remember(presentation.rows, uiState.continueWatchingEnabled) {
+        if (uiState.continueWatchingEnabled) presentation.rows
+        else presentation.rows.list.filterNot {
+            it.key == MODERN_CONTINUE_WATCHING_ROW_KEY || it.key == MODERN_UPCOMING_ROW_KEY
+        }.asStable()
+    }
+    val splitResumeRow = remember(carouselRows, uiState.continueWatchingEnabled, splitHomeEnabled) {
+        if (splitHomeEnabled) splitHomeResumeRow(carouselRows.list, uiState.continueWatchingEnabled) else null
+    }
+    val galleryRows = remember(carouselRows, splitResumeRow) {
+        if (splitResumeRow == null) carouselRows
+        else carouselRows.list.filterNot { it.key == splitResumeRow.key }.asStable()
+    }
+    val resumeLaneRequester = remember { FocusRequester() }
+    val galleryRequester = remember { FocusRequester() }
 
     val hasCollections = remember(uiState.homeRows) {
         uiState.homeRows.any { it is HomeRow.CollectionRow }
@@ -204,7 +225,9 @@ fun ModernHomeContent(
         return
     }
 
-    val carouselLookups = presentation.lookups
+    val carouselLookups = remember(presentation.lookups, carouselRows) {
+        if (carouselRows === presentation.rows) presentation.lookups else buildCarouselRowLookups(carouselRows.list)
+    }
     val rowIndexByKey = carouselLookups.rowIndexByKey
     val rowByKey = carouselLookups.rowByKey
     val rowKeyByGlobalRowIndex = carouselLookups.rowKeyByGlobalRowIndex
@@ -249,6 +272,7 @@ fun ModernHomeContent(
     }
     val activeRowKey = remember { mutableStateOf<String?>(null) }
     val activeItemIndex = remember { mutableIntStateOf(0) }
+    val lastGallerySelection = remember { mutableStateOf<Pair<String, String>?>(null) }
     var initialAutoSelectedKey by remember { mutableStateOf<String?>(null) }
     val pendingRowFocusKey = remember { mutableStateOf<String?>(null) }
     val pendingRowFocusIndex = remember { mutableStateOf<Int?>(null) }
@@ -413,7 +437,7 @@ fun ModernHomeContent(
         itemIdentitySnapshot.byRow = currentItemIdentitiesByRow
     }
 
-    LaunchedEffect(carouselRows, focusState.hasSavedFocus) {
+    LaunchedEffect(carouselRows, focusState.hasSavedFocus, uiState.isLoading, uiState.homeRows) {
         rowListStates.keys.retainAll(activeRowKeys)
         loadMoreRequestedTotals.keys.retainAll(activeRowKeys)
         val staleSelection = focusedCatalogSelection.value?.let { selection ->
@@ -462,7 +486,26 @@ fun ModernHomeContent(
                 else -> null
             }
 
-            val resolvedRow = savedRowKey?.let { rowByKey.map[it] } ?: carouselRows.list.firstOrNull()
+            val savedRow = savedRowKey?.let { rowByKey.map[it] }
+            val savedItemKey = savedRowKey?.let { focusState.focusedItemKeyByRow[it] }
+            val sourceStillContainsSavedRow = uiState.homeRows.any { row ->
+                when (row) {
+                    is HomeRow.Catalog -> catalogRowKey(row.row) == savedRowKey
+                    is HomeRow.PlaceholderCatalog -> row.stableCatalogKey == savedRowKey
+                    is HomeRow.CollectionRow -> "collection_${row.collection.id}" == savedRowKey
+                }
+            }
+            val disabledSavedProgress = !uiState.continueWatchingEnabled &&
+                (savedRowKey == MODERN_CONTINUE_WATCHING_ROW_KEY || savedRowKey == MODERN_UPCOMING_ROW_KEY)
+            if (splitHomeEnabled && !disabledSavedProgress && savedRowKey != null &&
+                ((savedRow == null && (uiState.isLoading || sourceStillContainsSavedRow)) ||
+                    (savedRow?.isLoading == true && savedItemKey != null && savedRow.items.none { it.key == savedItemKey }))
+            ) {
+                val loadingIndex = galleryRows.list.indexOfFirst { it.key == savedRowKey }
+                if (loadingIndex >= 0) verticalRowListState.scrollToItem(loadingIndex)
+                return@LaunchedEffect
+            }
+            val resolvedRow = savedRow ?: carouselRows.list.firstOrNull()
             if (resolvedRow != null) {
                 val savedItemKey = focusState.focusedItemKeyByRow[resolvedRow.key]
                 val resolvedIndex = if (savedItemKey != null) {
@@ -492,18 +535,25 @@ fun ModernHomeContent(
 
         val hadActiveRow = focusHolder.activeRowKey != null
         val existingActive = focusHolder.activeRowKey?.let { rowByKey[it] }
-        val firstRow = carouselRows.list.firstOrNull()
+        val initialTarget = if (splitHomeEnabled) firstSplitHomeUsableItem(carouselRows.list) else null
+        val firstRow = initialTarget?.first?.let { rowByKey[it] } ?: carouselRows.list.firstOrNull()
 
+        val removedActiveRow = splitHomeEnabled && hadActiveRow && existingActive == null &&
+            (!uiState.isLoading || !uiState.continueWatchingEnabled)
         val resolvedActive = when {
+            removedActiveRow -> firstRow
+            splitHomeEnabled && initialAutoSelectedKey == null && !focusState.hasSavedFocus && initialTarget != null -> firstRow
             existingActive != null -> existingActive
             hadActiveRow -> null // Wait for data to reappear
             else -> firstRow     // Initial state
         }
 
         if (resolvedActive != null) {
-            val resolvedIndex = focusedItemByRow[resolvedActive.key]
-                ?.coerceIn(0, (resolvedActive.items.size - 1).coerceAtLeast(0))
-                ?: 0
+            val initialIndex = initialTarget?.takeIf {
+                splitHomeEnabled && initialAutoSelectedKey == null && !focusState.hasSavedFocus && it.first == resolvedActive.key
+            }?.second
+            val resolvedIndex = initialIndex ?: focusedItemByRow[resolvedActive.key]
+                ?.coerceIn(0, (resolvedActive.items.size - 1).coerceAtLeast(0)) ?: 0
             focusHolder.activeRowKey = resolvedActive.key
             focusHolder.activeItemIndex = resolvedIndex
             activeRowKey.value = resolvedActive.key
@@ -512,7 +562,11 @@ fun ModernHomeContent(
             heroItem.value = resolvedActive.items.getOrNull(resolvedIndex)?.heroPreview
                 ?: resolvedActive.items.firstOrNull()?.heroPreview
 
-            if (autoFocusOnEntry && !focusState.hasSavedFocus && !hadActiveRow) {
+            if (autoFocusOnEntry &&
+                ((!focusState.hasSavedFocus && ((!splitHomeEnabled && !hadActiveRow) ||
+                    (splitHomeEnabled && initialAutoSelectedKey == null && initialTarget != null))) ||
+                    (removedActiveRow && initialTarget != null))
+            ) {
                 initialAutoSelectedKey = resolvedActive.key
                 pendingRowFocusKey.value = resolvedActive.key
                 pendingRowFocusIndex.value = resolvedIndex
@@ -712,13 +766,22 @@ fun ModernHomeContent(
         ContinueWatchingCardStyle.CARD -> continueWatchingCardWidth / 1.77f
     }
 
-    val localConfiguration = LocalConfiguration.current
-    val screenWidth = localConfiguration.screenWidthDp.dp
-    val screenHeight = localConfiguration.screenHeightDp.dp
-
-    Box(modifier = Modifier.fillMaxSize().background(NuvioTheme.colors.Background)) {
+    val splitContentRequester = LocalContentFocusRequester.current
+    BoxWithConstraints(modifier = Modifier.fillMaxSize().background(NuvioTheme.colors.Background)
+        .then(if (splitHomeEnabled) Modifier.onFocusChanged { contentHasFocus.value = it.hasFocus }
+            .focusRequester(splitContentRequester)
+            .focusProperties {
+                onEnter = {
+                    if (activeRowKey.value == splitResumeRow?.key && splitResumeRow != null) resumeLaneRequester.requestFocus()
+                    else galleryRequester.requestFocus()
+                }
+            }.focusGroup() else Modifier)
+    ) {
+            val screenWidth = maxWidth
+            val screenHeight = maxHeight
             val posterCardCornerRadius = remember(uiState.posterCardCornerRadiusDp) { uiState.posterCardCornerRadiusDp.dp }
-            val rowHorizontalPadding = 52.dp
+            val rowHorizontalPadding = if (splitHomeEnabled) 24.dp else 52.dp
+            val galleryWidth = screenWidth * 0.64f
 
             val activeCarouselItemState = remember(carouselRows, rowByKey) {
                 derivedStateOf {
@@ -1050,8 +1113,13 @@ fun ModernHomeContent(
             }
 
             val localDensity = LocalDensity.current
+            val measuredGalleryCaptionHeight = remember { mutableStateOf(88.dp) }
             val rowsViewportHeightFraction = if (useLandscapePosters) 0.49f else 0.52f
-            val rowsViewportHeight = remember(screenHeight, rowsViewportHeightFraction) { screenHeight * rowsViewportHeightFraction }
+            val captionHeight = if (splitResumeRow == null) 16.dp else measuredGalleryCaptionHeight.value
+            val rowsViewportHeight = remember(screenHeight, rowsViewportHeightFraction, splitHomeEnabled, captionHeight) {
+                if (splitHomeEnabled) (screenHeight - captionHeight).coerceAtLeast(0.dp)
+                else screenHeight * rowsViewportHeightFraction
+            }
             val rowTitleLineHeight = MaterialTheme.typography.titleMedium.lineHeight
             val rowTitleHeight = remember(rowTitleLineHeight, localDensity) {
                 with(localDensity) {
@@ -1059,7 +1127,10 @@ fun ModernHomeContent(
                         .getOrDefault(NuvioTheme.spacing.xl)
                 }
             }
-            val heroBackdropHeight = remember(screenHeight, rowsViewportHeight, rowTitleHeight) { (screenHeight - rowsViewportHeight + rowTitleHeight + 14.dp).coerceAtMost(screenHeight) }
+            val heroBackdropHeight = remember(screenHeight, rowsViewportHeight, rowTitleHeight, splitHomeEnabled) {
+                if (splitHomeEnabled) screenHeight
+                else (screenHeight - rowsViewportHeight + rowTitleHeight + 14.dp).coerceAtMost(screenHeight)
+            }
             val verticalRowBringIntoViewSpec = remember(localDensity, defaultBringIntoViewSpec) {
                 val topInsetPx = with(localDensity) { MODERN_ROW_HEADER_FOCUS_INSET.toPx() }
                 @Suppress("DEPRECATION", "OVERRIDE_DEPRECATION")
@@ -1134,14 +1205,15 @@ fun ModernHomeContent(
             val shouldPlayTrailerLambda = remember { { shouldPlayCatalogHeroTrailerUpdated || shouldPlayCollectionHeroVideoUpdated } }
             val heroTrailerRenderedLambda = remember { { heroTrailerFirstFrameRenderedUpdated } }
 
-            val heroMetadataModifier = remember(rowHorizontalPadding, rowsViewportHeight) {
-                Modifier
-                    .align(Alignment.BottomStart)
-                    .padding(start = rowHorizontalPadding, end = NuvioTheme.spacing.xxxl, bottom = NuvioTheme.spacing.none + rowsViewportHeight + NuvioTheme.spacing.lg)
+            val heroMetadataModifier = remember(rowHorizontalPadding, rowsViewportHeight, splitHomeEnabled) {
+                if (splitHomeEnabled) Modifier.align(Alignment.CenterStart)
+                    .fillMaxWidth(0.36f).padding(start = 28.dp, end = 24.dp)
+                else Modifier.align(Alignment.BottomStart)
+                    .padding(start = rowHorizontalPadding, end = NuvioTheme.spacing.xxxl, bottom = rowsViewportHeight + NuvioTheme.spacing.lg)
                     .fillMaxWidth(MODERN_HERO_TEXT_WIDTH_FRACTION)
             }
 
-            HeroTitleBlock(
+            if (splitResumeRow == null) HeroTitleBlock(
                 itemKeyProvider = { heroSceneStateLambda().itemKey },
                 previewProvider = {
                     val state = heroSceneStateLambda()
@@ -1193,8 +1265,12 @@ fun ModernHomeContent(
                     pendingRowFocusIndex.value = null
                 }
             }
+            val latestGalleryRows = rememberUpdatedState(galleryRows)
             val onRowItemFocusedInternalLambda = remember(onRowItemFocusedPassedDown) {
                 { rowKey: String, index: Int, isCw: Boolean ->
+                    latestGalleryRows.value.firstOrNull { it.key == rowKey }?.items?.getOrNull(index)?.let {
+                        lastGallerySelection.value = rowKey to it.key
+                    }
                     onRowItemFocusedPassedDown.value.invoke(rowKey, index, isCw)
                 }
             }
@@ -1212,8 +1288,74 @@ fun ModernHomeContent(
             val stableOnItemFocus = remember(onItemFocus) { { item: MetaPreview -> onItemFocus(item) } }
             val stableOnPreloadAdjacentItem = remember(onPreloadAdjacentItem) { { item: MetaPreview -> onPreloadAdjacentItem(item) } }
 
+            if (splitHomeEnabled && splitResumeRow == null) IsolatedReadScope {
+                ClaimFreshHomeContent(
+                    ready = autoFocusOnEntry && !focusState.hasSavedFocus && initialAutoSelectedKey != null &&
+                        initialAutoSelectedKey == activeRowKey.value && firstSplitHomeUsableItem(galleryRows.list) != null,
+                    requester = galleryRequester
+                )
+            }
+            if (splitResumeRow != null) IsolatedReadScope {
+                val selection = lastGallerySelection.value
+                val selectedGalleryItem = selection?.let { (rowKey, itemKey) ->
+                    galleryRows.firstOrNull { it.key == rowKey }?.items?.firstOrNull { it.key == itemKey }
+                } ?: firstSplitHomeUsableItem(galleryRows.list)?.let { (rowKey, index) ->
+                    galleryRows.firstOrNull { it.key == rowKey }?.items?.getOrNull(index)
+                }
+                SplitHomeGalleryCaption(
+                    preview = selectedGalleryItem?.heroPreview,
+                    modifier = Modifier.align(Alignment.TopEnd).width(galleryWidth)
+                        .testTag("split_gallery_caption")
+                        .onSizeChanged { size ->
+                            measuredGalleryCaptionHeight.value = with(localDensity) { size.height.toDp() }
+                        }
+                        .padding(horizontal = rowHorizontalPadding, vertical = 16.dp)
+                )
+            }
+            if (splitResumeRow != null) IsolatedReadScope {
+                SplitHomeResumeLane(
+                    row = splitResumeRow,
+                    selectedIndex = focusedItemByRow[splitResumeRow.key] ?: 0,
+                    pendingIndex = pendingRowFocusIndex.value.takeIf { pendingRowFocusKey.value == splitResumeRow.key },
+                    pendingNonce = pendingRowFocusNonce.intValue,
+                    entryRequester = resumeLaneRequester,
+                    preferOnEntry = { activeRowKey.value == splitResumeRow.key },
+                    claimFreshEntry = autoFocusOnEntry && !focusState.hasSavedFocus &&
+                        initialAutoSelectedKey == splitResumeRow.key && activeRowKey.value == splitResumeRow.key,
+                    contentFocusEnabled = autoFocusOnEntry || contentEntryRequest > 0,
+                    cardStyle = continueWatchingStyle,
+                    useEpisodeThumbnails = uiState.useEpisodeThumbnailsInCw,
+                    blurUnwatchedEpisodes = uiState.blurUnwatchedEpisodes,
+                    onFocused = { index ->
+                        onActiveRowKeyChangeLambda(splitResumeRow.key)
+                        onActiveItemIndexChangeLambda(index)
+                        focusedItemByRow[splitResumeRow.key] = index
+                        lastFocusedContinueWatchingIndex.intValue = index
+                        focusedCatalogSelection.value = null
+                        heroItem.value = splitResumeRow.items.getOrNull(index)?.heroPreview
+                        onRowItemFocusedPassedDown.value(splitResumeRow.key, index, true)
+                        if (pendingRowFocusKey.value == splitResumeRow.key) onPendingRowFocusClearedLambda()
+                    },
+                    onPlay = onContinueWatchingClick,
+                    onOptions = onContinueWatchingOptionsLambda,
+                    onGallery = {
+                        val target = firstSplitHomeUsableItem(galleryRows.list)
+                        if (target != null) backScrollScope.launch {
+                            val rowIndex = galleryRows.list.indexOfFirst { it.key == target.first }
+                            verticalRowListState.scrollToItem(rowIndex.coerceAtLeast(0))
+                            pendingRowFocusKey.value = target.first
+                            pendingRowFocusIndex.value = target.second
+                            pendingRowFocusNonce.intValue++
+                        }
+                    },
+                    modifier = Modifier.align(Alignment.TopStart).fillMaxWidth(0.36f)
+                        .height(screenHeight).padding(start = 28.dp, end = 24.dp, top = 18.dp, bottom = 18.dp)
+                        .graphicsLayer { alpha = trailerContentAlphaState.value }
+                )
+            }
+
             ModernHomeRowsList(
-                carouselRows = carouselRows,
+                carouselRows = galleryRows,
                 verticalRowListState = verticalRowListState,
                 focusedItemByRow = stableFocusedItemByRow,
                 rowListStates = stableRowListStates,
@@ -1223,7 +1365,7 @@ fun ModernHomeContent(
                 activeItemIndex = activeItemIndex,
                 isFastScrolling = isFastScrolling,
                 onFastScrollingChanged = onFastScrollingChangedLambda,
-                contentFocusRequester = contentFocusRequester,
+                contentFocusRequester = if (splitHomeEnabled) galleryRequester else contentFocusRequester,
                 rowsViewportHeight = rowsViewportHeight,
                 catalogBottomPadding = NuvioTheme.spacing.none,
                 trailerContentAlpha = stableTrailerContentAlphaLambda,
@@ -1282,12 +1424,21 @@ fun ModernHomeContent(
                 onFocusedHeroMediaNonceChange = onFocusedHeroMediaNonceChangeLambda,
                 onExpansionInteractionNonceChange = onExpansionInteractionNonceChangeLambda,
                 blockLeftOnFirstExpandedItem = blockLeftOnFirstExpandedItem,
+                rowHorizontalPadding = rowHorizontalPadding,
+                scrollToPendingRow = splitHomeEnabled,
+                onLeftBoundary = if (splitResumeRow != null) ({
+                    pendingRowFocusKey.value = splitResumeRow.key
+                    pendingRowFocusIndex.value = focusedItemByRow[splitResumeRow.key] ?: 0
+                    pendingRowFocusNonce.intValue++
+                }) else null,
                 contentFocusEnabled = autoFocusOnEntry || contentEntryRequest > 0,
                 catalogFooter = catalogFooter,
                 isVerticalRowsScrollingState = isVerticalRowsScrollingState,
                 modifier = Modifier
-                    .align(Alignment.BottomStart)
-                    .onFocusChanged { contentHasFocus.value = it.hasFocus }
+                    .align(if (splitHomeEnabled) Alignment.BottomEnd else Alignment.BottomStart)
+                    .then(if (splitHomeEnabled) Modifier.width(galleryWidth)
+                        .background(NuvioTheme.colors.Background.copy(alpha = 0.86f))
+                    else Modifier.onFocusChanged { contentHasFocus.value = it.hasFocus })
             )
     }
 

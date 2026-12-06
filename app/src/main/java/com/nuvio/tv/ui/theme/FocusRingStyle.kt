@@ -32,7 +32,7 @@ fun ThemeColorPalette.accentBrush(): Brush = createThemeBrush(accentGradient)
 
 @Composable
 internal fun sidebarFocusStroke(): BorderStroke =
-    BorderStroke(NuvioStrokes.tokens.focus, NuvioTheme.colors.text.onOverlay)
+    NuvioTheme.focusRing.border(NuvioStrokes.tokens.focus)
 
 internal fun createThemeBrush(colors: List<Color>): Brush {
     return if (colors.size == 1) {

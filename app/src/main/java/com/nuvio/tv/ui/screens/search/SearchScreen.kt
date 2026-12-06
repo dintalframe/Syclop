@@ -1,5 +1,7 @@
 package com.nuvio.tv.ui.screens.search
 
+import com.nuvio.tv.ui.components.ScreenHeader
+import com.nuvio.tv.ui.components.browseBackground
 import com.nuvio.tv.ui.theme.NuvioTheme
 import com.nuvio.tv.ui.screens.home.HeroBackdropState
 
@@ -563,7 +565,7 @@ fun SearchScreen(
                 }
                 false
             }
-            .background(NuvioTheme.colors.Background),
+            .browseBackground(),
         contentAlignment = Alignment.TopCenter
     ) {
         val listState = rememberLazyListState()
@@ -655,39 +657,46 @@ fun SearchScreen(
             verticalArrangement = Arrangement.spacedBy(NuvioTheme.spacing.lg)
         ) {
             item(key = "search_input") {
-                SearchInputField(
-                    modifier = Modifier.onFocusChanged { inputRowHasFocus = it.hasFocus },
-                    query = uiState.query,
-                    canMoveToResults = canMoveToResults,
-                    voiceFocusRequester = if (isVoiceSearchAvailable) voiceFocusRequester else null,
-                    searchFocusRequester = searchFocusRequester,
-                    onSearchFieldFocusChanged = { focused -> isSearchFieldFocused = focused },
-                    onQueryChanged = handleQueryChanged,
-                    onSubmit = {
-                        submitCurrentQuery(uiState.query.trim())
-                    },
-                    showVoiceSearch = isVoiceSearchAvailable,
-                    isVoiceListening = isVoiceListening,
-                    voiceRmsLevel = voiceRmsLevel,
-                    onVoiceSearch = launchVoiceSearch,
-                    onMoveToResults = {
-                        // D-pad down from the text field is the user's confirmation that the
-                        // live-search results are useful, even before a particular card opens.
-                        viewModel.onEvent(SearchEvent.RememberSearchFromTextInput)
-                        focusResults = true
-                    },
-                    onOpenDiscover = {
-                        // Arm the restore so coming back lands on this button rather than the
-                        // default entry focus.
-                        pendingDiscoverRestoreOnResume = true
-                        onOpenDiscover()
-                    },
-                    discoverFocusRequester = discoverButtonFocusRequester,
-                    showDiscoverButton = uiState.discoverLocation == DiscoverLocation.IN_SEARCH,
-                    keyboardController = keyboardController,
-                    clearHistoryFocusRequester = if (showRecentSearches) recentClearHistoryFocusRequester else null,
-                    isScreenActive = isScreenActive
-                )
+                Column(verticalArrangement = Arrangement.spacedBy(20.dp)) {
+                    ScreenHeader(
+                        title = stringResource(R.string.nav_search),
+
+                        modifier = Modifier.padding(horizontal = NuvioTheme.spacing.xxxl)
+                    )
+                    SearchInputField(
+                        modifier = Modifier.onFocusChanged { inputRowHasFocus = it.hasFocus },
+                        query = uiState.query,
+                        canMoveToResults = canMoveToResults,
+                        voiceFocusRequester = if (isVoiceSearchAvailable) voiceFocusRequester else null,
+                        searchFocusRequester = searchFocusRequester,
+                        onSearchFieldFocusChanged = { focused -> isSearchFieldFocused = focused },
+                        onQueryChanged = handleQueryChanged,
+                        onSubmit = {
+                            submitCurrentQuery(uiState.query.trim())
+                        },
+                        showVoiceSearch = isVoiceSearchAvailable,
+                        isVoiceListening = isVoiceListening,
+                        voiceRmsLevel = voiceRmsLevel,
+                        onVoiceSearch = launchVoiceSearch,
+                        onMoveToResults = {
+                            // D-pad down from the text field is the user's confirmation that the
+                            // live-search results are useful, even before a particular card opens.
+                            viewModel.onEvent(SearchEvent.RememberSearchFromTextInput)
+                            focusResults = true
+                        },
+                        onOpenDiscover = {
+                            // Arm the restore so coming back lands on this button rather than the
+                            // default entry focus.
+                            pendingDiscoverRestoreOnResume = true
+                            onOpenDiscover()
+                        },
+                        discoverFocusRequester = discoverButtonFocusRequester,
+                        showDiscoverButton = uiState.discoverLocation == DiscoverLocation.IN_SEARCH,
+                        keyboardController = keyboardController,
+                        clearHistoryFocusRequester = if (showRecentSearches) recentClearHistoryFocusRequester else null,
+                        isScreenActive = isScreenActive
+                    )
+                }
             }
 
             if (isDiscoverMode) {

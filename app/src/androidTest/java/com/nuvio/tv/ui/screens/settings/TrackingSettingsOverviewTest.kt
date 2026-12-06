@@ -1,5 +1,7 @@
 package com.nuvio.tv.ui.screens.settings
 
+import androidx.activity.compose.setContent
+import androidx.compose.runtime.Composable
 import androidx.compose.runtime.remember
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.input.key.Key
@@ -8,21 +10,24 @@ import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsFocused
 import androidx.compose.ui.test.assertIsNotEnabled
-import androidx.compose.ui.test.junit4.createComposeRule
+import androidx.compose.ui.test.junit4.createEmptyComposeRule
 import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performScrollToIndex
 import androidx.compose.ui.test.performKeyInput
 import androidx.compose.ui.test.pressKey
+import androidx.test.core.app.ActivityScenario
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
+import com.nuvio.tv.MainActivity
 import com.nuvio.tv.R
 import com.nuvio.tv.core.tracking.TrackingProviderId
 import com.nuvio.tv.data.local.WatchProgressSource
 import com.nuvio.tv.data.simkl.SimklConnectionMode
 import com.nuvio.tv.domain.model.LibrarySourceMode
 import com.nuvio.tv.ui.theme.NuvioTheme
+import org.junit.After
 import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
@@ -31,7 +36,17 @@ import org.junit.runner.RunWith
 @RunWith(AndroidJUnit4::class)
 class TrackingSettingsOverviewTest {
     @get:Rule
-    val composeRule = createComposeRule()
+    val composeRule = createEmptyComposeRule()
+
+    private var scenario: ActivityScenario<MainActivity>? = null
+
+    @After fun closeActivity() { scenario?.close() }
+
+    private fun setContent(content: @Composable () -> Unit) {
+        scenario = ActivityScenario.launch(MainActivity::class.java).also { owner ->
+            owner.onActivity { activity -> activity.setContent(content = content) }
+        }
+    }
 
     private val context
         get() = InstrumentationRegistry.getInstrumentation().targetContext
@@ -165,7 +180,7 @@ class TrackingSettingsOverviewTest {
     @Test
     fun remoteFocusMovesFromTraktThroughSimklToMdbList() {
         lateinit var traktFocusRequester: FocusRequester
-        composeRule.setContent {
+        setContent {
             NuvioTheme {
                 traktFocusRequester = remember { FocusRequester() }
                 TrackingSettingsOverview(
@@ -204,8 +219,8 @@ class TrackingSettingsOverviewTest {
     }
 
     @Test
-    fun disconnectedDeviceAuthorizationShowsRetryAction() {
-        composeRule.setContent {
+    fun disconnectedDeviceAuthorizationShowsGetCodeAction() {
+        setContent {
             NuvioTheme {
                 TraktAccountDialog(
                     state = TraktUiState(),
@@ -217,12 +232,28 @@ class TrackingSettingsOverviewTest {
             }
         }
 
-        composeRule.onNodeWithText(context.getString(R.string.action_retry)).assertExists()
+        composeRule.onNodeWithText(context.getString(R.string.settings_get_sign_in_code)).assertIsEnabled()
+    }
+
+    @Test
+    fun failedDeviceAuthorizationShowsRetryAction() {
+        setContent {
+            NuvioTheme {
+                TraktAccountDialog(
+                    state = TraktUiState(errorMessage = "Sign-in request failed"),
+                    onStartConnection = {},
+                    onRetryPolling = {},
+                    onDisconnect = {},
+                    onDismiss = {}
+                )
+            }
+        }
+        composeRule.onNodeWithText(context.getString(R.string.action_retry)).assertIsEnabled()
     }
 
     @Test
     fun awaitingDeviceAuthorizationShowsCodeAndCancelAction() {
-        composeRule.setContent {
+        setContent {
             NuvioTheme {
                 TraktAccountDialog(
                     state = TraktUiState(
@@ -249,7 +280,7 @@ class TrackingSettingsOverviewTest {
         mdbListState: MdbListTrackerUiState = MdbListTrackerUiState(),
         trackingState: TrackingSettingsUiState = TrackingSettingsUiState(isReady = true)
     ) {
-        composeRule.setContent {
+        setContent {
             NuvioTheme {
                 TrackingSettingsOverview(
                     traktState = traktState,

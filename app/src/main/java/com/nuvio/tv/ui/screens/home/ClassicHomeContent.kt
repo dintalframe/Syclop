@@ -36,6 +36,7 @@ import androidx.compose.runtime.withFrameNanos
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.draw.drawWithContent
@@ -599,7 +600,7 @@ fun ClassicHomeContent(
                 },
             ),
         contentPadding = PaddingValues(top = if (heroVisible) NuvioTheme.spacing.none else NuvioTheme.spacing.xl, bottom = NuvioTheme.spacing.xl),
-        verticalArrangement = Arrangement.spacedBy(NuvioTheme.spacing.xxl)
+        verticalArrangement = Arrangement.spacedBy(NuvioTheme.spacing.xl)
     ) {
         if (heroVisible) {
             item(key = "hero_carousel", contentType = "hero") {
@@ -855,6 +856,8 @@ fun ClassicHomeContent(
 
                     CatalogRowSection(
                         catalogRow = catalogRow,
+                        modifier = Modifier.background(NuvioTheme.colors.BackgroundElevated.copy(alpha = 0.46f),
+                            RoundedCornerShape(NuvioTheme.radii.xl)).padding(vertical = NuvioTheme.spacing.lg),
                         posterCardStyle = classicCatalogPosterCardStyle,
                         showPosterLabels = uiState.posterLabelsEnabled || isWatchedHistory,
                         showImdbRatings = uiState.homeImdbRatingsVisibility.showRatings,
@@ -921,6 +924,8 @@ fun ClassicHomeContent(
 
                     CollectionRowSection(
                         collection = homeRow.collection,
+                        modifier = Modifier.background(NuvioTheme.colors.BackgroundElevated.copy(alpha = 0.46f),
+                            RoundedCornerShape(NuvioTheme.radii.xl)).padding(vertical = NuvioTheme.spacing.lg),
                         onFolderClick = onNavigateToFolderDetail,
                         listState = listState,
                         posterCardStyle = classicSecondaryPosterCardStyle,

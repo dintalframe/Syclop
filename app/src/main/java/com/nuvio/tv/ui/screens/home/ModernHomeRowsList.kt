@@ -149,6 +149,9 @@ internal fun ModernHomeRowsList(
     onFocusedHeroMediaNonceChange: (Int) -> Unit,
     onExpansionInteractionNonceChange: (Int) -> Unit,
     blockLeftOnFirstExpandedItem: Boolean = false,
+    rowHorizontalPadding: Dp = 52.dp,
+    scrollToPendingRow: Boolean = false,
+    onLeftBoundary: (() -> Unit)? = null,
     contentFocusEnabled: Boolean = true,
     catalogFooter: (@Composable () -> Unit)? = null,
     modifier: Modifier = Modifier
@@ -253,6 +256,13 @@ internal fun ModernHomeRowsList(
         }
     }
 
+    LaunchedEffect(pendingRowFocusNonce.value, carouselRows, scrollToPendingRow) {
+        if (scrollToPendingRow) {
+            val index = carouselRows.list.indexOfFirst { it.key == pendingRowFocusKey.value }
+            if (index >= 0) verticalRowListState.scrollToItem(index)
+        }
+    }
+
     val focusRestorerRequester = remember(activeRowKey) {
         {
             activeRowKey.value?.let { rowFocusRequesters[it] } ?: FocusRequester.Default
@@ -326,6 +336,12 @@ internal fun ModernHomeRowsList(
                     ) return@onPreviewKeyEvent true
                     val blockKey = if (layoutDirection == LayoutDirection.Rtl)
                         Key.DirectionRight else Key.DirectionLeft
+                    if (event.type == KeyEventType.KeyDown && event.key == blockKey &&
+                        activeItemIndex.value == 0 && onLeftBoundary != null
+                    ) {
+                        onLeftBoundary()
+                        return@onPreviewKeyEvent true
+                    }
                     if (blockLeftOnFirstExpandedItem &&
                         event.type == KeyEventType.KeyDown &&
                         event.key == blockKey &&
@@ -446,7 +462,8 @@ internal fun ModernHomeRowsList(
                     isActiveRow = isActiveRowLambda,
                     contentFocusEnabled = contentFocusEnabled,
                     rowFocusRequester = rowFocusRequesters.getOrPut(row.key) { /* The remembered map preserves identity. */ @Suppress("RememberInComposition") FocusRequester() },
-                    rowTitleBottom = 14.dp, // rowTitleBottom
+                    rowTitleBottom = 14.dp,
+                    rowHorizontalPadding = rowHorizontalPadding,
                     defaultBringIntoViewSpec = defaultBringIntoViewSpec,
                     focusStateCatalogRowScrollIndex = focusState.catalogRowScrollStates[row.key] ?: 0,
                     focusStateCatalogRowScrollAnchor = focusState.catalogRowScrollAnchors[row.key],

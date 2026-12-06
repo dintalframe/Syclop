@@ -2,6 +2,8 @@ package com.nuvio.tv.ui.screens.home
 
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -65,8 +67,10 @@ internal fun CompactGridHomeSummary(
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .background(colors.BackgroundElevated)
-            .padding(horizontal = NuvioTheme.spacing.xxxl, vertical = NuvioTheme.spacing.sm),
+            .padding(horizontal = NuvioTheme.spacing.xl, vertical = NuvioTheme.spacing.sm)
+            .background(colors.BackgroundElevated, RoundedCornerShape(NuvioTheme.radii.xl))
+            .border(1.dp, colors.BorderMuted, RoundedCornerShape(NuvioTheme.radii.xl))
+            .padding(horizontal = NuvioTheme.spacing.xl, vertical = NuvioTheme.spacing.md),
         horizontalArrangement = Arrangement.spacedBy(NuvioTheme.spacing.md),
         verticalAlignment = Alignment.CenterVertically
     ) {

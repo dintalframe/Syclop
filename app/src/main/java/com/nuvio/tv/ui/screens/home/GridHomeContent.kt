@@ -330,7 +330,7 @@ fun GridHomeContent(
     BoxWithConstraints(modifier = Modifier.fillMaxSize().background(NuvioTheme.colors.Background)) {
         val gridWidth = maxWidth
         val startPadding = NuvioTheme.spacing.xxxl
-        val endPadding = NuvioTheme.spacing.xl
+        val endPadding = startPadding
         val spacing = NuvioTheme.spacing.md
         val globalLandscape = LocalLandscapePosterMode.current
         val gridColumnMinSize = posterCardStyle.width
@@ -902,7 +902,7 @@ private fun SectionDivider(
     ) {
         Text(
             text = catalogName,
-            style = (if (compact) MaterialTheme.typography.titleLarge else MaterialTheme.typography.headlineMedium).copy(
+            style = (if (compact) MaterialTheme.typography.titleMedium else MaterialTheme.typography.titleLarge).copy(
                 textDirection = catalogName.contentTextDirection()
             ),
             color = NuvioTheme.colors.TextPrimary

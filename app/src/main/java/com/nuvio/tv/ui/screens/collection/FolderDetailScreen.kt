@@ -1,5 +1,7 @@
 package com.nuvio.tv.ui.screens.collection
 
+import com.nuvio.tv.ui.components.ScreenHeader
+import com.nuvio.tv.ui.components.browseBackground
 import com.nuvio.tv.ui.theme.NuvioTheme
 
 import androidx.activity.compose.BackHandler
@@ -167,6 +169,7 @@ fun FolderDetailScreen(
         Column(
             modifier = Modifier
                 .fillMaxSize()
+                .browseBackground()
                 .padding(top = NuvioTheme.spacing.xl)
         ) {
             when (uiState.viewMode) {
@@ -254,15 +257,9 @@ private fun FolderHeader(folder: com.nuvio.tv.domain.model.CollectionFolder) {
                 style = MaterialTheme.typography.headlineLarge
             )
         }
-        Text(
-            text = folder.title,
-            style = MaterialTheme.typography.headlineMedium.copy(
-                textDirection = folder.title.contentTextDirection()
-            ),
-            color = NuvioTheme.colors.TextPrimary,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis
-        )
+        ScreenHeader(title = folder.title,
+
+            modifier = Modifier.weight(1f))
     }
 }
 

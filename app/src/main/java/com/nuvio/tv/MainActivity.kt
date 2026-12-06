@@ -2372,18 +2372,15 @@ private fun CollapsedSidebarPill(
     modifier: Modifier = Modifier,
     onExpand: () -> Unit
 ) {
-    val pillShape = RoundedCornerShape(NuvioRadii.tokens.full)
+    val pillShape = RoundedCornerShape(12.dp)
     val colors = NuvioTheme.colors
     val bgElevated = colors.BackgroundElevated
     val bgCard = colors.BackgroundCard
     val borderBase = colors.Border
     val mediaColors = colors.media
-    val pillBackgroundBrush = remember(blurEnabled) {
-        val alpha = if (blurEnabled) 0.65f else 0.96f
-        Brush.verticalGradient(listOf(
-            Color(0xFF1C1C1E).copy(alpha = alpha),
-            Color(0xFF1C1C1E).copy(alpha = alpha)
-        ))
+    val pillBackgroundBrush = remember(blurEnabled, bgElevated, bgCard) {
+        val alpha = if (blurEnabled) 0.82f else 0.98f
+        Brush.verticalGradient(listOf(bgCard.copy(alpha = alpha), bgElevated.copy(alpha = alpha)))
     }
 
     Row(
@@ -2412,6 +2409,7 @@ private fun CollapsedSidebarPill(
                     }
                 )
                 .background(brush = pillBackgroundBrush, shape = pillShape)
+                .border(NuvioTheme.spacing.hairline, NuvioTheme.colors.TextSecondary.copy(alpha = 0.22f), pillShape)
         ) {
             Row(
                 modifier = Modifier

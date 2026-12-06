@@ -3,6 +3,8 @@
 package com.nuvio.tv.ui.screens.account
 
 import com.nuvio.tv.ui.theme.NuvioPrimitives
+import com.nuvio.tv.ui.components.ScreenHeader
+import com.nuvio.tv.ui.components.browseBackground
 import com.nuvio.tv.ui.theme.NuvioTheme
 
 import androidx.activity.compose.BackHandler
@@ -82,17 +84,13 @@ fun AccountScreen(
     LazyColumn(
         modifier = Modifier
             .fillMaxSize()
+            .browseBackground()
             .padding(horizontal = NuvioTheme.spacing.xxxl),
         contentPadding = PaddingValues(vertical = NuvioTheme.spacing.xxl),
         verticalArrangement = Arrangement.spacedBy(NuvioTheme.spacing.lg)
     ) {
         item {
-            Text(
-                text = stringResource(R.string.account_title),
-                style = MaterialTheme.typography.headlineMedium,
-                color = NuvioTheme.colors.TextPrimary,
-                fontWeight = FontWeight.SemiBold
-            )
+            ScreenHeader(title = stringResource(R.string.account_title))
             Spacer(modifier = Modifier.height(NuvioTheme.spacing.sm))
         }
 

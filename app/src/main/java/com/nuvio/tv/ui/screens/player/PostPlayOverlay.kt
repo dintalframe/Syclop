@@ -108,8 +108,8 @@ fun PostPlayOverlay(
             onClick = onCardClick,
             shape = CardDefaults.shape(shape = RoundedCornerShape(14.dp)),
             colors = CardDefaults.colors(
-                containerColor = Color(0xE3191919),
-                focusedContainerColor = Color(0xE3191919),
+                containerColor = NuvioTheme.colors.BackgroundElevated.copy(alpha = 0.96f),
+                focusedContainerColor = NuvioTheme.colors.BackgroundElevated.copy(alpha = 0.96f),
             ),
             border = CardDefaults.border(
                 border = Border(
@@ -190,14 +190,14 @@ private fun AutoPlayBody(
             Text(
                 text = stringResource(R.string.next_episode_label),
                 color = Color.White.copy(alpha = 0.8f),
-                fontSize = 11.sp,
+                fontSize = 13.sp,
                 fontWeight = FontWeight.Medium,
             )
             Spacer(modifier = Modifier.height(NuvioTheme.spacing.xxs))
             Text(
                 text = nextEpisodeDisplayLabel(nextEpisode),
                 color = Color.White,
-                fontSize = 14.sp,
+                fontSize = 16.sp,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
                 fontWeight = FontWeight.SemiBold,
@@ -440,7 +440,7 @@ private fun NextEpisodeStatusLine(text: String, modifier: Modifier = Modifier) {
 }
 
 @Composable
-private fun nextEpisodeDisplayLabel(nextEpisode: NextEpisodeInfo): String {
+internal fun nextEpisodeDisplayLabel(nextEpisode: NextEpisodeInfo): String {
     if (nextEpisode.isOtherType) return nextEpisode.title
     val context = LocalContext.current
     val code = if (nextEpisode.season == null) {

@@ -477,7 +477,7 @@ fun StreamScreen(
                     genres = uiState.genres,
                     year = uiState.year,
                     modifier = Modifier
-                        .weight(0.4f)
+                        .weight(0.34f)
                         .fillMaxHeight()
                 )
 
@@ -550,7 +550,7 @@ fun StreamScreen(
                     onExpandStreams = { viewModel.expandFilteredStreamsIfNeeded() },
                     hazeState = streamHazeState,
                     modifier = Modifier
-                        .weight(0.6f)
+                        .weight(0.66f)
                         .fillMaxHeight()
                 )
             }
@@ -708,8 +708,8 @@ private fun LeftContentSection(
     ) {
         Column(
             verticalArrangement = Arrangement.Center,
-            horizontalAlignment = Alignment.CenterHorizontally,
-            modifier = Modifier.fillMaxWidth(0.8f)
+            horizontalAlignment = Alignment.Start,
+            modifier = Modifier.fillMaxWidth()
         ) {
             if (logoModel != null && !logoLoadFailed) {
                 AsyncImage(
@@ -718,9 +718,9 @@ private fun LeftContentSection(
                     onError = { logoLoadFailed = true },
                     modifier = Modifier
                         .fillMaxWidth()
-                        .height(120.dp),
+                        .height(96.dp),
                     contentScale = ContentScale.Fit,
-                    alignment = Alignment.Center
+                    alignment = Alignment.CenterStart
                 )
             } else {
                 Text(
@@ -729,7 +729,7 @@ private fun LeftContentSection(
                     color = NuvioTheme.colors.TextPrimary,
                     maxLines = 3,
                     overflow = TextOverflow.Ellipsis,
-                    textAlign = TextAlign.Center
+                    textAlign = TextAlign.Start
                 )
             }
 
@@ -741,7 +741,7 @@ private fun LeftContentSection(
                     text = stringResource(R.string.stream_episode_label, season, episode),
                     style = MaterialTheme.typography.titleLarge,
                     color = NuvioTheme.extendedColors.textSecondary,
-                    textAlign = TextAlign.Center
+                    textAlign = TextAlign.Start
                 )
                 if (episodeName != null) {
                     Spacer(modifier = Modifier.height(NuvioTheme.spacing.xs))
@@ -751,7 +751,7 @@ private fun LeftContentSection(
                         color = NuvioTheme.colors.TextPrimary,
                         maxLines = 2,
                         overflow = TextOverflow.Ellipsis,
-                        textAlign = TextAlign.Center
+                        textAlign = TextAlign.Start
                     )
                 }
                 if (runtime != null) {
@@ -767,7 +767,7 @@ private fun LeftContentSection(
                         text = runtimeText,
                         style = MaterialTheme.typography.bodyMedium,
                         color = NuvioTheme.extendedColors.textSecondary,
-                        textAlign = TextAlign.Center
+                        textAlign = TextAlign.Start
                     )
                 }
             } else {
@@ -778,7 +778,7 @@ private fun LeftContentSection(
                         text = infoText,
                         style = MaterialTheme.typography.bodyLarge,
                         color = NuvioTheme.extendedColors.textSecondary,
-                        textAlign = TextAlign.Center
+                        textAlign = TextAlign.Start
                     )
                 }
             }
@@ -906,8 +906,10 @@ internal fun RightStreamSection(
     }
     val showFilterRecovery = !isLoading && !isWaitingForSources && sourceListError == null &&
         sourceResolutionFailure == null && sharedStream == null && streams.isEmpty() && hiddenByPreferencesCount > 0
-    LaunchedEffect(showFilterRecovery, userMovedFromFirstResult, shouldRestoreFocusedStream) {
-        if (showFilterRecovery && (!userMovedFromFirstResult || shouldRestoreFocusedStream)) {
+    val showTerminalRecovery = !isLoading && !isWaitingForSources &&
+        sourceResolutionFailure == null && sharedStream == null && streams.isEmpty()
+    LaunchedEffect(showTerminalRecovery, showFilterRecovery, sourceListError, userMovedFromFirstResult, shouldRestoreFocusedStream) {
+        if (showTerminalRecovery && (!userMovedFromFirstResult || shouldRestoreFocusedStream)) {
             repeat(12) {
                 withFrameNanos { }
                 if (runCatching { reviewFiltersFocusRequester.requestFocus() }.getOrDefault(false)) {
@@ -981,7 +983,7 @@ internal fun RightStreamSection(
             Column(
                 modifier = Modifier
                     .fillMaxSize()
-                    .clip(RoundedCornerShape(NuvioTheme.radii.xl))
+                    .clip(RoundedCornerShape(NuvioTheme.radii.md))
                     .then(
                         if (hazeState != null) {
                             Modifier.hazeEffect(state = hazeState) {
@@ -997,11 +999,30 @@ internal fun RightStreamSection(
                         if (hazeState != null) {
                             Color(0xFF1C1C1E).copy(alpha = 0.65f)
                         } else {
-                            NuvioTheme.colors.BackgroundCard.copy(alpha = 0.5f)
+                            NuvioTheme.colors.BackgroundCard.copy(alpha = 0.92f)
                         }
                     )
                     .padding(NuvioTheme.spacing.lg)
             ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth().padding(bottom = NuvioTheme.spacing.md),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = stringResource(R.string.split_watch_choose_source),
+                        style = MaterialTheme.typography.headlineSmall,
+                        color = NuvioTheme.colors.TextPrimary
+                    )
+                    if (streams.isNotEmpty()) {
+                        Text(
+                            text = androidx.compose.ui.res.pluralStringResource(
+                                R.plurals.split_watch_source_count, streams.size, streams.size),
+                            style = MaterialTheme.typography.labelLarge,
+                            color = NuvioTheme.extendedColors.textSecondary
+                        )
+                    }
+                }
                 resumeText?.let { text ->
                     Box(
                         modifier = Modifier
@@ -1073,8 +1094,8 @@ internal fun RightStreamSection(
                     },
                     modifier = Modifier.padding(horizontal = NuvioTheme.spacing.sm, vertical = NuvioTheme.spacing.xs),
                     colors = androidx.tv.material3.ButtonDefaults.colors(
-                        containerColor = Color(0xFF245C9C), contentColor = Color.White,
-                        focusedContainerColor = Color.White, focusedContentColor = Color(0xFF153653))
+                        containerColor = Color.Transparent, contentColor = NuvioTheme.extendedColors.textSecondary,
+                        focusedContainerColor = NuvioTheme.colors.Secondary, focusedContentColor = NuvioTheme.colors.OnSecondary)
                 ) {
                     Text(stringResource(if (showSearchDetails) R.string.source_hide_search_details else R.string.source_search_details),
                         style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold))
@@ -1107,6 +1128,7 @@ internal fun RightStreamSection(
                         sharedStream == null && sourceListError != null -> {
                             ErrorState(
                                 message = sourceListError,
+                                focusRequester = reviewFiltersFocusRequester,
                                 onRetry = {
                                     focusJob?.cancel()
                                     requestedRecoveryStreamKey = null
@@ -1120,7 +1142,14 @@ internal fun RightStreamSection(
                             EmptyState(
                                 hiddenByPreferencesCount = hiddenByPreferencesCount,
                                 onReviewFilters = onReviewFilters.takeIf { sourceResolutionFailure == null },
-                                reviewFiltersFocusRequester = reviewFiltersFocusRequester
+                                reviewFiltersFocusRequester = reviewFiltersFocusRequester,
+                                onRetry = ({
+                                    focusJob?.cancel()
+                                    requestedRecoveryStreamKey = null
+                                    userMovedFromFirstResult = false
+                                    firstResultFocusAssigned = false
+                                    onRetry()
+                                }).takeIf { sourceResolutionFailure == null }
                             )
                         }
                         else -> {
@@ -1166,11 +1195,11 @@ internal fun RightStreamSection(
 @Composable
 private fun LoadingState() {
     Column(
-        modifier = Modifier.fillMaxSize().padding(NuvioTheme.spacing.xxl),
+        modifier = Modifier.fillMaxSize().padding(NuvioTheme.spacing.md),
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.Center
     ) {
-        SyclopBrandAnimation(SyclopBrandState.Loading)
+        SyclopBrandAnimation(SyclopBrandState.Loading, size = 64.dp)
         Spacer(modifier = Modifier.height(NuvioTheme.spacing.lg))
         Text(
             text = stringResource(R.string.stream_finding_source),
@@ -1185,16 +1214,17 @@ private fun LoadingState() {
 @Composable
 private fun ErrorState(
     message: String,
-    onRetry: () -> Unit
+    onRetry: () -> Unit,
+    focusRequester: FocusRequester
 ) {
     Column(
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.Center,
-        modifier = Modifier.padding(NuvioTheme.spacing.xxl)
+        modifier = Modifier.padding(NuvioTheme.spacing.md)
     ) {
-        SyclopBrandAnimation(SyclopBrandState.Error)
+        SyclopBrandAnimation(SyclopBrandState.Error, size = 56.dp)
 
-        Spacer(modifier = Modifier.height(NuvioTheme.spacing.lg))
+        Spacer(modifier = Modifier.height(NuvioTheme.spacing.md))
 
         Text(
             text = message,
@@ -1208,7 +1238,7 @@ private fun ErrorState(
         var isFocused by remember { mutableStateOf(false) }
         Card(
             onClick = onRetry,
-            modifier = Modifier.onFocusChanged { isFocused = it.isFocused },
+            modifier = Modifier.focusRequester(focusRequester).onFocusChanged { isFocused = it.isFocused },
             colors = CardDefaults.colors(
                 containerColor = NuvioTheme.colors.BackgroundCard,
                 focusedContainerColor = NuvioTheme.colors.Secondary
@@ -1236,12 +1266,13 @@ private fun ErrorState(
 private fun EmptyState(
     hiddenByPreferencesCount: Int = 0,
     onReviewFilters: (() -> Unit)? = null,
-    reviewFiltersFocusRequester: FocusRequester
+    reviewFiltersFocusRequester: FocusRequester,
+    onRetry: (() -> Unit)?
 ) {
     Column(
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.Center,
-        modifier = Modifier.padding(NuvioTheme.spacing.xxl)
+        modifier = Modifier.padding(NuvioTheme.spacing.md)
     ) {
         Text(
             text = stringResource(if (hiddenByPreferencesCount > 0) R.string.stream_hidden_by_filters else R.string.stream_no_streams),
@@ -1268,6 +1299,14 @@ private fun EmptyState(
                 modifier = Modifier.focusRequester(reviewFiltersFocusRequester)
             ) {
                 Text(stringResource(R.string.stream_review_filters))
+            }
+        } else if (onRetry != null) {
+            Spacer(modifier = Modifier.height(NuvioTheme.spacing.lg))
+            androidx.tv.material3.Button(
+                onClick = onRetry,
+                modifier = Modifier.focusRequester(reviewFiltersFocusRequester)
+            ) {
+                Text(stringResource(R.string.stream_retry))
             }
         }
     }
@@ -1619,7 +1658,13 @@ internal fun StreamCard(
                 )
             )
         } else {
-            CardDefaults.border(border = outlineBorder(outlined, cardShape))
+            CardDefaults.border(
+                border = outlineBorder(outlined, cardShape),
+                focusedBorder = Border(
+                    border = NuvioTheme.focusRing.border(NuvioTheme.spacing.xxs),
+                    shape = cardShape
+                )
+            )
         },
         scale = CardDefaults.scale(focusedScale = 1f)
     ) {
@@ -1807,7 +1852,7 @@ internal fun PlayerChoiceDialog(
     androidx.compose.ui.window.Dialog(onDismissRequest = onDismiss) {
         Box(
             modifier = Modifier
-                .clip(RoundedCornerShape(NuvioTheme.radii.xl))
+                .clip(RoundedCornerShape(NuvioTheme.radii.md))
                 .background(NuvioTheme.colors.BackgroundCard)
         ) {
             Column(

@@ -3,6 +3,8 @@
 package com.nuvio.tv.ui.screens.plugin
 
 import com.nuvio.tv.ui.theme.NuvioPrimitives
+import com.nuvio.tv.ui.components.ScreenHeader
+import com.nuvio.tv.ui.components.browseBackground
 import com.nuvio.tv.ui.theme.NuvioTheme
 
 import android.graphics.Bitmap
@@ -119,6 +121,7 @@ fun PluginScreen(
     Box(
         modifier = Modifier
             .fillMaxSize()
+            .browseBackground()
             .padding(horizontal = NuvioTheme.spacing.xxxl, vertical = NuvioTheme.spacing.xl)
     ) {
         PluginScreenContent(
@@ -137,8 +140,9 @@ fun PluginScreenContent(
     if (!com.nuvio.tv.core.plugin.RemoteExecutablePluginPolicy.ALLOW_REMOTE_EXECUTABLE_PLUGINS) {
         Column(modifier = Modifier.fillMaxWidth().padding(NuvioTheme.spacing.xl),
             verticalArrangement = Arrangement.spacedBy(NuvioTheme.spacing.md)) {
-            Text("Source providers")
-            Text(com.nuvio.tv.core.plugin.RemoteExecutablePluginPolicy.MESSAGE)
+            if (showHeader) ScreenHeader(title = stringResource(R.string.split_providers_title))
+            Text(com.nuvio.tv.core.plugin.RemoteExecutablePluginPolicy.MESSAGE,
+                style = NuvioTheme.textStyles.body, color = NuvioTheme.colors.TextSecondary)
         }
         return
     }
@@ -169,6 +173,11 @@ fun PluginScreenContent(
             verticalArrangement = Arrangement.spacedBy(NuvioTheme.spacing.lg),
             modifier = Modifier.fillMaxSize()
         ) {
+            if (showHeader) {
+                item("plugin-header") {
+                    ScreenHeader(title = stringResource(R.string.plugin_title))
+                }
+            }
             if (viewModel.isReadOnly) {
                 item {
                     androidx.compose.material3.Card(

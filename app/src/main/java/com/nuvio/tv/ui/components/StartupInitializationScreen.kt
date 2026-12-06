@@ -43,6 +43,7 @@ import androidx.compose.ui.unit.dp
 import androidx.tv.material3.Button
 import androidx.tv.material3.MaterialTheme
 import androidx.tv.material3.Text
+import com.nuvio.tv.ui.theme.NuvioTheme
 import com.nuvio.tv.R
 import com.nuvio.tv.core.initialization.InitializationFailure
 import com.nuvio.tv.core.initialization.InitializationPhase
@@ -74,7 +75,7 @@ fun StartupInitializationScreen(state: StartupInitializationState, onRetry: () -
     LaunchedEffect(canRetry) { withFrameNanos { }; continueFocus.requestFocus() }
     // Stay in the Activity's existing window: a brief account check need not create and
     // immediately tear down another ViewRoot while accessibility is inspecting startup.
-    Column(modifier.fillMaxSize().background(Color.Black)
+    Column(modifier.fillMaxSize().browseBackground()
         .focusProperties { onExit = { cancelFocusChange() } }.focusGroup()
         .pointerInput(Unit) { detectTapGestures(onTap = {}) }
         .padding(horizontal = 56.dp, vertical = 16.dp),
@@ -84,11 +85,11 @@ fun StartupInitializationScreen(state: StartupInitializationState, onRetry: () -
         Text(stringResource(title), modifier = Modifier.semantics {
             heading()
             if (canRetry) liveRegion = LiveRegionMode.Polite
-        }, textAlign = TextAlign.Center, style = MaterialTheme.typography.headlineSmall, color = Color.White)
+        }, textAlign = TextAlign.Center, style = NuvioTheme.textStyles.sectionTitle, color = NuvioTheme.colors.TextPrimary)
         Spacer(Modifier.height(8.dp))
         Text(stringResource(description),
             modifier = Modifier.widthIn(max = 700.dp), textAlign = TextAlign.Center,
-            style = MaterialTheme.typography.bodyMedium, color = Color(0xFFBBBBBB))
+            style = MaterialTheme.typography.bodyMedium, color = NuvioTheme.colors.TextSecondary)
         Spacer(Modifier.height(12.dp))
         state.stages.forEach { stage ->
             val detail = when (stage.status) {
@@ -120,7 +121,7 @@ fun StartupInitializationScreen(state: StartupInitializationState, onRetry: () -
                     if (stage.status == InitializationStageStatus.READING) liveRegion = LiveRegionMode.Polite
                 },
                 textAlign = TextAlign.Center, style = MaterialTheme.typography.bodyMedium,
-                color = if (stage.status == InitializationStageStatus.FAILED) Color(0xFFFFCCCC) else Color.White)
+                color = if (stage.status == InitializationStageStatus.FAILED) NuvioTheme.colors.Error else NuvioTheme.colors.TextPrimary)
         }
         Spacer(Modifier.height(16.dp))
         Row(horizontalArrangement = Arrangement.spacedBy(16.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -135,7 +136,7 @@ fun StartupInitializationScreen(state: StartupInitializationState, onRetry: () -
         }
         Spacer(Modifier.height(8.dp))
         Text(stringResource(R.string.startup_accounts_continue_hint),
-            textAlign = TextAlign.Center, style = MaterialTheme.typography.bodySmall, color = Color.Gray)
+            textAlign = TextAlign.Center, style = MaterialTheme.typography.bodySmall, color = NuvioTheme.colors.TextSecondary)
     }
 }
 

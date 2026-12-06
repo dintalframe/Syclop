@@ -94,6 +94,32 @@ class PlaybackStartActionsTvTest {
         }
     }
 
+    @Test
+    fun manualSourcesAreAVisibleRemoteActionWithoutStartingPlayback() {
+        val meta = fixtureMeta(series = true)
+        var sources = 0
+        var playback = 0
+        setContent {
+            hero(meta, resume(meta), onResume = { playback++ }, onSources = { sources++ })
+        }
+        compose.onNodeWithText("Sources").assertIsDisplayed()
+            .performSemanticsAction(SemanticsActions.RequestFocus) { it() }
+        compose.onNodeWithText("Sources").assertIsFocused()
+        press(KeyEvent.KEYCODE_DPAD_CENTER)
+        compose.runOnIdle {
+            assertEquals(1, sources)
+            assertEquals(0, playback)
+        }
+    }
+
+    @Test
+    fun episodeTitleIsVisibleAlongsideTheResumeAction() {
+        val meta = fixtureMeta(series = true)
+        setContent { hero(meta, resume(meta)) }
+        compose.onNodeWithText("Episode 2", substring = true).assertIsDisplayed()
+        compose.onNodeWithText("Resume S1 E2").assertIsDisplayed()
+    }
+
     private fun verifyResumeActions(series: Boolean, snapshot: String) {
         val meta = fixtureMeta(series)
         val progress = resume(meta)
@@ -128,7 +154,8 @@ class PlaybackStartActionsTvTest {
         isPlayEnabled: Boolean = true,
         onResume: () -> Unit = {},
         onBeginning: () -> Unit = {},
-        onSetup: (() -> Unit)? = null
+        onSetup: (() -> Unit)? = null,
+        onSources: (() -> Unit)? = null
     ) {
         HeroContentSection(
             meta = meta,
@@ -137,6 +164,7 @@ class PlaybackStartActionsTvTest {
             onPlayClick = onResume,
             isPlayEnabled = isPlayEnabled,
             onSetupPlayback = onSetup,
+            onSourcesClick = onSources,
             onStartFromBeginning = onBeginning,
             isInLibrary = false,
             onToggleLibrary = {},

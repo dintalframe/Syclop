@@ -93,6 +93,29 @@ class PlaybackActionButtonsTvTest {
     }
 
     @Test
+    fun nextActionIdentifiesTheEpisodeBeforeRemoteSelect() {
+        setActions(PlayerUiState(nextEpisode = next))
+        compose.onNodeWithText("Episode 2", substring = true).assertIsDisplayed()
+        compose.onNodeWithText(nextLabel).assertIsDisplayed()
+    }
+
+    @Test
+    fun coreSourceLabelIsVisibleBeforeItReceivesFocus() {
+        val sources = instrumentation.targetContext.getString(R.string.cd_sources)
+        var requests = 0
+        setContent {
+            val focusedLabel = remember { mutableStateOf<State<String>?>(null) }
+            ControlButton(icon = Icons.Default.MoreHoriz, contentDescription = sources,
+                label = sources, focusedLabel = focusedLabel, onClick = { requests++ })
+        }
+        compose.onNodeWithText(sources).assertIsDisplayed()
+        compose.onNodeWithContentDescription(sources)
+            .performSemanticsAction(SemanticsActions.RequestFocus) { it() }
+        press(KeyEvent.KEYCODE_DPAD_CENTER)
+        compose.runOnIdle { assertEquals(1, requests) }
+    }
+
+    @Test
     fun iconCaptionFollowsRemoteFocusAndUpdatesWhenPlaybackToggles() {
         val context = instrumentation.targetContext
         val play = context.getString(R.string.cd_play)
@@ -141,6 +164,7 @@ class PlaybackActionButtonsTvTest {
             PlaybackActionButtons(
                 showStartFromBeginning = true,
                 showNextEpisode = state.canManuallyPlayNextEpisode(),
+                nextEpisodeDescription = state.nextEpisode?.let { nextEpisodeDisplayLabel(it) },
                 onStartFromBeginning = onBeginning,
                 onNextEpisode = onNext
             )

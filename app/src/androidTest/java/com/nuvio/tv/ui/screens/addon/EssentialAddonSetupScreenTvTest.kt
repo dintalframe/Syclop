@@ -5,6 +5,9 @@ import android.os.Build
 import android.os.SystemClock
 import android.graphics.Bitmap
 import androidx.activity.compose.setContent
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.unit.Density
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.requiredSize
 import androidx.compose.ui.Modifier
@@ -14,9 +17,7 @@ import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsFocused
 import androidx.compose.ui.test.hasSetTextAction
 import androidx.compose.ui.test.junit4.createEmptyComposeRule
-import androidx.compose.ui.test.onAllNodesWithContentDescription
 import androidx.compose.ui.test.onAllNodesWithText
-import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
@@ -57,7 +58,6 @@ class EssentialAddonSetupScreenTvTest {
     fun skipContinuesFromSetup() {
         val skipCalls = AtomicInteger(0)
         withSetup(onSkip = { skipCalls.incrementAndGet() }) {
-            press(KeyEvent.KEYCODE_DPAD_DOWN)
             compose.onNodeWithText(label(R.string.essential_addon_enter_link_on_tv)).assertIsFocused()
             press(KeyEvent.KEYCODE_DPAD_DOWN)
             compose.onNodeWithText(label(R.string.essential_addon_continue_for_now)).assertIsFocused()
@@ -70,7 +70,6 @@ class EssentialAddonSetupScreenTvTest {
     @Test
     fun keyboardBackKeepsManualEntryUntilTheNextBack() {
         withSetup { scenario ->
-            press(KeyEvent.KEYCODE_DPAD_DOWN)
             compose.onNodeWithText(label(R.string.essential_addon_enter_link_on_tv)).assertIsFocused()
             press(KeyEvent.KEYCODE_DPAD_CENTER)
             val editor = compose.onNode(hasSetTextAction())
@@ -89,23 +88,39 @@ class EssentialAddonSetupScreenTvTest {
     }
 
     @Test
-    fun phoneQrBackRestoresPhoneAction() {
-        withSetup {
-            val qrDescription = label(R.string.cd_qr_code)
+    fun manualEntryBackButtonRestoresTvAction() {
+        withSetup { scenario ->
             press(KeyEvent.KEYCODE_DPAD_CENTER)
-            compose.waitUntil(timeoutMillis = 5_000) {
-                hasQr(qrDescription) ||
-                    hasText(R.string.error_network_required) ||
-                    hasText(R.string.error_server_ports_unavailable)
-            }
-            assumeFalse("QR requires a non-loopback IPv4 address on the bench.", hasText(R.string.error_network_required))
-            assumeFalse("The setup server could not open a LAN listener.", hasText(R.string.error_server_ports_unavailable))
-            compose.onNodeWithContentDescription(qrDescription).assertIsDisplayed()
-            compose.onNodeWithText(label(R.string.addon_qr_close)).assertIsFocused()
+            compose.onNode(hasSetTextAction()).assertIsFocused()
+            compose.waitUntil(timeoutMillis = 5_000) { isImeVisible(scenario) }
+            pressSystemBack()
+            compose.waitUntil(timeoutMillis = 5_000) { !isImeVisible(scenario) }
+            press(KeyEvent.KEYCODE_DPAD_DOWN)
+            compose.onNodeWithText(label(R.string.addon_install_btn)).assertIsFocused()
+            press(KeyEvent.KEYCODE_DPAD_DOWN)
+            compose.onNodeWithText(label(R.string.action_back)).assertIsFocused()
+            press(KeyEvent.KEYCODE_DPAD_CENTER)
+            compose.onNodeWithText(label(R.string.essential_addon_enter_link_on_tv)).assertIsFocused()
+            compose.onNodeWithText(label(R.string.essential_addon_link_title)).assertDoesNotExist()
+        }
+    }
 
+    @Test
+    fun setupActionsRemainReachableWithLargerText() {
+        val continues = AtomicInteger()
+        withSetup(onSkip = { continues.incrementAndGet() }, fontScale = 1.3f) {
+            press(KeyEvent.KEYCODE_DPAD_DOWN)
+            compose.onNodeWithText(label(R.string.essential_addon_continue_for_now)).assertIsDisplayed().assertIsFocused()
+            press(KeyEvent.KEYCODE_DPAD_DOWN)
+            compose.onNodeWithText(label(R.string.first_watch_connect)).assertIsDisplayed().assertIsFocused()
+            press(KeyEvent.KEYCODE_DPAD_CENTER)
+            compose.onNodeWithText(label(R.string.action_back)).assertIsDisplayed().assertIsFocused()
             press(KeyEvent.KEYCODE_BACK)
-            compose.waitUntil(timeoutMillis = 5_000) { !hasQr(qrDescription) }
-            compose.onNodeWithText(label(R.string.essential_addon_show_qr)).assertIsFocused()
+            compose.onNodeWithText(label(R.string.first_watch_connect)).assertIsFocused()
+            press(KeyEvent.KEYCODE_DPAD_DOWN)
+            compose.onNodeWithText(label(R.string.first_watch_choose_title)).assertIsDisplayed().assertIsFocused()
+            press(KeyEvent.KEYCODE_DPAD_CENTER)
+            compose.waitUntil(timeoutMillis = 5_000) { continues.get() == 1 }
         }
     }
 
@@ -114,7 +129,6 @@ class EssentialAddonSetupScreenTvTest {
         val continueCalls = AtomicInteger()
         withSetup(onSkip = { continueCalls.incrementAndGet() }) {
             compose.onNodeWithText(label(R.string.first_watch_title)).assertIsDisplayed()
-            press(KeyEvent.KEYCODE_DPAD_DOWN)
             press(KeyEvent.KEYCODE_DPAD_DOWN)
             compose.onNodeWithText(label(R.string.essential_addon_continue_for_now)).assertIsFocused()
             press(KeyEvent.KEYCODE_DPAD_DOWN)
@@ -175,13 +189,11 @@ class EssentialAddonSetupScreenTvTest {
                 compose.waitForIdle()
                 compose.onNodeWithText("Owned demonstration selection", substring = true).assertIsDisplayed()
                 providers.forEach { id -> compose.onNodeWithText("${DebridProviders.displayName(id)}: Saved", substring = true).assertIsDisplayed() }
-                for (action in listOf(R.string.essential_addon_show_qr, R.string.essential_addon_enter_link_on_tv,
+                for (action in listOf(R.string.essential_addon_enter_link_on_tv,
                     R.string.essential_addon_continue_for_now, R.string.first_watch_connect,
                     R.string.first_watch_choose_title, R.string.first_watch_check_accounts)) {
                     compose.onNodeWithText(label(action)).assertIsDisplayed()
                 }
-                compose.onNodeWithText(label(R.string.essential_addon_show_qr)).assertIsFocused()
-                press(KeyEvent.KEYCODE_DPAD_DOWN)
                 compose.onNodeWithText(label(R.string.essential_addon_enter_link_on_tv)).assertIsFocused()
                 press(KeyEvent.KEYCODE_DPAD_DOWN)
                 compose.onNodeWithText(label(R.string.essential_addon_continue_for_now)).assertIsFocused()
@@ -212,15 +224,21 @@ class EssentialAddonSetupScreenTvTest {
 
     private fun withSetup(
         onSkip: () -> Unit = {},
+        fontScale: Float = 1f,
         test: (ActivityScenario<MainActivity>) -> Unit
     ) {
         ActivityScenario.launch(MainActivity::class.java).use { scenario ->
             scenario.onActivity { activity ->
                 activity.setContent {
-                    NuvioTheme { EssentialAddonSetupScreen(onSkip = onSkip) }
+                    NuvioTheme {
+                        val density = LocalDensity.current
+                        CompositionLocalProvider(LocalDensity provides Density(density.density, fontScale)) {
+                            EssentialAddonSetupScreen(onSkip = onSkip)
+                        }
+                    }
                 }
             }
-            compose.onNodeWithText(label(R.string.essential_addon_show_qr))
+            compose.onNodeWithText(label(R.string.essential_addon_enter_link_on_tv))
                 .assertIsDisplayed().assertIsFocused()
             test(scenario)
         }
@@ -238,9 +256,6 @@ class EssentialAddonSetupScreenTvTest {
     private fun label(id: Int) = instrumentation.targetContext.getString(id)
 
     private fun hasText(id: Int) = compose.onAllNodesWithText(label(id)).fetchSemanticsNodes().isNotEmpty()
-
-    private fun hasQr(description: String) =
-        compose.onAllNodesWithContentDescription(description).fetchSemanticsNodes().isNotEmpty()
 
     private fun pressSystemBack() {
         val downTime = SystemClock.uptimeMillis()
