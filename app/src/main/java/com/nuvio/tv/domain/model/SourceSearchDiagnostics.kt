@@ -39,6 +39,11 @@ data class SourceSearchDiagnostics(
             }
         }
 
+    val hasSearchFailure: Boolean
+        get() = hasProviderSearchIssue ||
+            counts.getOrDefault(SourceSearchReason.MISSING_MAPPING, 0) > 0 ||
+            counts.getOrDefault(SourceSearchReason.ANIME_METADATA_FAILED, 0) > 0
+
     fun summary(): String = buildString {
         append(completed).append('/').append(providers).append(" providers completed")
         counts.entries.filter { it.value > 0 }.forEach { (reason, count) ->

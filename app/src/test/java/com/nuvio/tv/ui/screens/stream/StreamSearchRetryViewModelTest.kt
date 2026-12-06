@@ -34,6 +34,7 @@ import com.nuvio.tv.domain.repository.WatchProgressRepository
 import io.mockk.every
 import io.mockk.mockk
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOf
@@ -95,6 +96,59 @@ class StreamSearchRetryViewModelTest {
             assertEquals(listOf(source), returning.vm.uiState.value.filteredStreams)
             assertEquals(1, searches)
         } finally { returning.close() }
+    }
+
+    @Test fun `reopening source selection searches again after a diagnostic only provider failure`() = runTest {
+        val cache = StreamSearchSessionCache(scope = backgroundScope, nowMs = { 0L })
+        var searches = 0
+        val source = source()
+        val repository = repository(cache) {
+            searches++
+            if (searches == 1) listOf(AddonStreams("Fixture", null, emptyList(),
+                SourceSearchDiagnostics(providers = 1, failed = 1, complete = true,
+                    counts = mapOf(SourceSearchReason.TIMEOUT to 1))))
+            else listOf(AddonStreams("Fixture", null, listOf(source)))
+        }
+        val first = Fixture(repository)
+        try {
+            runCurrent()
+            assertFalse(first.vm.uiState.value.isLoading)
+            assertTrue(first.vm.uiState.value.allStreams.isEmpty())
+            assertTrue(first.vm.uiState.value.addonStreams.single().searchDiagnostics!!.hasProviderSearchIssue)
+            assertEquals(1, searches)
+        } finally { first.close() }
+
+        val returning = Fixture(repository)
+        try {
+            runCurrent()
+            assertEquals(listOf(source), returning.vm.uiState.value.filteredStreams)
+            assertEquals(2, searches)
+        } finally { returning.close() }
+    }
+
+    @Test fun `terminal error remains visible after diagnostics only search progress`() = runTest {
+        val finishSearch = CompletableDeferred<Unit>()
+        val progress = AddonStreams("Fixture", null, emptyList(),
+            SourceSearchDiagnostics(providers = 2, completed = 1, complete = false))
+        val repository = mockk<StreamRepository>(relaxed = true) {
+            every { getStreamsFromAllAddons(any(), any(), any(), any(), any()) } returns flow {
+                emit(NetworkResult.Success(listOf(progress)))
+                finishSearch.await()
+                emit(NetworkResult.Error("Synthetic interrupted search"))
+            }
+        }
+        val fixture = Fixture(repository)
+        try {
+            runCurrent()
+            assertEquals(listOf(progress), fixture.vm.uiState.value.addonStreams)
+            finishSearch.complete(Unit)
+            runCurrent()
+
+            val state = fixture.vm.uiState.value
+            assertFalse(state.isLoading)
+            assertTrue(state.allStreams.isEmpty())
+            assertEquals("Synthetic interrupted search", state.error)
+        } finally { fixture.close() }
     }
 
     @Test fun `reviewed preferences restore sources for the same episode and selected addon without autoplay`() = runTest {

@@ -1,6 +1,7 @@
 package com.nuvio.tv.data.repository
 
 import android.content.Context
+import com.nuvio.tv.R
 import com.nuvio.tv.core.debrid.DebridProviders
 import com.nuvio.tv.core.debrid.DebridStreamPresentation
 import com.nuvio.tv.core.debrid.DebridStreamFormatter
@@ -65,6 +66,41 @@ import org.junit.Test
 import retrofit2.Response
 
 class StreamRepositoryPluginIsolationTest {
+    @Test
+    fun `clean Express no matches cannot hide another addons error or prevent recovery on reopen`() = runBlocking {
+        val expressAddon = compatibleAddon().copy(id = "empty-express", name = "Empty Express", displayName = "Empty Express")
+        val express = mockk<ExpressAddonAdapter>()
+        val expressSearches = AtomicInteger()
+        every { express.isExpress(any()) } answers { firstArg<Addon>().id == expressAddon.id }
+        every { express.searchProgressively(any(), any()) } returns flow {
+            expressSearches.incrementAndGet()
+            emit(ExpressSearchUpdate(emptyList(), ExpressSearchReport(1, 1, 0, 0, 0, 0, false, complete = true)))
+        }
+        val context = mockk<Context>(relaxed = true)
+        every { context.getString(R.string.error_stream_tried_issues, any(), any(), any(), any()) } answers {
+            secondArg<Array<Any>>().last().toString()
+        }
+        val h = newHarness(emptyList(), express, context = context)
+        every { h.addonRepository.getInstalledAddons() } returns flowOf(listOf(compatibleAddon(), expressAddon))
+        val regularSearches = AtomicInteger()
+        coEvery { h.api.getStreams(any()) } coAnswers {
+            if (regularSearches.incrementAndGet() == 1) throw IllegalStateException("Synthetic regular addon unavailable")
+            Response.success(StreamResponseDto(streams = listOf(
+                StreamDto(name = "Recovered regular source", url = "https://stream.example/recovered.m3u8"))))
+        }
+
+        val failed = h.repository.getStreamsFromAllAddons("movie", "tt1341338").toList().last()
+        assertEquals(NetworkResult.Error("Fast Addon: Synthetic regular addon unavailable"), failed)
+        assertNull(h.repository.getCachedStreamsFromAllAddons("movie", "tt1341338"))
+        assertEquals(1, regularSearches.get())
+        assertEquals(1, expressSearches.get())
+
+        val reopened = h.completedStreams()
+        assertEquals(listOf("Recovered regular source"), reopened.flatMap { it.streams }.map { it.name })
+        assertEquals(2, regularSearches.get())
+        assertEquals(2, expressSearches.get())
+    }
+
     @Test
     fun `late provider rows survive a collector leaving and rejoining with new display preferences`() = runBlocking {
         val express = mockk<ExpressAddonAdapter>()
@@ -819,7 +855,8 @@ class StreamRepositoryPluginIsolationTest {
     }
 
     private fun newHarness(enabledScrapers: List<ScraperInfo>, express: ExpressAddonAdapter? = null,
-        nativeAvailability: Boolean = false, realPresentation: Boolean = false): Harness {
+        nativeAvailability: Boolean = false, realPresentation: Boolean = false,
+        context: Context = mockk(relaxed = true)): Harness {
         val addon = compatibleAddon()
         val api = mockk<AddonApi>()
         coEvery { api.getStreams(any()) } returns Response.success(
@@ -880,7 +917,7 @@ class StreamRepositoryPluginIsolationTest {
 
         return Harness(
             repository = StreamRepositoryImpl(
-                context = mockk<Context>(relaxed = true),
+                context = context,
                 api = api,
                 addonRepository = addonRepository,
                 pluginManager = pluginManager,

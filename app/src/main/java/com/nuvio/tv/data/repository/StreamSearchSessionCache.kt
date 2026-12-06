@@ -125,13 +125,14 @@ internal class StreamSearchSessionCache(
             )
         )
         session.job = scope.launch(start = CoroutineStart.LAZY) {
+            var producerCancelled = false
             try {
                 producer().collect { result ->
-                    if (result is NetworkResult.Success && result.data.isNotEmpty()) {
+                    if (result is NetworkResult.Success && result.data.any { it.streams.isNotEmpty() }) {
                         session.lastSuccessfulResult = result
                     }
                     session.state.update { current ->
-                        Snapshot(
+                        if (current.isComplete) current else Snapshot(
                             result = result,
                             version = current.version + 1,
                             isComplete = false
@@ -139,43 +140,42 @@ internal class StreamSearchSessionCache(
                     }
                 }
             } catch (error: CancellationException) {
+                producerCancelled = true
                 throw error
             } catch (error: Throwable) {
                 session.state.update { current ->
-                    Snapshot(
+                    if (current.isComplete) current else Snapshot(
                         result = NetworkResult.Error(error.message ?: "Failed to fetch streams"),
                         version = current.version + 1,
                         isComplete = false
                     )
                 }
             } finally {
-                completeSession(key, session)
+                completeSession(key, session, producerCancelled || session.job.isCancelled)
             }
         }
         return session
     }
 
-    private suspend fun completeSession(key: StreamSearchRequestKey, session: Session) {
-        if (session.invalidated) return
-        session.state.update { current ->
-            val lastSuccess = session.lastSuccessfulResult
-            if (lastSuccess != null && current.result !is NetworkResult.Success) {
-                Snapshot(
-                    result = lastSuccess,
-                    version = current.version + 1,
-                    isComplete = true
-                )
-            } else {
-                current.copy(isComplete = true)
-            }
-        }
+    private suspend fun completeSession(key: StreamSearchRequestKey, session: Session, producerCancelled: Boolean) = withContext(NonCancellable) {
         mutex.withLock {
-            if (sessions[key] !== session) return@withLock
-            if (session.lastSuccessfulResult != null) {
-                session.completedAtMs = nowMs()
-            } else {
-                sessions.remove(key)
+            if (session.invalidated) return@withLock
+            val current = session.state.value
+            val lastSuccess = session.lastSuccessfulResult
+            val completed = if (!producerCancelled && lastSuccess != null && current.result is NetworkResult.Error) {
+                Snapshot(lastSuccess, current.version + 1, isComplete = true)
+            } else current.copy(isComplete = true)
+            if (sessions[key] === session) {
+                val result = completed.result
+                val reusable = !producerCancelled && result is NetworkResult.Success &&
+                    (result.data.any { it.streams.isNotEmpty() } ||
+                        (result.data.isNotEmpty() && result.data.all { group ->
+                            group.searchDiagnostics?.let { it.complete && !it.hasSearchFailure } != false
+                        }))
+                if (reusable) session.completedAtMs = nowMs() else sessions.remove(key)
             }
+            // Retire failures before completion can wake a newly arriving observer.
+            session.state.value = completed
         }
     }
 

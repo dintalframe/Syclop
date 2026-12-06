@@ -1006,6 +1006,9 @@ class StreamScreenViewModel @Inject constructor(
                             }
                         }
                         is NetworkResult.Error -> {
+                            lastSuccessData = lastSuccessData?.takeIf { groups ->
+                                groups.any { it.streams.isNotEmpty() || it.hiddenByPreferencesCount > 0 }
+                            }
                             if (directAutoPlayFlowEnabledForSession) {
                                 directAutoPlayFlowEnabledForSession = false
                             }
@@ -1069,10 +1072,11 @@ class StreamScreenViewModel @Inject constructor(
                 delay(timeoutMs)
             }
             timeoutElapsed = true
+            val successAtTimeout = lastSuccessData
             val directDebridLoadedByTimeout = !directDebridAvailable ||
-                lastSuccessData?.any { it.addonName in directDebridSourceNames } == true
-            if (!autoSelectTriggered && lastSuccessData != null && directDebridLoadedByTimeout) {
-                applySuccess(lastSuccessData, isAllLoaded = true)
+                successAtTimeout?.any { it.addonName in directDebridSourceNames } == true
+            if (!autoSelectTriggered && successAtTimeout != null && directDebridLoadedByTimeout) {
+                applySuccess(successAtTimeout, isAllLoaded = true)
                 if (resolvedAutoPlayTarget) {
                     autoSelectTriggered = true
                 }

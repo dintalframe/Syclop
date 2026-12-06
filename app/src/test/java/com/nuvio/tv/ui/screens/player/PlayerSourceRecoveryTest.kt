@@ -3,6 +3,8 @@ package com.nuvio.tv.ui.screens.player
 import com.nuvio.tv.core.debrid.DirectDebridFailure
 import com.nuvio.tv.core.debrid.DirectDebridFailureReason
 import com.nuvio.tv.core.debrid.DirectDebridPlayableResult
+import com.nuvio.tv.core.network.NetworkResult
+import com.nuvio.tv.domain.model.AddonStreams
 import com.nuvio.tv.domain.model.Stream
 import com.nuvio.tv.domain.model.StreamClientResolve
 import com.nuvio.tv.domain.model.Video
@@ -22,6 +24,7 @@ import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
@@ -157,6 +160,34 @@ class PlayerSourceRecoveryTest {
             f.controller.sourceStreamsScope?.cancel()
             f.controller.episodeStreamsScope?.cancel()
         }
+    }
+
+    @Test fun `reopening current sources after a completed error searches again without forcing refresh`() = runTest {
+        val f = fixture()
+        val recovered = f.source.copy(infoHash = null, url = "https://fixture.test/recovered.mp4")
+        f.ui.value = f.ui.value.copy(sourceAllStreams = emptyList(), sourceFilteredStreams = emptyList(),
+            sourceStreamsError = "Synthetic previous search failure", sourceStreamsRequestKey = "series|fixture:1:1|1|1")
+        var completed = true
+        every { f.controller.sourceStreamsFetchCompleted } answers { completed }
+        every { f.controller.sourceStreamsFetchCompleted = any() } answers { completed = firstArg() }
+        every { f.controller.sourceStreamsCacheRequestKey } returns "series|fixture:1:1|1|1"
+        every { f.controller.addonRepository.getInstalledAddons() } returns flowOf(emptyList())
+        every { f.controller.pluginManager.pluginsEnabled } returns flowOf(false)
+        every { f.controller.serverStreams.isNativeRequest(any()) } returns false
+        every { f.controller.serverStreams.preferredSourceNames(any(), any()) } returns emptySet()
+        every { f.controller.serverStreams.sources(any(), any(), any(), any(), any()) } returns emptyList()
+        every { f.controller.scheduleSourceBadgeApplication() } just Runs
+        every { f.controller.streamRepository.getStreamsFromAllAddons("series", "fixture:1:1", 1, 1, false) } returns
+            flowOf(NetworkResult.Success(listOf(AddonStreams("Synthetic sources", null, listOf(recovered)))))
+        try {
+            f.controller.loadSourceStreams(forceRefresh = false)
+            runCurrent()
+
+            assertEquals(listOf(recovered), f.ui.value.sourceFilteredStreams)
+            assertNull(f.ui.value.sourceStreamsError)
+            assertFalse(f.ui.value.isLoadingSourceStreams)
+            assertEquals("https://fixture.test/original.mp4", f.ui.value.currentStreamUrl)
+        } finally { f.controller.sourceStreamsScope?.cancel() }
     }
 
     @Test fun `opening a different cached episode clears the old episode failure`() = runTest {

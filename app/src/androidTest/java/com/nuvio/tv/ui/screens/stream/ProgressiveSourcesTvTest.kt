@@ -70,6 +70,23 @@ class ProgressiveSourcesTvTest {
         compose.onNodeWithText(instrumentation.targetContext.getString(R.string.stream_review_filters)).assertDoesNotExist()
     }
 
+    @Test fun terminalErrorWithIncompleteDiagnosticsOffersRemoteRetry() {
+        val diagnostic = SourceSearchDiagnostics(providers = 2, completed = 1, complete = false)
+        val retryLabel = instrumentation.targetContext.getString(R.string.stream_retry)
+        var retries = 0
+        show(streams = { emptyList() }, error = "Synthetic interrupted search",
+            diagnostics = listOf(diagnostic), onRetry = { retries++ })
+
+        compose.onNodeWithText("Synthetic interrupted search").assertIsDisplayed()
+        compose.onNodeWithText(instrumentation.targetContext.getString(R.string.stream_finding_source)).assertDoesNotExist()
+        compose.onNodeWithText(retryLabel).assertIsDisplayed()
+            .performSemanticsAction(SemanticsActions.RequestFocus) { it() }
+        compose.onNodeWithText(retryLabel).assertIsFocused()
+        instrumentation.sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_CENTER)
+
+        compose.runOnIdle { assertEquals(1, retries) }
+    }
+
     @Test fun discoveryDoesNotOfferFilterReviewBeforeTheSelectedSourceFinishes() {
         compose.mainClock.autoAdvance = false
         show(streams = { emptyList() }, hiddenByPreferencesCount = { 3 },

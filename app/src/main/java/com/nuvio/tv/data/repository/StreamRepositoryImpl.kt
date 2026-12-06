@@ -534,12 +534,16 @@ class StreamRepositoryImpl @Inject constructor(
             }
 
             // Emit final result (even if empty)
-            if (accumulatedResults.isEmpty()) {
+            val failures = attemptedFailures.toList()
+            val hasCandidates = accumulatedResults.any { it.streams.isNotEmpty() }
+            val hasStructuredFailure = accumulatedResults.any { it.searchDiagnostics?.hasSearchFailure == true }
+            if (accumulatedResults.isEmpty() || (!hasCandidates && !hasStructuredFailure &&
+                    failures.any { it.kind == StreamFailureKind.REQUEST_FAILED })) {
                 val errorMessage = buildAggregateFailureMessage(
                     type = type,
                     id = videoId,
                     attemptedAddonNames = attemptedAddonNames,
-                    failures = attemptedFailures.toList()
+                    failures = failures
                 )
                 if (errorMessage != null) {
                     emit(NetworkResult.Error(errorMessage))

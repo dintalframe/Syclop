@@ -224,7 +224,7 @@ internal fun PlayerRuntimeController.loadSourceStreams(forceRefresh: Boolean) {
     val hasCachedPayload = state.sourceAllStreams.isNotEmpty() || state.sourceStreamsError != null
 
     // Fully completed cache hit — nothing to do
-    if (!forceRefresh && requestKey == sourceStreamsCacheRequestKey && hasCachedPayload && sourceStreamsFetchCompleted) {
+    if (!forceRefresh && requestKey == sourceStreamsCacheRequestKey && state.sourceAllStreams.isNotEmpty() && sourceStreamsFetchCompleted) {
         return
     }
     // Already loading the same request — don't restart
@@ -1404,7 +1404,8 @@ internal fun PlayerRuntimeController.loadStreamsForEpisode(video: Video, forceRe
         it.copy(episodeResolutionFailure = null, episodeFailedStreamKey = null, episodeAttemptedSourceKeys = emptySet())
     }
     }
-    val hasCachedPayload = state.episodeAllStreams.isNotEmpty() || state.episodeStreamsError != null
+    val hasCachedPayload = state.episodeAllStreams.isNotEmpty() ||
+        (state.episodeStreamsError != null && episodeStreamsJob?.isActive == true)
     if (!forceRefresh && requestKey == episodeStreamsCacheRequestKey && hasCachedPayload) {
         _uiState.update {
             it.copy(

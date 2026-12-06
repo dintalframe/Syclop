@@ -848,10 +848,10 @@ internal fun RightStreamSection(
     val searchDiagnosticSummary = remember(searchDiagnostics) {
         com.nuvio.tv.domain.model.SourceSearchDiagnostics.combine(searchDiagnostics)
     }
-    val isWaitingForSources = streams.isEmpty() && (searchDiagnostics.any { !it.complete } ||
-        (error == null && sourceChips.any { chip ->
+    val isWaitingForSources = error == null && streams.isEmpty() && (searchDiagnostics.any { !it.complete } ||
+        sourceChips.any { chip ->
             chip.status == SourceChipStatus.LOADING && (selectedAddonFilter == null || chip.name == selectedAddonFilter)
-        }))
+        })
     val searchReasons = searchDiagnosticSummary.counts
     val sourceListError = when {
         error != null -> error
