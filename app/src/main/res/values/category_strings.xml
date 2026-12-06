@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="category_spotlight_heading">%1$s · Spotlight</string>
+    <string name="category_grid_heading">%1$s · Browse</string>
+    <string name="category_catalogs_unavailable">Some catalogs could not load. Select %1$s again to retry.</string>
+</resources>

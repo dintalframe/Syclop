@@ -16,6 +16,8 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.MotionDurationScale
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.semantics.SemanticsActions
+import androidx.compose.ui.semantics.SemanticsProperties
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.test.SemanticsMatcher
 import androidx.compose.ui.test.hasClickAction
 import androidx.compose.ui.test.onRoot
@@ -29,6 +31,7 @@ import androidx.compose.ui.test.hasContentDescription
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.isDialog
 import androidx.compose.ui.test.isFocused
+import androidx.compose.ui.test.isSelected
 import androidx.compose.ui.test.junit4.createEmptyComposeRule
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
@@ -143,7 +146,7 @@ class ThemeStyleFocusTvTest {
             val originalStyle = runBlocking { before.themeDataStore.settingsUiStyle.first() }
             try {
                 runBlocking { before.themeDataStore.setSettingsUiStyle(SettingsUiStyle.CLASSIC) }
-                openNormalAppearance()
+                openNormalAppearance(SettingsUiStyle.CLASSIC)
                 chooseNormalStyle(before, SettingsUiStyle.CLASSIC, SettingsUiStyle.ZEN)
                 captureLifecycle("theme-normal-zen-before-recreate")
 
@@ -155,7 +158,7 @@ class ThemeStyleFocusTvTest {
                 assertEquals(1, after.profileManager.activeProfileId.value)
                 assertEquals(SettingsUiStyle.ZEN, runBlocking { after.themeDataStore.settingsUiStyle.first() })
                 // Reenter through real controls if recreation returned Home or the Settings menu.
-                openNormalAppearance()
+                openNormalAppearance(SettingsUiStyle.ZEN)
                 waitSelectedStyle(SettingsUiStyle.ZEN)
                 captureLifecycle("theme-normal-zen-after-recreate")
                 chooseNormalStyle(after, SettingsUiStyle.ZEN, SettingsUiStyle.HORIZON)
@@ -235,11 +238,18 @@ class ThemeStyleFocusTvTest {
                     withTimeout(5_000) { controller.playerSettingsDataStore.playerSettings.first { it.playbackIssueReportsEnabled } }
                 }
                 // Reuse the existing normal Home/Settings route, then enter the same real System leaf.
-                openNormalAppearance()
+                openNormalAppearance(SettingsUiStyle.CLASSIC)
                 press(KeyEvent.KEYCODE_BACK)
                 compose.onNode(hasText(label(R.string.settings_menu_theme)) and hasClickAction()).assertIsFocused()
-                repeat(4) { press(KeyEvent.KEYCODE_DPAD_DOWN) }
+                openNormalDestination(R.string.settings_menu_app, SettingsUiStyle.CLASSIC)
+                val about = hasText(label(R.string.settings_menu_about_updates)) and hasClickAction()
+                compose.waitUntil(timeoutMillis = 10_000) {
+                    compose.onAllNodes(about and isFocused()).fetchSemanticsNodes().size == 1
+                }
                 val system = hasText(label(R.string.settings_menu_system)) and hasClickAction()
+                repeat(10) {
+                    if (compose.onAllNodes(system and isFocused()).fetchSemanticsNodes().isEmpty()) press(KeyEvent.KEYCODE_DPAD_DOWN)
+                }
                 compose.onNode(system).assertIsFocused()
                 press(KeyEvent.KEYCODE_DPAD_CENTER)
                 val firstAdvancedAction = (hasText(label(R.string.experience_mode_switch_to_advanced)) or
@@ -298,45 +308,71 @@ class ThemeStyleFocusTvTest {
         }
     }
 
-    private fun openNormalAppearance() {
+    private fun openNormalAppearance(style: SettingsUiStyle) {
         val classic = hasText(styleLabel(SettingsUiStyle.CLASSIC)) and hasClickAction()
         if (compose.onAllNodes(classic).fetchSemanticsNodes().isNotEmpty()) return
-        val advanced = (hasContentDescription(label(R.string.settings_advanced)) or
-            hasText(label(R.string.settings_advanced))) and hasClickAction()
-        if (compose.onAllNodes(advanced).fetchSemanticsNodes().isEmpty()) {
-            compose.waitUntil(timeoutMillis = 15_000) {
-                compose.onAllNodes(hasText(label(R.string.home_no_addons))).fetchSemanticsNodes().isNotEmpty()
-            }
+        val appearance = (hasContentDescription(label(R.string.settings_menu_appearance)) or
+            hasText(label(R.string.settings_menu_appearance))) and hasClickAction()
+        if (compose.onAllNodes(appearance).fetchSemanticsNodes().isEmpty()) {
             val settings = hasContentDescription(label(R.string.nav_settings)) and hasClickAction()
-            var focused = false
+            val home = hasContentDescription(label(R.string.nav_home)) and hasClickAction()
+            compose.waitUntil(timeoutMillis = 15_000) {
+                compose.onAllNodes(home or settings).fetchSemanticsNodes().isNotEmpty()
+            }
             repeat(4) {
-                if (!focused) {
+                if (compose.onAllNodes((home or settings) and isFocused()).fetchSemanticsNodes().isEmpty()) {
                     press(KeyEvent.KEYCODE_DPAD_LEFT)
-                    if (compose.onAllNodes(settings).fetchSemanticsNodes().size == 1) {
-                        compose.onNode(settings).performSemanticsAction(SemanticsActions.RequestFocus) { focused = it() }
-                    }
                 }
             }
-            assertTrue("Normal Home must expose its Settings drawer action", focused)
+            compose.waitUntil(timeoutMillis = 5_000) { compose.onAllNodes(settings).fetchSemanticsNodes().size == 1 }
+            repeat(24) {
+                if (compose.onAllNodes(settings and isFocused()).fetchSemanticsNodes().isEmpty()) press(KeyEvent.KEYCODE_DPAD_DOWN)
+            }
             compose.onNode(settings).assertIsFocused()
             press(KeyEvent.KEYCODE_DPAD_CENTER)
+            // The default landing requests Playback focus after composition. Wait for that real
+            // entry before returning to the rail; a forced focus request races its pending one.
+            val player = hasText(label(R.string.playback_section_player_title)) and hasClickAction()
+            compose.waitUntil(timeoutMillis = 10_000) {
+                compose.onAllNodes(player and isFocused()).fetchSemanticsNodes().size == 1
+            }
+            compose.onNode(player).assertIsFocused()
+            compose.onNodeWithText(label(R.string.playback_internal_player_engine)).assertIsDisplayed()
         }
-        activateNormalAction(advanced)
-        val playback = hasText(label(R.string.settings_playback)) and hasClickAction()
+        openNormalDestination(R.string.settings_menu_appearance, style)
+        val theme = hasText(label(R.string.settings_menu_theme)) and hasClickAction()
         compose.waitUntil(timeoutMillis = 10_000) {
-            compose.onAllNodes(playback and isFocused()).fetchSemanticsNodes().size == 1
+            compose.onAllNodes(theme and isFocused()).fetchSemanticsNodes().size == 1
         }
-        compose.onNode(playback).assertIsFocused()
-        press(KeyEvent.KEYCODE_DPAD_DOWN)
-        compose.onNode(hasText(label(R.string.settings_menu_theme)) and hasClickAction()).assertIsFocused()
+        compose.onNode(theme).assertIsFocused()
         press(KeyEvent.KEYCODE_DPAD_CENTER)
+        val initialTheme = SemanticsMatcher.expectValue(SemanticsProperties.Role, Role.RadioButton) and
+            isSelected() and hasClickAction()
+        compose.waitUntil(timeoutMillis = 10_000) {
+            compose.onAllNodes(initialTheme and isFocused()).fetchSemanticsNodes().size == 1
+        }
         compose.onNodeWithText(label(R.string.appearance_settings_style)).assertIsDisplayed()
     }
 
-    private fun activateNormalAction(matcher: SemanticsMatcher) {
-        compose.waitUntil(timeoutMillis = 10_000) { compose.onAllNodes(matcher).fetchSemanticsNodes().size == 1 }
-        compose.onNode(matcher).performSemanticsAction(SemanticsActions.RequestFocus) { assertTrue(it()) }
-            .assertIsFocused()
+    private fun openNormalDestination(title: Int, style: SettingsUiStyle) {
+        val destinations = listOf(R.string.settings_playback, R.string.settings_menu_appearance,
+            R.string.settings_shell_sources_title, R.string.settings_menu_app)
+        fun destination(index: Int) = hasContentDescription(label(destinations[index])) and hasClickAction()
+        fun focusedIndex() = destinations.indices.firstOrNull {
+            compose.onAllNodes(destination(it) and isFocused()).fetchSemanticsNodes().size == 1
+        }
+        // A leaf returns to its menu, then to its owning rail item. A group needs one Back.
+        repeat(2) { if (focusedIndex() == null) press(KeyEvent.KEYCODE_BACK) }
+        compose.waitUntil(timeoutMillis = 5_000) { focusedIndex() != null }
+        val current = checkNotNull(focusedIndex())
+        val target = destinations.indexOf(title).also { check(it >= 0) }
+        val direction = if (style == SettingsUiStyle.HORIZON) {
+            if (target > current) KeyEvent.KEYCODE_DPAD_RIGHT else KeyEvent.KEYCODE_DPAD_LEFT
+        } else {
+            if (target > current) KeyEvent.KEYCODE_DPAD_DOWN else KeyEvent.KEYCODE_DPAD_UP
+        }
+        repeat(kotlin.math.abs(target - current)) { press(direction) }
+        compose.onNode(destination(target)).assertIsFocused()
         press(KeyEvent.KEYCODE_DPAD_CENTER)
     }
 

@@ -18,7 +18,7 @@ class HomeCategoryGridTest {
         ))
         val grid = buildHomeCategoryGrid(HomeBrowseSection.KIDS, listOf(row), emptyList())
 
-        assertEquals(listOf("Science · Catalog", "Family movies · Catalog"),
+        assertEquals(listOf("Science · Provider · Catalog", "Family movies · Provider · Catalog"),
             grid.items.filterIsInstance<GridItem.SectionDivider>().map { it.catalogName })
         assertEquals(listOf("science", "movie"), grid.items.filterIsInstance<GridItem.Content>().map { it.item.id })
         assertFalse(grid.items.any { it is GridItem.SeeAll })

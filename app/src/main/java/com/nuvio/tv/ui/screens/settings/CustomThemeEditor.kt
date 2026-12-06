@@ -40,8 +40,6 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.unit.dp
 import androidx.tv.material3.Border
-import androidx.tv.material3.Button
-import androidx.tv.material3.ButtonDefaults
 import androidx.tv.material3.Card
 import androidx.tv.material3.CardDefaults
 import androidx.tv.material3.Icon
@@ -195,11 +193,11 @@ internal fun CustomThemeEditor(
                     modifier = Modifier.fillMaxWidth().focusRequester(hexFocusRequester),
                     colors = CardDefaults.colors(
                         containerColor = NuvioTheme.colors.Background,
-                        focusedContainerColor = NuvioTheme.colors.Background
+                        focusedContainerColor = settingsFocusFillColor()
                     ),
                     shape = CardDefaults.shape(RoundedCornerShape(10.dp)),
                     border = CardDefaults.border(
-                        focusedBorder = Border(BorderStroke(2.dp, Color.White), shape = RoundedCornerShape(10.dp))
+                        focusedBorder = Border(NuvioTheme.focusRing.border(2.dp), shape = RoundedCornerShape(10.dp))
                     ),
                     scale = CardDefaults.scale(focusedScale = 1f, pressedScale = 1f)
                 ) {
@@ -236,25 +234,20 @@ internal fun CustomThemeEditor(
                 color = NuvioTheme.colors.TextSecondary,
                 modifier = Modifier.weight(1f)
             )
-            Button(
+            SettingsDialogActionButton(
+                text = stringResource(R.string.action_cancel),
                 onClick = onDismiss,
                 modifier = Modifier
                     .height(36.dp)
                     .focusRequester(cancelFocusRequester)
                     .focusProperties { up = hexFocusRequester }
-            ) {
-                Text(stringResource(R.string.action_cancel))
-            }
-            Button(
+            )
+            SettingsDialogActionButton(
+                text = stringResource(R.string.custom_theme_save),
+                primary = true,
                 onClick = { onSave(colors) },
-                modifier = Modifier.height(36.dp).focusProperties { up = hexFocusRequester },
-                colors = ButtonDefaults.colors(
-                    containerColor = Color.White,
-                    contentColor = Color.Black,
-                    focusedContainerColor = Color.White,
-                    focusedContentColor = Color.Black
-                )
-            ) { Text(stringResource(R.string.custom_theme_save)) }
+                modifier = Modifier.height(36.dp).focusProperties { up = hexFocusRequester }
+            )
         }
     }
 
@@ -288,12 +281,12 @@ private fun ThemeColorSlot(
         },
         shape = CardDefaults.shape(shape),
         colors = CardDefaults.colors(
-            containerColor = NuvioTheme.colors.Background,
-            focusedContainerColor = NuvioTheme.colors.Background
+            containerColor = if (selected) NuvioTheme.colors.Secondary.copy(alpha = 0.14f) else NuvioTheme.colors.Background,
+            focusedContainerColor = settingsFocusFillColor()
         ),
         border = CardDefaults.border(
-            border = if (selected) Border(BorderStroke(1.dp, Color.White.copy(alpha = 0.5f)), shape = shape) else Border.None,
-            focusedBorder = Border(BorderStroke(2.dp, Color.White), shape = shape)
+            border = if (selected) Border(NuvioTheme.focusRing.border(1.dp, alpha = 0.65f), shape = shape) else Border.None,
+            focusedBorder = Border(NuvioTheme.focusRing.border(2.dp), shape = shape)
         ),
         scale = CardDefaults.scale(focusedScale = 1f, pressedScale = 1f)
     ) {
@@ -305,7 +298,7 @@ private fun ThemeColorSlot(
             Box(Modifier.size(22.dp).background(Color(color or 0xFF000000.toInt()), CircleShape))
             Text(
                 label,
-                style = MaterialTheme.typography.labelMedium,
+                style = MaterialTheme.typography.labelLarge,
                 color = NuvioTheme.colors.TextPrimary
             )
         }

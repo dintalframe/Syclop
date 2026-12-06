@@ -5,6 +5,23 @@ import com.nuvio.tv.ui.util.asStable
 
 /** UI-only grouping: original provider identities and detail/playback payloads remain intact. */
 internal object HomeCategoryPresentation {
+    fun providerTitle(source: CatalogRow, title: String = source.catalogName): String {
+        val provider = source.addonName.trim()
+        if (source.addonId == WATCHED_HISTORY_ADDON_ID || provider.isEmpty() ||
+            title.split(" · ", " - ").any { it.trim().equals(provider, ignoreCase = true) }) return title
+        return "$provider · $title"
+    }
+
+    fun providerRows(base: ModernHomePresentationState, catalogs: List<CatalogRow>): ModernHomePresentationState {
+        val sourceByKey = catalogs.associateBy(::catalogRowKey)
+        val rows = base.rows.list.map { row ->
+            val source = sourceByKey[row.key] ?: return@map row
+            val title = providerTitle(source, row.title)
+            if (title == row.title) row else row.copy(title = title)
+        }
+        return ModernHomePresentationState(rows.asStable(), buildCarouselRowLookups(rows))
+    }
+
     /** Late catalogs must not insert a row above the card that already received focus. */
     fun preserveRowOrder(base: ModernHomePresentationState, previousKeys: List<String>): ModernHomePresentationState {
         val remaining = base.rows.list.distinctBy { it.key }.associateByTo(linkedMapOf<String, HeroCarouselRow>()) { it.key }

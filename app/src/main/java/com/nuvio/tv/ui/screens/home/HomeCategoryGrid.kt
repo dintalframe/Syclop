@@ -41,10 +41,10 @@ internal fun buildHomeCategoryGrid(
                 val groups = row.items.groupBy { HomeBrowseRules.kidsGroup(it, row) }
                 KidsBrowseGroup.entries.forEach { group ->
                     addSection(row, groups[group].orEmpty(),
-                        HomeCategoryPresentation.kidsRowTitle(group, row.catalogName), "::kids:${group.name}")
+                        HomeCategoryPresentation.kidsRowTitle(group, HomeCategoryPresentation.providerTitle(row)), "::kids:${group.name}")
                 }
             } else {
-                addSection(row, HomeBrowseRules.scoped(section, row).items, row.catalogName)
+                addSection(row, HomeBrowseRules.scoped(section, row).items, HomeCategoryPresentation.providerTitle(row))
             }
             val action = row.categoryPageAction()
             val firstTitle = getOrNull(sectionStart + 1) as? GridItem.Content

@@ -156,6 +156,7 @@ fun ModernHomeContent(
     contentEntryRequest: Int = 0,
     inheritPreviousHeroBackdrop: Boolean = true,
     splitHomeEnabled: Boolean = false,
+    categorySection: HomeBrowseSection? = null,
     catalogFooter: (@Composable () -> Unit)? = null
 ) {
     val onRowItemFocusedPassedDown = rememberUpdatedState(onRowItemFocusedCallback)
@@ -166,6 +167,7 @@ fun ModernHomeContent(
     val useLandscapePosters = uiState.modernLandscapePostersEnabled
     val alwaysShowLandscapeClearlogo = uiState.alwaysShowLandscapeClearlogo
     val fullScreenBackdrop = uiState.modernHeroFullScreenBackdropEnabled
+    val categorySpotlightEnabled = categorySection != null && !fullScreenBackdrop
     val trailerPlaybackTarget = uiState.focusedPosterBackdropTrailerPlaybackTarget
     val effectiveAutoplayEnabled =
         uiState.focusedPosterBackdropTrailerEnabled &&
@@ -797,7 +799,7 @@ fun ModernHomeContent(
                 }
             }
 
-            val resolvedHeroState = remember(activeCarouselItemState, enrichedPreviews, enrichingItemId, heroItem, uiState.heroEnrichmentEnabled, uiState.homeImdbRatingsVisibility, failedEnrichmentIds) {
+            val resolvedHeroState = remember(activeCarouselItemState, enrichedPreviews, enrichingItemId, heroItem, uiState.heroEnrichmentEnabled, uiState.homeImdbRatingsVisibility, failedEnrichmentIds, categorySection) {
                 derivedStateOf {
                     val activeCarouselItem = activeCarouselItemState.value
                     val activeItemId = activeCarouselItem?.metaPreview?.id
@@ -857,7 +859,7 @@ fun ModernHomeContent(
                         resolvedHero?.backdrop,
                         resolvedHero?.imageUrl,
                         resolvedHero?.poster,
-                        activeRowFallbackBackdrop
+                        activeRowFallbackBackdrop.takeIf { categorySection == null }
                     )
                     
                     Triple(heroBackdrop, resolvedHero, effectiveEnrichmentActive)
@@ -1114,7 +1116,9 @@ fun ModernHomeContent(
 
             val localDensity = LocalDensity.current
             val measuredGalleryCaptionHeight = remember { mutableStateOf(88.dp) }
-            val rowsViewportHeightFraction = if (useLandscapePosters) 0.49f else 0.52f
+            val rowsViewportHeightFraction = if (categorySpotlightEnabled) {
+                if (localDensity.fontScale > 1.15f) 0.52f else 0.56f
+            } else if (useLandscapePosters) 0.49f else 0.52f
             val captionHeight = if (splitResumeRow == null) 16.dp else measuredGalleryCaptionHeight.value
             val rowsViewportHeight = remember(screenHeight, rowsViewportHeightFraction, splitHomeEnabled, captionHeight) {
                 if (splitHomeEnabled) (screenHeight - captionHeight).coerceAtLeast(0.dp)
@@ -1183,16 +1187,32 @@ fun ModernHomeContent(
             }
             val onFirstFrameRenderedLambda = remember { { heroTrailerFirstFrameRendered = true } }
 
-            ModernHeroSection(
-                heroSceneState = heroSceneStateLambda,
-                inheritPreviousHeroBackdrop = inheritPreviousHeroBackdrop,
-                isFullScreen = isFullScreenLambda,
-                heroMediaWidthPx = heroMediaWidthPx,
-                heroMediaHeightPx = heroMediaHeightPx,
-                modifier = heroMediaModifier,
+            if (categorySpotlightEnabled) HomeCategorySpotlight(
+                section = requireNotNull(categorySection),
+                scene = heroSceneStateLambda(),
+                fallbackPreview = activeCarouselItemState.value?.heroPreview,
+                showImdbRatings = uiState.homeImdbRatingsVisibility.showRatings,
+                mdbListShowOnHero = uiState.mdbListShowOnHero,
+                mdbListRatingOrder = uiState.mdbListRatingOrder,
+                requestWidthPx = with(localDensity) { ((screenWidth - rowHorizontalPadding * 2) * 0.46f).roundToPx().coerceAtLeast(1) },
+                requestHeightPx = with(localDensity) { (screenHeight - rowsViewportHeight).roundToPx().coerceAtLeast(1) },
                 onTrailerEnded = onTrailerEndedLambda,
-                onFirstFrameRendered = onFirstFrameRenderedLambda
-            )
+                onFirstFrameRendered = onFirstFrameRenderedLambda,
+                modifier = Modifier.align(Alignment.TopStart)
+                    .padding(start = rowHorizontalPadding, end = rowHorizontalPadding, top = 12.dp, bottom = 10.dp)
+                    .fillMaxWidth().height((screenHeight - rowsViewportHeight - 22.dp).coerceAtLeast(0.dp))
+            ) else androidx.compose.runtime.key(if (categorySection != null) heroSceneStateLambda().itemKey else null) {
+                ModernHeroSection(
+                    heroSceneState = heroSceneStateLambda,
+                    inheritPreviousHeroBackdrop = inheritPreviousHeroBackdrop,
+                    isFullScreen = isFullScreenLambda,
+                    heroMediaWidthPx = heroMediaWidthPx,
+                    heroMediaHeightPx = heroMediaHeightPx,
+                    modifier = heroMediaModifier.then(if (categorySection != null) Modifier.testTag("category_fullscreen_artwork") else Modifier),
+                    onTrailerEnded = onTrailerEndedLambda,
+                    onFirstFrameRendered = onFirstFrameRenderedLambda
+                )
+            }
 
             // Fade content rows when ANY hero media (catalog trailer or collection
             // hero video) is playing in fullscreen — not just catalog trailers.
@@ -1213,7 +1233,7 @@ fun ModernHomeContent(
                     .fillMaxWidth(MODERN_HERO_TEXT_WIDTH_FRACTION)
             }
 
-            if (splitResumeRow == null) HeroTitleBlock(
+            if (splitResumeRow == null && !categorySpotlightEnabled) HeroTitleBlock(
                 itemKeyProvider = { heroSceneStateLambda().itemKey },
                 previewProvider = {
                     val state = heroSceneStateLambda()

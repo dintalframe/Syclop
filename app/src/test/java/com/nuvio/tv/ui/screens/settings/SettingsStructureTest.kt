@@ -18,16 +18,19 @@ class SettingsStructureTest {
             SettingsCategory.STREAMING_SERVICES to SettingsCategory.ACCOUNTS,
             SettingsCategory.ABOUT to SettingsCategory.APP,
             SettingsCategory.PROFILES to SettingsCategory.APP,
-            SettingsCategory.PLAYBACK to SettingsCategory.ADVANCED_GROUP,
-            SettingsCategory.LIBRARY to SettingsCategory.ADVANCED_GROUP,
-            SettingsCategory.LAYOUT to SettingsCategory.ADVANCED_GROUP,
-            SettingsCategory.INTEGRATION to SettingsCategory.ADVANCED_GROUP,
-            SettingsCategory.ADVANCED to SettingsCategory.ADVANCED_GROUP
+            SettingsCategory.LIBRARY to SettingsCategory.ACCOUNTS,
+            SettingsCategory.APPEARANCE to SettingsCategory.APPEARANCE_GROUP,
+            SettingsCategory.LAYOUT to SettingsCategory.APPEARANCE_GROUP,
+            SettingsCategory.INTEGRATION to SettingsCategory.ACCOUNTS,
+            SettingsCategory.PLUGINS to SettingsCategory.ACCOUNTS,
+            SettingsCategory.DEBUG to SettingsCategory.APP,
+            SettingsCategory.ADVANCED to SettingsCategory.APP
         )
         for ((page, parent) in parents) {
             assertEquals(parent, settingsBackTarget(page))
             assertNull(settingsBackTarget(parent))
         }
+        assertNull(settingsBackTarget(SettingsCategory.PLAYBACK))
     }
 
     @Test
@@ -35,7 +38,7 @@ class SettingsStructureTest {
         for (page in listOf(SettingsCategory.LAYOUT, SettingsCategory.TRACKING, SettingsCategory.STREAMING_SERVICES,
             SettingsCategory.INTEGRATION, SettingsCategory.ADVANCED, SettingsCategory.ABOUT)) {
             assertEquals(page, settingsCategoryOnRailFocus(page, settingsRailCategory(page)))
-            val anotherRail = if (page == SettingsCategory.ABOUT) SettingsCategory.ACCOUNTS else SettingsCategory.APP
+            val anotherRail = if (settingsRailCategory(page) == SettingsCategory.APP) SettingsCategory.ACCOUNTS else SettingsCategory.APP
             assertEquals(anotherRail, settingsCategoryOnRailFocus(page, anotherRail))
         }
     }
@@ -53,7 +56,8 @@ class SettingsStructureTest {
     @Test
     fun `a restored old rail category lands in its new home`() {
         assertEquals(SettingsCategory.ACCOUNTS, settingsRailCategory(SettingsCategory.SOURCES))
-        assertEquals(SettingsCategory.ADVANCED_GROUP, settingsRailCategory(SettingsCategory.APPEARANCE_GROUP))
+        assertEquals(SettingsCategory.APPEARANCE_GROUP, settingsRailCategory(SettingsCategory.APPEARANCE_GROUP))
+        assertEquals(SettingsCategory.APP, settingsRailCategory(SettingsCategory.ADVANCED_GROUP))
     }
 
     @Test

@@ -332,6 +332,10 @@ fun HomeScreen(
     HomeBrowseScaffold(browseSection, onSelect = {
         if (it == browseSection && it != HomeBrowseSection.HOME) browseViewModel.retryFailedCatalogs()
         browseSectionName = it.name
+    }, onUserInput = {
+        if (browseSection != HomeBrowseSection.HOME) {
+            browseViewModel.consumeCategoryReturn(browseSection, browseViewModel.selectionRevision)
+        }
     }) { tabFocus, entry ->
         if (browseSection == HomeBrowseSection.HOME) {
     Box(

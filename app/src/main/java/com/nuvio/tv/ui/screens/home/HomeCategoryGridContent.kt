@@ -4,6 +4,10 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.stringResource
 import com.nuvio.tv.R
 import com.nuvio.tv.domain.model.HomeLayout
@@ -41,7 +45,10 @@ internal fun HomeCategoryGridContent(
         return viewModel.isCurrent() && current.section == section && current.originRevision == revision &&
             current.requestRevision == requestRevision
     }
-    fun returnToCategory() = viewModel.returnToCategory(section, revision)
+    fun returnToCategory() {
+        entry.authorizeDetailReturn()
+        viewModel.returnToCategory(section, revision)
+    }
     fun containsTitle(id: String, type: String, base: String): Boolean =
         latestProjection.items.any {
             it is GridItem.Content && it.addonBaseUrl == base && it.item.id == id && it.item.apiType == type
@@ -61,63 +68,69 @@ internal fun HomeCategoryGridContent(
     val more = stringResource(R.string.discover_load_more)
     val loading = stringResource(R.string.discover_loading)
     val retry = stringResource(R.string.action_retry)
-    GridHomeContent(
-        uiState = categoryState.copy(
-            homeLayout = HomeLayout.GRID,
-            gridItems = projection.items,
-            heroSectionEnabled = false,
-            isLoading = state.loading || state.rows.any { it.loading }
-        ),
-        gridFocusState = focusState,
-        posterCardStyle = posterStyle,
-        limitCatalogPreview = false,
-        contentEntryRequest = entryRequest,
-        onNavigateToDetail = { id, type, base ->
-            if (isCurrent() && (containsTitle(id, type, base) ||
-                    base.isEmpty() && latestCategoryState.containsCategoryTrackingDetail(id, type))) {
-                returnToCategory()
-                onDetail(id, type, base)
-            }
-        },
-        onContinueWatchingClick = { dispatchProgress(it, onContinueWatchingClick) },
-        onContinueWatchingStartFromBeginning = { dispatchProgress(it, onContinueWatchingStartFromBeginning) },
-        onContinueWatchingPlayManually = { dispatchProgress(it, onContinueWatchingPlayManually) },
-        showContinueWatchingManualPlayOption = showContinueWatchingManualPlayOption,
-        onRemoveContinueWatching = { id, season, episode, nextUp ->
-            if (isCurrent()) homeViewModel.onEvent(HomeEvent.OnRemoveContinueWatching(id, season, episode, nextUp))
-        },
-        onNavigateToCatalogSeeAll = { _, _, _ -> },
-        onCatalogAction = { action ->
-            if (isCurrent()) {
-                if (action == moreCategoryCatalogsAction && latestBrowseState.moreCatalogs) {
-                    viewModel.loadMoreCatalogs()
-                } else {
-                    latestProjection.pageRows[action]?.let { viewModel.loadMore(it.key) }
+    Column(Modifier.fillMaxSize()) {
+        HomeCategoryGridHeading(section, categoryState.catalogRows
+            .filterNot { it.addonId == WATCHED_HISTORY_ADDON_ID }.map { it.addonName })
+        Box(Modifier.weight(1f)) {
+            GridHomeContent(
+                uiState = categoryState.copy(
+                    homeLayout = HomeLayout.GRID,
+                    gridItems = projection.items,
+                    heroSectionEnabled = false,
+                    isLoading = state.loading || state.rows.any { it.loading }
+                ),
+                gridFocusState = focusState,
+                posterCardStyle = posterStyle,
+                limitCatalogPreview = false,
+                contentEntryRequest = entryRequest,
+                onNavigateToDetail = { id, type, base ->
+                    if (isCurrent() && (containsTitle(id, type, base) ||
+                            base.isEmpty() && latestCategoryState.containsCategoryTrackingDetail(id, type))) {
+                        returnToCategory()
+                        onDetail(id, type, base)
+                    }
+                },
+                onContinueWatchingClick = { dispatchProgress(it, onContinueWatchingClick) },
+                onContinueWatchingStartFromBeginning = { dispatchProgress(it, onContinueWatchingStartFromBeginning) },
+                onContinueWatchingPlayManually = { dispatchProgress(it, onContinueWatchingPlayManually) },
+                showContinueWatchingManualPlayOption = showContinueWatchingManualPlayOption,
+                onRemoveContinueWatching = { id, season, episode, nextUp ->
+                    if (isCurrent()) homeViewModel.onEvent(HomeEvent.OnRemoveContinueWatching(id, season, episode, nextUp))
+                },
+                onNavigateToCatalogSeeAll = { _, _, _ -> },
+                onCatalogAction = { action ->
+                    if (isCurrent()) {
+                        if (action == moreCategoryCatalogsAction && latestBrowseState.moreCatalogs) {
+                            viewModel.loadMoreCatalogs()
+                        } else {
+                            latestProjection.pageRows[action]?.let { viewModel.loadMore(it.key) }
+                        }
+                    }
+                },
+                catalogActionLabel = { action ->
+                    val page = projection.pageRows[action]
+                    when {
+                        action == moreCategoryCatalogsAction -> "$more · ${section.label}"
+                        page?.loading == true || action in projection.retryFocusTargets -> loading
+                        page?.failed == true -> retry
+                        else -> more
+                    }
+                },
+                catalogActionReplacement = { action ->
+                    latestProjection.retryFocusTargets[action].takeIf { entry.canEnterContent() && isCurrent() }
+                },
+                isCatalogItemWatched = isWatched,
+                onCatalogItemLongPress = { item, base ->
+                    if (isCurrent() && containsTitle(item.id, item.apiType, base)) onLongPress(item, base)
+                },
+                onItemFocus = { if (isCurrent()) homeViewModel.onItemFocus(it) },
+                onSaveGridFocusState = { index, offset, key ->
+                    viewModel.saveFocusState(section, revision, HomeScreenFocusState(
+                        verticalScrollIndex = index, verticalScrollOffset = offset,
+                        focusedItemKey = key, hasSavedFocus = true
+                    ))
                 }
-            }
-        },
-        catalogActionLabel = { action ->
-            val page = projection.pageRows[action]
-            when {
-                action == moreCategoryCatalogsAction -> "$more · ${section.label}"
-                page?.loading == true || action in projection.retryFocusTargets -> loading
-                page?.failed == true -> retry
-                else -> more
-            }
-        },
-        catalogActionReplacement = { action ->
-            latestProjection.retryFocusTargets[action].takeIf { entry.canEnterContent() && isCurrent() }
-        },
-        isCatalogItemWatched = isWatched,
-        onCatalogItemLongPress = { item, base ->
-            if (isCurrent() && containsTitle(item.id, item.apiType, base)) onLongPress(item, base)
-        },
-        onItemFocus = { if (isCurrent()) homeViewModel.onItemFocus(it) },
-        onSaveGridFocusState = { index, offset, key ->
-            viewModel.saveFocusState(section, revision, HomeScreenFocusState(
-                verticalScrollIndex = index, verticalScrollOffset = offset,
-                focusedItemKey = key, hasSavedFocus = true
-            ))
+            )
         }
-    )
+    }
 }

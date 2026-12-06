@@ -49,10 +49,10 @@ import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
-import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.selected
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import android.widget.Toast
 import androidx.hilt.navigation.compose.hiltViewModel
@@ -176,159 +176,164 @@ fun ThemeSettingsContent(
             styleFocusRequesters[appliedSettingsUiStyle]?.requestFocusAfterFrames()
         }
     }
-    Box(modifier = Modifier.fillMaxSize()) {
-        Column(
-            modifier = Modifier
-                .fillMaxSize()
-                .verticalScroll(themeScrollState),
-            verticalArrangement = Arrangement.spacedBy(14.dp)
-        ) {
-            SettingsDetailHeader(
-                title = stringResource(R.string.appearance_title),
-                subtitle = stringResource(R.string.appearance_subtitle)
-            )
-
-            SettingsGroupCard(
-                modifier = Modifier.fillMaxWidth(),
-                title = stringResource(R.string.appearance_color_theme),
-                subtitle = stringResource(R.string.appearance_color_theme_subtitle)
+    Column(
+        modifier = Modifier.fillMaxSize(),
+        verticalArrangement = Arrangement.spacedBy(14.dp)
+    ) {
+        SettingsDetailHeader(
+            title = stringResource(R.string.appearance_title),
+            subtitle = stringResource(R.string.appearance_subtitle)
+        )
+        Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
+            Column(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(end = SettingsScrollIndicatorGutter)
+                    .verticalScroll(themeScrollState),
+                verticalArrangement = Arrangement.spacedBy(14.dp)
             ) {
-                Box(modifier = Modifier.fillMaxWidth()) {
-                    LazyRow(
-                        state = themeRowState,
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .settingsOptionRow(firstThemeFocusRequester),
-                        contentPadding = PaddingValues(horizontal = NuvioTheme.spacing.xs, vertical = NuvioTheme.spacing.xs),
-                        horizontalArrangement = Arrangement.spacedBy(10.dp)
-                    ) {
-                        itemsIndexed(
-                            items = uiState.availableThemes,
-                            key = { _, theme -> theme.name }
-                        ) { themeIndex, theme ->
-                            ThemeSwatchChip(
-                                theme = theme,
-                                customColors = uiState.customThemeColors,
-                                isSelected = theme == uiState.selectedTheme,
-                                onClick = {
-                                    if (theme == AppTheme.CUSTOM) {
-                                        restoreCustomThemeFocus = true
-                                        showCustomThemeDialog = true
-                                    } else {
-                                        viewModel.onEvent(ThemeSettingsEvent.SelectTheme(theme))
-                                    }
-                                },
-                                modifier = if (
-                                    uiState.themesLoaded &&
-                                    theme == initialTheme &&
-                                    initialFocusRequester != null
-                                ) {
-                                    Modifier.focusRequester(initialFocusRequester)
-                                } else {
-                                    Modifier
-                                }.then(
-                                    if (themeIndex == 0) {
-                                        Modifier.focusRequester(firstThemeFocusRequester)
+                SettingsGroupCard(
+                    modifier = Modifier.fillMaxWidth(),
+                    title = stringResource(R.string.appearance_color_theme),
+                    subtitle = stringResource(R.string.appearance_color_theme_subtitle)
+                ) {
+                    Box(modifier = Modifier.fillMaxWidth()) {
+                        LazyRow(
+                            state = themeRowState,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .settingsOptionRow(firstThemeFocusRequester),
+                            contentPadding = PaddingValues(horizontal = NuvioTheme.spacing.xs, vertical = NuvioTheme.spacing.xs),
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            itemsIndexed(
+                                items = uiState.availableThemes,
+                                key = { _, theme -> theme.name }
+                            ) { themeIndex, theme ->
+                                ThemeSwatchChip(
+                                    theme = theme,
+                                    customColors = uiState.customThemeColors,
+                                    isSelected = theme == uiState.selectedTheme,
+                                    onClick = {
+                                        if (theme == AppTheme.CUSTOM) {
+                                            restoreCustomThemeFocus = true
+                                            showCustomThemeDialog = true
+                                        } else {
+                                            viewModel.onEvent(ThemeSettingsEvent.SelectTheme(theme))
+                                        }
+                                    },
+                                    modifier = if (
+                                        uiState.themesLoaded &&
+                                        theme == initialTheme &&
+                                        initialFocusRequester != null
+                                    ) {
+                                        Modifier.focusRequester(initialFocusRequester)
                                     } else {
                                         Modifier
-                                    }
-                                ).then(
-                                    if (theme == AppTheme.CUSTOM) Modifier.focusRequester(customThemeFocusRequester)
-                                    else Modifier
+                                    }.then(
+                                        if (themeIndex == 0) {
+                                            Modifier.focusRequester(firstThemeFocusRequester)
+                                        } else {
+                                            Modifier
+                                        }
+                                    ).then(
+                                        if (theme == AppTheme.CUSTOM) Modifier.focusRequester(customThemeFocusRequester)
+                                        else Modifier
+                                    )
                                 )
-                            )
+                            }
                         }
+                        SettingsHorizontalScrollIndicators(state = themeRowState)
                     }
-                    SettingsHorizontalScrollIndicators(state = themeRowState)
-                }
-                SettingsToggleRow(
-                    title = stringResource(R.string.appearance_amoled_mode),
-                    subtitle = stringResource(R.string.appearance_amoled_mode_subtitle),
-                    checked = uiState.amoledMode,
-                    onToggle = {
-                        viewModel.onEvent(ThemeSettingsEvent.ToggleAmoledMode(!uiState.amoledMode))
-                    }
-                )
-                if (uiState.amoledMode) {
                     SettingsToggleRow(
-                        title = stringResource(R.string.appearance_amoled_surfaces_mode),
-                        subtitle = stringResource(R.string.appearance_amoled_surfaces_mode_subtitle),
-                        checked = uiState.amoledSurfacesMode,
+                        title = stringResource(R.string.appearance_amoled_mode),
+                        subtitle = stringResource(R.string.appearance_amoled_mode_subtitle),
+                        checked = uiState.amoledMode,
                         onToggle = {
-                            viewModel.onEvent(
-                                ThemeSettingsEvent.ToggleAmoledSurfacesMode(!uiState.amoledSurfacesMode)
-                            )
+                            viewModel.onEvent(ThemeSettingsEvent.ToggleAmoledMode(!uiState.amoledMode))
                         }
                     )
-                }
-            }
-
-            SettingsGroupCard(
-                modifier = Modifier.fillMaxWidth(),
-                title = stringResource(R.string.appearance_settings_style),
-                subtitle = stringResource(R.string.appearance_settings_style_subtitle)
-            ) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(IntrinsicSize.Min)
-                        .padding(horizontal = NuvioTheme.spacing.xs, vertical = NuvioTheme.spacing.xs)
-                        .settingsOptionRow(styleFocusRequesters.getValue(appliedSettingsUiStyle)),
-                    horizontalArrangement = Arrangement.spacedBy(10.dp)
-                ) {
-                    uiState.availableSettingsUiStyles.forEach { style ->
-                        SettingsStyleOptionCard(
-                            style = style,
-                            isSelected = style == uiState.settingsUiStyle,
-                            onClick = { viewModel.onEvent(ThemeSettingsEvent.SelectSettingsUiStyle(style)) },
-                            modifier = Modifier
-                                .weight(1f)
-                                .fillMaxHeight()
-                                .focusRequester(styleFocusRequesters.getValue(style))
+                    if (uiState.amoledMode) {
+                        SettingsToggleRow(
+                            title = stringResource(R.string.appearance_amoled_surfaces_mode),
+                            subtitle = stringResource(R.string.appearance_amoled_surfaces_mode_subtitle),
+                            checked = uiState.amoledSurfacesMode,
+                            onToggle = {
+                                viewModel.onEvent(
+                                    ThemeSettingsEvent.ToggleAmoledSurfacesMode(!uiState.amoledSurfacesMode)
+                                )
+                            }
                         )
                     }
                 }
-            }
 
-            SettingsGroupCard(
-                modifier = Modifier.fillMaxWidth(),
-                title = stringResource(R.string.appearance_launcher_artwork),
-                subtitle = stringResource(R.string.appearance_launcher_artwork_subtitle)
-            ) {
-                SettingsActionRow(
-                    title = stringResource(R.string.appearance_app_icon_and_banner),
-                    subtitle = stringResource(R.string.appearance_app_icon_and_banner_subtitle),
-                    value = appIconState.selected.localizedName(),
-                    enabled = appIconState.pending == null,
-                    onClick = {
-                        viewModel.onEvent(ThemeSettingsEvent.DismissAppIconFailure)
-                        showAppIconDialog = true
+                SettingsGroupCard(
+                    modifier = Modifier.fillMaxWidth(),
+                    title = stringResource(R.string.appearance_settings_style),
+                    subtitle = stringResource(R.string.appearance_settings_style_subtitle)
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(IntrinsicSize.Min)
+                            .padding(horizontal = NuvioTheme.spacing.xs, vertical = NuvioTheme.spacing.xs)
+                            .settingsOptionRow(styleFocusRequesters.getValue(appliedSettingsUiStyle)),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        uiState.availableSettingsUiStyles.forEach { style ->
+                            SettingsStyleOptionCard(
+                                style = style,
+                                isSelected = style == uiState.settingsUiStyle,
+                                onClick = { viewModel.onEvent(ThemeSettingsEvent.SelectSettingsUiStyle(style)) },
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .fillMaxHeight()
+                                    .focusRequester(styleFocusRequesters.getValue(style))
+                            )
+                        }
                     }
-                )
-            }
+                }
 
-            AmbientModeSettingsCard()
+                SettingsGroupCard(
+                    modifier = Modifier.fillMaxWidth(),
+                    title = stringResource(R.string.appearance_launcher_artwork),
+                    subtitle = stringResource(R.string.appearance_launcher_artwork_subtitle)
+                ) {
+                    SettingsActionRow(
+                        title = stringResource(R.string.appearance_app_icon_and_banner),
+                        subtitle = stringResource(R.string.appearance_app_icon_and_banner_subtitle),
+                        value = appIconState.selected.localizedName(),
+                        enabled = appIconState.pending == null,
+                        onClick = {
+                            viewModel.onEvent(ThemeSettingsEvent.DismissAppIconFailure)
+                            showAppIconDialog = true
+                        }
+                    )
+                }
 
-            SettingsGroupCard(
-                modifier = Modifier.fillMaxWidth(),
-                title = stringResource(R.string.appearance_font_and_language),
-                subtitle = stringResource(R.string.appearance_font_and_language_subtitle)
-            ) {
-                SettingsActionRow(
-                    title = stringResource(R.string.appearance_font),
-                    subtitle = stringResource(R.string.appearance_font_subtitle),
-                    value = uiState.selectedFont.displayName,
-                    onClick = { showFontDialog = true }
-                )
-                SettingsActionRow(
-                    title = stringResource(R.string.appearance_language),
-                    subtitle = stringResource(R.string.appearance_language_subtitle),
-                    value = currentLocaleName,
-                    onClick = { showLanguageDialog = true }
-                )
+                AmbientModeSettingsCard()
+
+                SettingsGroupCard(
+                    modifier = Modifier.fillMaxWidth(),
+                    title = stringResource(R.string.appearance_font_and_language),
+                    subtitle = stringResource(R.string.appearance_font_and_language_subtitle)
+                ) {
+                    SettingsActionRow(
+                        title = stringResource(R.string.appearance_font),
+                        subtitle = stringResource(R.string.appearance_font_subtitle),
+                        value = uiState.selectedFont.displayName,
+                        onClick = { showFontDialog = true }
+                    )
+                    SettingsActionRow(
+                        title = stringResource(R.string.appearance_language),
+                        subtitle = stringResource(R.string.appearance_language_subtitle),
+                        value = currentLocaleName,
+                        onClick = { showLanguageDialog = true }
+                    )
+                }
             }
+            SettingsVerticalScrollIndicators(state = themeScrollState, trailingGutter = true)
         }
-        SettingsVerticalScrollIndicators(state = themeScrollState)
     }
 
     if (showCustomThemeDialog && AppTheme.CUSTOM in uiState.availableThemes) {
@@ -439,6 +444,11 @@ private fun ThemeSwatchChip(
         onClick = onClick,
         modifier = modifier
             .width(96.dp)
+            .semantics {
+                contentDescription = label
+                role = Role.RadioButton
+                selected = isSelected
+            }
             .onFocusChanged { state ->
                 val nowFocused = state.isFocused
                 if (isFocused != nowFocused) {
@@ -446,11 +456,14 @@ private fun ThemeSwatchChip(
                 }
             },
         colors = CardDefaults.colors(
-            containerColor = NuvioTheme.colors.Background,
-            focusedContainerColor = NuvioTheme.colors.Background
+            containerColor = if (isSelected) NuvioTheme.colors.Secondary.copy(alpha = 0.14f) else NuvioTheme.colors.Background,
+            focusedContainerColor = settingsFocusFillColor()
         ),
         border = CardDefaults.border(
-            border = Border.None,
+            border = if (isSelected) Border(
+                border = NuvioTheme.focusRing.border(NuvioTheme.spacing.hairline, alpha = 0.65f),
+                shape = chipShape
+            ) else Border.None,
             focusedBorder = Border(
                 border = NuvioTheme.focusRing.border(NuvioTheme.spacing.xxs),
                 shape = chipShape
@@ -462,11 +475,6 @@ private fun ThemeSwatchChip(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .clearAndSetSemantics {
-                    contentDescription = label
-                    role = Role.RadioButton
-                    this.selected = isSelected
-                }
                 .padding(horizontal = NuvioTheme.spacing.sm, vertical = NuvioTheme.spacing.md),
             horizontalAlignment = Alignment.CenterHorizontally
         ) {
@@ -480,7 +488,7 @@ private fun ThemeSwatchChip(
                 if (isSelected) {
                     Icon(
                         imageVector = Icons.Default.Check,
-                        contentDescription = stringResource(R.string.cd_selected),
+                        contentDescription = null,
                         tint = palette.onSecondary,
                         modifier = Modifier.size(20.dp)
                     )
@@ -491,7 +499,7 @@ private fun ThemeSwatchChip(
 
             Text(
                 text = theme.localizedName(),
-                style = MaterialTheme.typography.labelMedium,
+                style = MaterialTheme.typography.labelLarge,
                 color = if (isFocused || isSelected) NuvioTheme.colors.TextPrimary else NuvioTheme.colors.TextSecondary,
                 maxLines = 1
             )
@@ -512,6 +520,7 @@ private fun SettingsStyleOptionCard(
     Card(
         onClick = onClick,
         modifier = modifier
+            .semantics { role = Role.RadioButton; selected = isSelected }
             .onFocusChanged { state ->
                 val nowFocused = state.isFocused
                 if (isFocused != nowFocused) {
@@ -519,8 +528,8 @@ private fun SettingsStyleOptionCard(
                 }
             },
         colors = CardDefaults.colors(
-            containerColor = NuvioTheme.colors.Background,
-            focusedContainerColor = NuvioTheme.colors.Background
+            containerColor = if (isSelected) NuvioTheme.colors.Secondary.copy(alpha = 0.14f) else NuvioTheme.colors.Background,
+            focusedContainerColor = settingsFocusFillColor()
         ),
         border = CardDefaults.border(
             border = if (isSelected) Border(
@@ -564,9 +573,9 @@ private fun SettingsStyleOptionCard(
 
             Text(
                 text = style.localizedDescription(),
-                style = MaterialTheme.typography.bodySmall,
-                color = NuvioTheme.colors.TextTertiary,
-                maxLines = 2
+                style = MaterialTheme.typography.bodyMedium,
+                color = NuvioTheme.colors.TextSecondary,
+                maxLines = 3
             )
         }
     }

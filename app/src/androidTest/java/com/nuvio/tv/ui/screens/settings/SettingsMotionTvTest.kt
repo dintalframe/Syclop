@@ -52,13 +52,13 @@ class SettingsMotionTvTest {
 
     private val motion = TestMotionScale()
     @get:Rule val compose = createComposeRule(effectContext = motion)
-    private val parent = SettingsPane(SettingsCategory.ADVANCED_GROUP)
+    private val parent = SettingsPane(SettingsCategory.ACCOUNTS)
     private val child = SettingsPane(SettingsCategory.INTEGRATION)
     private val nested = SettingsPane(SettingsCategory.INTEGRATION, IntegrationSettingsSection.Tmdb)
     private val latest = SettingsPane(SettingsCategory.APP)
-    private val playback = SettingsPane(SettingsCategory.PLAYBACK)
+    private val sibling = SettingsPane(SettingsCategory.LIBRARY)
     private val selected = mutableStateOf(parent)
-    private val requesters = listOf(parent, child, nested, latest, playback).associateWith { FocusRequester() }
+    private val requesters = listOf(parent, child, nested, latest, sibling).associateWith { FocusRequester() }
 
     @Test fun classicHasAnIntermediateFadeAndSmallGlide() {
         show(SettingsUiStyle.CLASSIC)
@@ -144,13 +144,13 @@ class SettingsMotionTvTest {
         selected.value = child
         show(SettingsUiStyle.CLASSIC)
         val settledLeft = markerLeft(child)
-        select(playback)
+        select(sibling)
         advance(64)
-        assertTrue("An earlier sibling enters from the start edge", markerLeft(playback) < settledLeft)
+        assertTrue("An earlier sibling enters from the start edge", markerLeft(sibling) < settledLeft)
         advance(240)
         select(latest)
         advance(64)
-        assertTrue("An earlier rail group enters from the start edge", markerLeft(latest) < settledLeft)
+        assertTrue("A later rail group enters from the end edge", markerLeft(latest) > settledLeft)
     }
 
     @Test fun zeroAnimationScaleSettlesWithoutLeavingFocusableOutgoingContent() {
@@ -183,9 +183,9 @@ class SettingsMotionTvTest {
                                 }
                             }
                             if (realMenu && pane == parent) {
-                                SettingsMenuContent(
-                                    category = SettingsCategory.ADVANCED_GROUP,
-                                    entries = listOf(SettingsCategory.PLAYBACK, SettingsCategory.INTEGRATION),
+                                SettingsMenuList(
+                                    category = SettingsCategory.ACCOUNTS,
+                                    entries = listOf(SettingsCategory.LIBRARY, SettingsCategory.INTEGRATION),
                                     preferredFocusCategory = SettingsCategory.INTEGRATION,
                                     initialFocusRequester = requester.takeIf { active },
                                     onOpen = { selected.value = SettingsPane(it) }

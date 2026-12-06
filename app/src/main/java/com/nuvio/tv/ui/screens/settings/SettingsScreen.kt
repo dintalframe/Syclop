@@ -9,10 +9,6 @@ import com.nuvio.tv.ui.theme.NuvioTheme
 
 import androidx.activity.compose.BackHandler
 import androidx.annotation.RawRes
-import androidx.compose.animation.core.FastOutSlowInEasing
-import androidx.compose.animation.core.animateFloatAsState
-import androidx.compose.animation.core.tween
-import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -21,11 +17,8 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.absoluteOffset
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.itemsIndexed
@@ -59,18 +52,13 @@ import androidx.compose.runtime.withFrameNanos
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.res.stringResource
-import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.ui.AbsoluteAlignment
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusDirection
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.focusRestorer
 import androidx.compose.ui.focus.onFocusChanged
-import androidx.compose.ui.geometry.Rect
-import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.input.key.KeyEventType
@@ -78,11 +66,7 @@ import androidx.compose.ui.input.key.key
 import androidx.compose.ui.input.key.onKeyEvent
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
-import androidx.compose.ui.layout.LayoutCoordinates
-import androidx.compose.ui.layout.onGloballyPositioned
-import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
-import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.hilt.navigation.compose.hiltViewModel
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -96,7 +80,6 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.flow.map
-import kotlin.math.roundToInt
 
 internal enum class IntegrationSettingsSection {
     Hub,
@@ -141,7 +124,7 @@ private sealed interface ExperienceModeLoadState {
 
 @Composable
 private fun settingsSectionSpec(category: SettingsCategory): SettingsSectionSpec = when (category) {
-    SettingsCategory.ACCOUNTS -> SettingsSectionSpec(category, stringResource(R.string.settings_menu_connected_services), Icons.Default.Link, destination = SettingsSectionDestination.Inline)
+    SettingsCategory.ACCOUNTS -> SettingsSectionSpec(category, stringResource(R.string.settings_shell_sources_title), Icons.Default.Link, destination = SettingsSectionDestination.Inline)
     SettingsCategory.APP -> SettingsSectionSpec(category, stringResource(R.string.settings_menu_app), Icons.Default.Settings, destination = SettingsSectionDestination.Inline)
     SettingsCategory.SOURCES -> SettingsSectionSpec(category, stringResource(R.string.settings_menu_sources), Icons.Default.Explore, destination = SettingsSectionDestination.Inline)
     SettingsCategory.APPEARANCE_GROUP -> SettingsSectionSpec(category, stringResource(R.string.settings_menu_appearance), Icons.Default.Palette, destination = SettingsSectionDestination.Inline)
@@ -222,6 +205,8 @@ fun SettingsScreen(
         if (selectedCategory != SettingsCategory.STREAMING_SERVICES) sourceRepairEntry = false
     }
     val selectedRailCategory = settingsRailCategory(selectedCategory)
+    val selectedGroupTitle = settingsSectionSpec(selectedRailCategory).title
+    val selectedPageTitle = if (selectedCategory != selectedRailCategory) settingsMenuEntryTitle(selectedCategory) else null
     var menuReturnCategoryName by rememberSaveable { mutableStateOf<String?>(null) }
     val menuReturnCategory = SettingsCategory.entries.firstOrNull { it.name == menuReturnCategoryName }
     val railFocusRequesters = remember(visibleSections) {
@@ -243,7 +228,7 @@ fun SettingsScreen(
     // focus back to the rail whenever it gains focus while this is false, so a plain remember made
     // every return from those screens land on the rail rather than where the user had been.
     var allowDetailAutofocus by rememberSaveable {
-        mutableStateOf(initialStreamingServices && SettingsCategory.STREAMING_SERVICES in availableCategories)
+        mutableStateOf(true)
     }
     var detailHasFocus by remember { mutableStateOf(false) }
     // The rail item that last had focus. Not the same as the selected category: an external
@@ -351,7 +336,7 @@ fun SettingsScreen(
             if (settingsBackTarget(category) != null) menuReturnCategoryName = category.name
             if (category == SettingsCategory.PLUGINS) {
                 allowDetailAutofocus = true
-                selectedCategory = SettingsCategory.ADVANCED_GROUP
+                selectedCategory = SettingsCategory.ACCOUNTS
                 onNavigateToPlugins()
             } else {
                 if (category == SettingsCategory.INTEGRATION && selectedCategory != category)
@@ -436,7 +421,11 @@ fun SettingsScreen(
             if (!requested) withFrameNanos { }
         }
         if (!requested) {
-            focusManager.moveFocus(if (isHorizonStyle) FocusDirection.Down else FocusDirection.Right)
+            focusManager.moveFocus(when {
+                isHorizonStyle -> FocusDirection.Down
+                isRtl -> FocusDirection.Left
+                else -> FocusDirection.Right
+            })
         }
         pendingContentFocusCategory = null
     }
@@ -452,7 +441,7 @@ fun SettingsScreen(
                 bottom = NuvioTheme.spacing.xl
             )
     ) {
-        SettingsWorkspaceSurface(
+        Box(
             modifier = Modifier
                 .fillMaxSize()
         ) {
@@ -500,43 +489,15 @@ fun SettingsScreen(
             }
 
             if (isHorizonStyle) {
-                var topBarCoordinates by remember { mutableStateOf<LayoutCoordinates?>(null) }
-                var focusedTabBounds by remember { mutableStateOf<Rect?>(null) }
-                val density = LocalDensity.current
-
                 Column(
                     modifier = Modifier.fillMaxSize(),
                     verticalArrangement = Arrangement.spacedBy(NuvioTheme.spacing.lg)
                 ) {
-                    Box(
+                    SettingsPaneSurface(
+                        rail = true,
                         modifier = Modifier
                             .fillMaxWidth()
-                            .onGloballyPositioned { topBarCoordinates = it }
                     ) {
-                        focusedTabBounds?.let { bounds ->
-                            val glideSpec = tween<Float>(durationMillis = 250, easing = FastOutSlowInEasing)
-                            val pillLeft by animateFloatAsState(bounds.left, glideSpec, label = "pillLeft")
-                            val pillTop by animateFloatAsState(bounds.top, glideSpec, label = "pillTop")
-                            val pillWidth by animateFloatAsState(bounds.width, glideSpec, label = "pillWidth")
-                            val pillHeight by animateFloatAsState(bounds.height, glideSpec, label = "pillHeight")
-                            val pillAlpha by animateFloatAsState(
-                                targetValue = if (railHadFocus) 1f else 0f,
-                                animationSpec = tween(durationMillis = 200),
-                                label = "pillAlpha"
-                            )
-                            Box(
-                                modifier = Modifier
-                                    .align(AbsoluteAlignment.TopLeft)
-                                    .absoluteOffset { IntOffset(pillLeft.roundToInt(), pillTop.roundToInt()) }
-                                    .size(
-                                        width = with(density) { pillWidth.toDp() },
-                                        height = with(density) { pillHeight.toDp() }
-                                    )
-                                    .graphicsLayer { alpha = pillAlpha }
-                                    .clip(RoundedCornerShape(SettingsPillRadius))
-                                    .background(NuvioTheme.colors.Secondary)
-                            )
-                        }
                         LazyRow(
                             state = railListState,
                             modifier = Modifier
@@ -588,9 +549,6 @@ fun SettingsScreen(
                                 key = { _, section -> section.category }
                             ) { index, section ->
                                 Row(verticalAlignment = Alignment.CenterVertically) {
-                                    if (visibleCategories.startsNewGroup(index)) {
-                                        SettingsTopBarDivider()
-                                    }
                                     SettingsTopBarTab(
                                         title = section.title,
                                         icon = section.icon,
@@ -614,11 +572,6 @@ fun SettingsScreen(
                                                 focusedTabCategory = section.category
                                             }
                                         },
-                                        onFocusedTabPositioned = { tabCoordinates ->
-                                            topBarCoordinates?.let { container ->
-                                                focusedTabBounds = container.localBoundingBoxOf(tabCoordinates, clipBounds = false)
-                                            }
-                                        },
                                         suppressSelectedVisual = railHadFocus
                                             && focusedTabCategory != null
                                             && focusedTabCategory != section.category
@@ -629,7 +582,9 @@ fun SettingsScreen(
                         SettingsHorizontalScrollIndicators(state = railListState)
                     }
 
-                    Box(
+                    SettingsShellDetailSurface(
+                        groupTitle = selectedGroupTitle,
+                        pageTitle = selectedPageTitle,
                         modifier = Modifier
                             .weight(1f)
                             .fillMaxWidth()
@@ -645,7 +600,6 @@ fun SettingsScreen(
                             modifier = Modifier
                                 .align(Alignment.TopCenter)
                                 .fillMaxHeight()
-                                .widthIn(max = 880.dp)
                                 .fillMaxWidth()
                         ) { animatedPane, active ->
                             SettingsDetailPane(
@@ -683,9 +637,9 @@ fun SettingsScreen(
                 modifier = Modifier.fillMaxSize(),
                 horizontalArrangement = Arrangement.spacedBy(NuvioTheme.spacing.lg)
             ) {
-                Box(
+                SettingsShellRailSurface(
                     modifier = Modifier
-                        .width(244.dp)
+                        .width(264.dp)
                         .fillMaxHeight()
                 ) {
                     LazyColumn(
@@ -741,17 +695,15 @@ fun SettingsScreen(
                                     false
                                 }
                             },
-                        verticalArrangement = Arrangement.spacedBy(10.dp, Alignment.CenterVertically)
+                        verticalArrangement = Arrangement.spacedBy(NuvioTheme.spacing.sm)
                     ) {
                         itemsIndexed(
                             items = visibleSections,
                             key = { _, section -> section.category }
                         ) { index, section ->
                             Column {
-                                if (visibleCategories.startsNewGroup(index)) {
-                                    SettingsRailDivider()
-                                }
-                                SettingsRailButton(
+                                SettingsShellNavigationItem(
+                                    category = section.category,
                                     onFocused = {
                                         val restoringTo = railRestoringCategory
                                         if (section.category == restoringTo) {
@@ -769,8 +721,8 @@ fun SettingsScreen(
                                         }
                                     },
                                     title = section.title,
+                                    description = settingsShellSectionDescription(section.category),
                                     icon = section.icon,
-                                    rawIconRes = section.rawIconRes,
                                     isSelected = selectedRailCategory == section.category,
                                     focusRequester = railFocusRequesters[section.category],
                                     onClick = { onSectionClick(section) },
@@ -784,7 +736,9 @@ fun SettingsScreen(
                     SettingsVerticalScrollIndicators(state = railListState)
                 }
 
-                Box(
+                SettingsShellDetailSurface(
+                    groupTitle = selectedGroupTitle,
+                    pageTitle = selectedPageTitle,
                     modifier = Modifier
                         .weight(1f)
                         .fillMaxHeight()
@@ -878,7 +832,7 @@ private fun SettingsDetailPane(
     if (selectedCategory !in availableSettingsCategories(isPrimaryProfile, isEssentialMode,
             BuildConfig.IS_DEBUG_BUILD, isWatchPartyAvailable, AppFeaturePolicy.pluginsEnabled, BuildConfig.LOCAL_ONLY_BUILD)) return
     when (selectedCategory) {
-        SettingsCategory.ACCOUNTS, SettingsCategory.APP, SettingsCategory.ADVANCED_GROUP -> SettingsMenuContent(
+        SettingsCategory.ACCOUNTS, SettingsCategory.APP, SettingsCategory.APPEARANCE_GROUP -> SettingsMenuContent(
             category = selectedCategory,
             entries = settingsSubcategories(selectedCategory, isPrimaryProfile, isEssentialMode,
                 BuildConfig.IS_DEBUG_BUILD, isWatchPartyAvailable, AppFeaturePolicy.pluginsEnabled, BuildConfig.LOCAL_ONLY_BUILD),
@@ -894,7 +848,7 @@ private fun SettingsDetailPane(
             initialFocusRequester = contentFocusRequesters[SettingsCategory.STREAMING_SERVICES].takeIf { allowDetailAutofocus },
             showAdvancedOptions = false
         )
-        SettingsCategory.PLUGINS, SettingsCategory.SOURCES, SettingsCategory.APPEARANCE_GROUP,
+        SettingsCategory.PLUGINS, SettingsCategory.SOURCES, SettingsCategory.ADVANCED_GROUP,
         SettingsCategory.EXPERIENCE -> Unit
         SettingsCategory.PROFILES -> ProfileSettingsContent(
             onManageProfiles = onNavigateToManageProfiles,

@@ -120,7 +120,8 @@ fun PlaybackSettingsContent(
                             .onFailure { torrentCacheClearFailed = true }
                     }
                 },
-                initialFocusRequester = initialFocusRequester
+                initialFocusRequester = initialFocusRequester,
+                initiallyExpandedSection = PlaybackSection.PLAYER
             )
         }
 

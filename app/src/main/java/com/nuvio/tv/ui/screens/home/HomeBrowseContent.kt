@@ -22,12 +22,14 @@ import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.input.key.*
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.tv.material3.*
 import com.nuvio.tv.LocalContentFocusRequester
@@ -46,11 +48,19 @@ private val LocalHomeBrowseEntry = compositionLocalOf<HomeBrowseEntry?> { null }
 
 internal class HomeBrowseEntry(
     val canEnterContent: () -> Boolean,
-    val claimFreshContent: () -> Boolean = { false }
+    val claimFreshContent: () -> Boolean = { false },
+    val prepareDetailReturn: () -> Unit = {},
+    val requestContentFocus: () -> Boolean = { false },
+    val hasContentFocus: () -> Boolean = { false }
 ) {
     var enter: () -> Unit = {}
     var preferContinueWatching: () -> Boolean = { false }
     var pending = false
+    var detailReturnPending = false
+    var inputRevision = 0L
+    var detailReturnInputRevision = 0L
+
+    fun authorizeDetailReturn() { detailReturnInputRevision = inputRevision }
 }
 
 @Composable
@@ -120,9 +130,13 @@ internal fun ClaimFreshHomeContent(ready: Boolean, requester: FocusRequester) {
 @OptIn(ExperimentalTvMaterial3Api::class)
 @Composable
 internal fun HomeBrowseScaffold(section: HomeBrowseSection, onSelect: (HomeBrowseSection) -> Unit,
+    onUserInput: () -> Unit = {},
     content: @Composable (FocusRequester, HomeBrowseEntry) -> Unit) {
     val sidebarEntry = LocalContentFocusRequester.current
     val openSidebar = LocalOpenSidebar.current
+    val isRtl = LocalLayoutDirection.current == LayoutDirection.Rtl
+    val previousTabKey = if (isRtl) Key.DirectionRight else Key.DirectionLeft
+    val nextTabKey = if (isRtl) Key.DirectionLeft else Key.DirectionRight
     val tabs = remember { HomeBrowseSection.entries.associateWith { FocusRequester() } }
     // One owner survives tab changes; remote input and restored header ownership block late content requests.
     // Automatic startup tab focus can still hand off to an eligible fresh Resume action.
@@ -130,6 +144,7 @@ internal fun HomeBrowseScaffold(section: HomeBrowseSection, onSelect: (HomeBrows
     val userInteracted = rememberSaveable { mutableStateOf(false) }
     val restoredHeaderOwnership = remember { headerOwnsFocus.value }
     val bodyEntry = remember(section) { FocusRequester() }
+    var bodyHasFocus by remember(section) { mutableStateOf(false) }
     val entry = remember(section) {
         HomeBrowseEntry(
             canEnterContent = { !headerOwnsFocus.value },
@@ -138,7 +153,10 @@ internal fun HomeBrowseScaffold(section: HomeBrowseSection, onSelect: (HomeBrows
                     headerOwnsFocus.value = false
                     true
                 } else false
-            }
+            },
+            prepareDetailReturn = { headerOwnsFocus.value = false },
+            requestContentFocus = { runCatching { bodyEntry.requestFocus(FocusDirection.Enter) }.getOrDefault(false) },
+            hasContentFocus = { bodyHasFocus }
         ).apply {
             enter = { runCatching { bodyEntry.requestFocus() }; Unit }
         }
@@ -149,7 +167,12 @@ internal fun HomeBrowseScaffold(section: HomeBrowseSection, onSelect: (HomeBrows
     val saved = rememberSaveableStateHolder()
     val colors = NuvioTheme.colors
     Column(Modifier.fillMaxSize().background(colors.Background).onPreviewKeyEvent { event ->
-        if (event.type == KeyEventType.KeyDown) userInteracted.value = true
+        if (event.type == KeyEventType.KeyDown) {
+            userInteracted.value = true
+            entry.inputRevision++
+            entry.detailReturnPending = false
+            onUserInput()
+        }
         false
     }) {
         Row(Modifier.fillMaxWidth().height(58.dp).padding(horizontal = 24.dp)
@@ -161,6 +184,9 @@ internal fun HomeBrowseScaffold(section: HomeBrowseSection, onSelect: (HomeBrows
                 val isSelected = section == tab
                 Button(onClick = {
                     userInteracted.value = true
+                    entry.inputRevision++
+                    entry.detailReturnPending = false
+                    onUserInput()
                     headerOwnsFocus.value = true
                     onSelect(tab)
                 }, modifier = Modifier
@@ -184,7 +210,7 @@ internal fun HomeBrowseScaffold(section: HomeBrowseSection, onSelect: (HomeBrows
                                 if (!entry.preferContinueWatching()) entry.enter()
                                 true
                             }
-                            Key.DirectionLeft -> {
+                            previousTabKey -> {
                                 headerOwnsFocus.value = true
                                 if (index > 0) tabs.getValue(HomeBrowseSection.entries[index - 1]).requestFocus()
                                 else openSidebar?.invoke()
@@ -192,7 +218,7 @@ internal fun HomeBrowseScaffold(section: HomeBrowseSection, onSelect: (HomeBrows
                                 // in a scrolled body row instead of opening root navigation.
                                 true
                             }
-                            Key.DirectionRight -> {
+                            nextTabKey -> {
                                 headerOwnsFocus.value = true
                                 if (index < HomeBrowseSection.entries.lastIndex) tabs.getValue(HomeBrowseSection.entries[index + 1]).requestFocus()
                                 true
@@ -210,6 +236,7 @@ internal fun HomeBrowseScaffold(section: HomeBrowseSection, onSelect: (HomeBrows
             }
         }
         Box(Modifier.weight(1f).fillMaxWidth()
+            .onFocusChanged { bodyHasFocus = it.hasFocus }
             .focusProperties { onEnter = { if (headerOwnsFocus.value) cancelFocusChange() } }
             .focusGroup()) {
             saved.SaveableStateProvider(section.name) {

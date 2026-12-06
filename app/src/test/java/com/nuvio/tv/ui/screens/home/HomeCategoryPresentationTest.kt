@@ -6,6 +6,31 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class HomeCategoryPresentationTest {
+    @Test fun `category shelves show real providers without changing card or page identity`() {
+        val source = catalog(listOf(item("movie", ContentType.MOVIE, "G", emptyList())))
+            .copy(addonName = "MyAnimeList", catalogName = "Top rated")
+        val original = carousel(source)
+        val result = HomeCategoryPresentation.providerRows(presentation(listOf(original)), listOf(source))
+        val shelf = result.rows.list.single()
+
+        assertEquals("MyAnimeList · Top rated", shelf.title)
+        assertEquals(original.key, shelf.key)
+        assertSame(original.items, shelf.items)
+        assertEquals(original.catalogId, shelf.catalogId)
+        assertEquals(original.addonId, shelf.addonId)
+        assertTrue(shelf.supportsSkip)
+        assertTrue(shelf.hasMore)
+        assertSame(shelf, result.lookups.rowByKey.map[shelf.key])
+    }
+
+    @Test fun `provider shelf title preserves attribution already supplied by the catalog`() {
+        val source = catalog(emptyList()).copy(addonName = "Trakt", catalogName = "Trakt · Family movies")
+        assertEquals(source.catalogName, HomeCategoryPresentation.providerTitle(source))
+        assertEquals("Top", HomeCategoryPresentation.providerTitle(source.copy(addonName = "", catalogName = "Top")))
+        val history = source.copy(addonId = WATCHED_HISTORY_ADDON_ID, catalogName = "Recently watched")
+        assertEquals("Recently watched", HomeCategoryPresentation.providerTitle(history))
+    }
+
     @Test fun `Kids splits safe content into distinct rows without rewriting original playback payloads`() {
         val cards = listOf(
             item("science", ContentType.SERIES, "TV-G", listOf("Science", "Documentary")),

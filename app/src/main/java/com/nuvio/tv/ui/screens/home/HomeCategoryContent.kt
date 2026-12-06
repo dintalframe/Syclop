@@ -19,6 +19,8 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.Lifecycle
 import androidx.tv.material3.Button
 import androidx.tv.material3.MaterialTheme
 import androidx.tv.material3.Text
@@ -37,6 +39,7 @@ import kotlinx.coroutines.withContext
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.async
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.withTimeoutOrNull
@@ -75,7 +78,9 @@ internal fun HomeCategoryContent(
         (categoryState.continueWatchingItems.isNotEmpty() || categoryState.upcomingItems.isNotEmpty())
     // Retain the established, focusable loading/empty/retry destination when no card can render.
     if (rows.isEmpty() && !hasVisibleProgress) {
-        HomeBrowseContent(section, viewModel, tabFocus, entry, posterStyle, onDetail, isWatched, onLongPress)
+        HomeCategoryStatusFrame(section) {
+            HomeBrowseContent(section, viewModel, tabFocus, entry, posterStyle, onDetail, isWatched, onLongPress)
+        }
         return
     }
 
@@ -111,6 +116,10 @@ private fun HomeCategoryModernContent(
     showContinueWatchingManualPlayOption: Boolean
 ) {
     val revision = state.originRevision
+    fun returnToCategory() {
+        entry.authorizeDetailReturn()
+        viewModel.returnToCategory(section, revision)
+    }
     val focusState = remember(section, revision) { viewModel.focusState(section, revision) }
     var contentHasFocus by remember { mutableStateOf(false) }
     var lastFocusedRow by remember(section, revision) { mutableStateOf<String?>(null) }
@@ -165,6 +174,7 @@ private fun HomeCategoryModernContent(
                 uiState = uiState, modernPresentation = presentation,
                 focusState = focusState, autoFocusOnEntry = false,
                 contentEntryRequest = entryRequest, inheritPreviousHeroBackdrop = false,
+                categorySection = section,
                 enrichingItemId = enrichingItemId.takeIf { contentHasFocus },
                 lastEnrichedPreview = lastEnrichedPreview.takeIf { contentHasFocus },
                 enrichedPreviews = if (contentHasFocus) enrichedPreviews else emptyMap(),
@@ -177,21 +187,21 @@ private fun HomeCategoryModernContent(
                     } }
                     val progressMember = base.isEmpty() && uiState.containsCategoryTrackingDetail(id, type)
                     if (viewModel.isCurrent() && (catalogMember || progressMember)) {
-                        viewModel.returnToCategory(section, revision)
+                        returnToCategory()
                         onDetail(id, type, base)
                     }
                 },
                 onContinueWatchingClick = { item ->
                     dispatchCategoryTrackingAction(viewModel.isCurrent(), uiState, item,
-                        { viewModel.returnToCategory(section, revision) }, onContinueWatchingClick)
+                        ::returnToCategory, onContinueWatchingClick)
                 },
                 onContinueWatchingStartFromBeginning = { item ->
                     dispatchCategoryTrackingAction(viewModel.isCurrent(), uiState, item,
-                        { viewModel.returnToCategory(section, revision) }, onContinueWatchingStartFromBeginning)
+                        ::returnToCategory, onContinueWatchingStartFromBeginning)
                 },
                 onContinueWatchingPlayManually = { item ->
                     dispatchCategoryTrackingAction(viewModel.isCurrent(), uiState, item,
-                        { viewModel.returnToCategory(section, revision) }, onContinueWatchingPlayManually)
+                        ::returnToCategory, onContinueWatchingPlayManually)
                 },
                 showContinueWatchingManualPlayOption = showContinueWatchingManualPlayOption,
                 onRequestTrailerPreview = { id, title, release, type ->
@@ -234,7 +244,7 @@ private fun HomeCategoryModernContent(
             )
         }
         if (state.rows.any { it.failed }) {
-            Text("Some catalogs could not load. Select ${section.label} again to retry.",
+            Text(stringResource(R.string.category_catalogs_unavailable, section.label),
                 style = MaterialTheme.typography.bodySmall, color = Color.White,
                 modifier = Modifier.align(Alignment.BottomEnd).background(Color.Black.copy(alpha = 0.8f)).padding(8.dp))
         }
@@ -308,7 +318,8 @@ internal fun rememberHomeCategoryPresentation(
         val built = buildLock.withLock {
             withContext(Dispatchers.Default) {
                 val base = buildModernHomePresentation(input, cache, context)
-                val grouped = if (section == HomeBrowseSection.KIDS) HomeCategoryPresentation.kidsRows(base, rows) else base
+                val attributed = if (section == HomeBrowseSection.HOME) base else HomeCategoryPresentation.providerRows(base, rows)
+                val grouped = if (section == HomeBrowseSection.KIDS) HomeCategoryPresentation.kidsRows(attributed, rows) else attributed
                 HomeCategoryPresentation.preserveRowOrder(grouped, previousRowKeys)
             }
         }
@@ -362,21 +373,53 @@ internal fun rememberHomeCategoryEntryRequest(
     consumeReturn: () -> Boolean
 ): Int {
     var request by remember(entry) { mutableIntStateOf(0) }
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
+    val sidebarExpanded by rememberUpdatedState(LocalSidebarExpanded.current)
+    val scope = rememberCoroutineScope()
     val enterLatest by rememberUpdatedState<() -> Unit> {
         if (ready && isCurrent()) {
             entry.pending = false
             request++
         } else entry.pending = true
     }
+    val enterAndFocusLatest by rememberUpdatedState<() -> Unit> {
+        enterLatest()
+        if (ready && isCurrent()) scope.launch {
+            HomeBrowseFocusTransfer.transfer(
+                isCurrent = { isCurrent() && entry.canEnterContent() && !sidebarExpanded },
+                prepare = {},
+                awaitFrame = { withFrameNanos { } },
+                ready = { true },
+                request = entry.requestContentFocus,
+                hasFocus = entry.hasContentFocus
+            )
+        }
+    }
     DisposableEffect(entry) {
-        entry.enter = { enterLatest() }
+        entry.enter = { enterAndFocusLatest() }
         onDispose { entry.enter = {} }
     }
-    LaunchedEffect(entry) {
-        if (consumeReturn()) entry.pending = true
-    }
-    LaunchedEffect(ready) {
-        if (entry.pending) enterLatest()
+    LaunchedEffect(entry, ready, lifecycle) {
+        if (ready && isCurrent()) {
+            entry.detailReturnPending = entry.inputRevision == entry.detailReturnInputRevision
+            try {
+                // NavHost composes the restored destination while its Back transition is STARTED.
+                lifecycle.currentStateFlow.first { it.isAtLeast(Lifecycle.State.RESUMED) }
+                if (isCurrent() && consumeReturn() && entry.detailReturnPending) {
+                    HomeBrowseFocusTransfer.transfer(
+                        isCurrent = { isCurrent() && entry.detailReturnPending && !sidebarExpanded },
+                        prepare = { entry.prepareDetailReturn(); enterLatest() },
+                        awaitFrame = { withFrameNanos { } },
+                        ready = { ready },
+                        request = { entry.prepareDetailReturn(); entry.requestContentFocus() },
+                        hasFocus = entry.hasContentFocus
+                    )
+                }
+            } finally {
+                entry.detailReturnPending = false
+            }
+        }
+        if (entry.pending) enterAndFocusLatest()
     }
     return request
 }

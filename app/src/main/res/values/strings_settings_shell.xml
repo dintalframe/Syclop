@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="settings_shell_sources_title">Sources &amp; Accounts</string>
+    <string name="settings_shell_playback_summary">Player, audio and subtitles</string>
+    <string name="settings_shell_appearance_summary">Theme, display and Home</string>
+    <string name="settings_shell_sources_summary">Services, add-ons and library</string>
+    <string name="settings_shell_app_summary">Profiles, updates and tools</string>
+    <string name="settings_shell_find_and_play">Find and play</string>
+    <string name="settings_shell_keep_in_sync">Keep in sync</string>
+    <string name="settings_shell_more_services">More services</string>
+    <string name="settings_shell_app_options">App options</string>
+</resources>

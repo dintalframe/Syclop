@@ -7,19 +7,21 @@ import org.junit.Test
 
 class SettingsCatalogTest {
     @Test
-    fun `Settings starts at connected services with one Advanced entry`() {
+    fun `Settings opens Playback directly with four everyday destinations`() {
         assertEquals(
-            listOf(SettingsCategory.ACCOUNTS, SettingsCategory.APP, SettingsCategory.ADVANCED_GROUP),
+            listOf(SettingsCategory.PLAYBACK, SettingsCategory.APPEARANCE_GROUP, SettingsCategory.ACCOUNTS, SettingsCategory.APP),
             visibleSettingsCategories()
         )
+        assertTrue(settingsSubcategories(SettingsCategory.PLAYBACK, true, false, false).isEmpty())
     }
 
     @Test
-    fun `the connection menu groups trackers playback sources and debrid`() {
+    fun `sources and accounts keeps all service preferences together`() {
         for (primary in listOf(true, false)) {
             assertEquals(
-                listOf(SettingsCategory.TRACKING, SettingsCategory.CONTENT_DISCOVERY, SettingsCategory.STREAMING_SERVICES),
-                settingsSubcategories(SettingsCategory.ACCOUNTS, primary, false, false)
+                listOf(SettingsCategory.CONTENT_DISCOVERY, SettingsCategory.STREAMING_SERVICES, SettingsCategory.TRACKING,
+                    SettingsCategory.LIBRARY, SettingsCategory.INTEGRATION),
+                settingsSubcategories(SettingsCategory.ACCOUNTS, primary, false, false, pluginsEnabled = false)
             )
         }
     }
@@ -27,46 +29,49 @@ class SettingsCatalogTest {
     @Test
     fun `app tools keep primary profile and watch party access gates`() {
         val app = SettingsCategory.APP
-        assertEquals(listOf(SettingsCategory.ABOUT, SettingsCategory.ACCOUNT, SettingsCategory.PROFILES, SettingsCategory.WATCH_PARTY),
+        assertEquals(listOf(SettingsCategory.ABOUT, SettingsCategory.ACCOUNT, SettingsCategory.PROFILES, SettingsCategory.WATCH_PARTY, SettingsCategory.ADVANCED),
             settingsSubcategories(app, true, true, false, isWatchPartyAvailable = true))
-        assertEquals(listOf(SettingsCategory.ABOUT, SettingsCategory.PROFILES),
+        assertEquals(listOf(SettingsCategory.ABOUT, SettingsCategory.PROFILES, SettingsCategory.ADVANCED),
             settingsSubcategories(app, true, true, false, localOnlyBuild = true))
-        assertEquals(listOf(SettingsCategory.ABOUT),
+        assertEquals(listOf(SettingsCategory.ABOUT, SettingsCategory.ADVANCED),
             settingsSubcategories(app, false, true, false))
-        assertEquals(listOf(SettingsCategory.ABOUT, SettingsCategory.WATCH_PARTY),
+        assertEquals(listOf(SettingsCategory.ABOUT, SettingsCategory.WATCH_PARTY, SettingsCategory.ADVANCED),
             settingsSubcategories(app, false, true, false, isWatchPartyAvailable = true))
     }
 
     @Test
-    fun `technical controls sit behind the Advanced entry in either experience`() {
+    fun `appearance has its own entry in either experience`() {
         for (essential in listOf(true, false)) {
-            val advanced = settingsSubcategories(SettingsCategory.ADVANCED_GROUP, true, essential, false,
-                pluginsEnabled = false)
-            assertEquals(listOf(SettingsCategory.PLAYBACK, SettingsCategory.APPEARANCE, SettingsCategory.LAYOUT,
-                SettingsCategory.LIBRARY, SettingsCategory.INTEGRATION, SettingsCategory.ADVANCED), advanced)
+            assertEquals(listOf(SettingsCategory.APPEARANCE, SettingsCategory.LAYOUT),
+                settingsSubcategories(SettingsCategory.APPEARANCE_GROUP, true, essential, false))
         }
     }
 
     @Test
     fun `diagnostics and plugins retain their build and experience gates`() {
-        val advanced = settingsSubcategories(SettingsCategory.ADVANCED_GROUP, true, false, true)
-        assertTrue(SettingsCategory.DEBUG in advanced)
-        assertTrue(SettingsCategory.PLUGINS in advanced)
+        assertTrue(SettingsCategory.DEBUG in settingsSubcategories(SettingsCategory.APP, true, false, true))
+        assertTrue(SettingsCategory.PLUGINS in settingsSubcategories(SettingsCategory.ACCOUNTS, true, false, true))
         for ((essential, debug) in listOf(false to false, true to true)) {
-            assertFalse(SettingsCategory.DEBUG in settingsSubcategories(SettingsCategory.ADVANCED_GROUP, true, essential, debug))
+            assertFalse(SettingsCategory.DEBUG in settingsSubcategories(SettingsCategory.APP, true, essential, debug))
         }
-        assertFalse(SettingsCategory.PLUGINS in settingsSubcategories(SettingsCategory.ADVANCED_GROUP, true, true, true))
-        assertFalse(SettingsCategory.PLUGINS in settingsSubcategories(SettingsCategory.ADVANCED_GROUP, true, false, true,
+        assertFalse(SettingsCategory.PLUGINS in settingsSubcategories(SettingsCategory.ACCOUNTS, true, true, true))
+        assertFalse(SettingsCategory.PLUGINS in settingsSubcategories(SettingsCategory.ACCOUNTS, true, false, true,
             pluginsEnabled = false))
     }
 
     @Test
     fun `every available page has one route from the new Settings rail`() {
-        val rail = visibleSettingsCategories()
-        val subcategories = rail.flatMap { settingsSubcategories(it, true, false, true, true) }
-        val reachable = rail + subcategories
-        assertEquals(reachable.size, reachable.toSet().size)
-        assertEquals(availableSettingsCategories(true, false, true, true).toSet(), reachable.toSet())
-        assertFalse(rail.startsNewGroup(0))
+        for (primary in listOf(true, false)) for (essential in listOf(true, false)) {
+            for (localOnly in listOf(true, false)) for (plugins in listOf(true, false)) {
+                val rail = visibleSettingsCategories()
+                val subcategories = rail.flatMap {
+                    settingsSubcategories(it, primary, essential, true, true, plugins, localOnly)
+                }
+                val reachable = rail + subcategories
+                assertEquals(reachable.size, reachable.toSet().size)
+                assertEquals(availableSettingsCategories(primary, essential, true, true, plugins, localOnly).toSet(), reachable.toSet())
+                for (child in subcategories) assertTrue(settingsRailCategory(child) in rail)
+            }
+        }
     }
 }

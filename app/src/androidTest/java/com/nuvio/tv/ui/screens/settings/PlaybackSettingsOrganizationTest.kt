@@ -35,6 +35,16 @@ class PlaybackSettingsOrganizationTest {
         get() = InstrumentationRegistry.getInstrumentation().targetContext
 
     @Test
+    fun playerControlsCanBeShownOnEntry() {
+        setSections(initiallyExpandedSection = PlaybackSection.PLAYER)
+
+        assertRowCount(R.string.playback_default_player, PlaybackSection.PLAYER, 1)
+        assertRowCount(R.string.playback_internal_player_engine, PlaybackSection.PLAYER, 1)
+        collapse(PlaybackSection.PLAYER)
+        assertRowCount(R.string.playback_default_player, PlaybackSection.PLAYER, 0)
+    }
+
+    @Test
     fun sectionsAreListedInOrder() {
         setSections()
 
@@ -124,7 +134,10 @@ class PlaybackSettingsOrganizationTest {
         )
     }
 
-    private fun setSections(settings: PlayerSettings = PlayerSettings()) {
+    private fun setSections(
+        settings: PlayerSettings = PlayerSettings(),
+        initiallyExpandedSection: PlaybackSection? = null
+    ) {
         composeRule.setContent {
             NuvioTheme {
                 Box(modifier = Modifier.requiredHeight(6000.dp)) {
@@ -135,7 +148,8 @@ class PlaybackSettingsOrganizationTest {
                         onUpdate = {},
                         onOpenDialog = {},
                         onMemorySettingChanged = {},
-                        onClearTorrentCache = {}
+                        onClearTorrentCache = {},
+                        initiallyExpandedSection = initiallyExpandedSection
                     )
                 }
             }
