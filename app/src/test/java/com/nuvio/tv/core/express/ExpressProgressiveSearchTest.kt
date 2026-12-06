@@ -88,6 +88,59 @@ class ExpressProgressiveSearchTest {
         }
     }
 
+    @Test fun `invalid and duplicate direct rows leave room for the first twenty distinct sources`() = runBlocking {
+        MockWebServer().use { server ->
+            val responseRows = buildList {
+                add("""{"title":"Show.S01E04.first.mkv","infoHash":"$HASH"}""")
+                repeat(10) { add("""{"title":"Show.S01E04.invalid.mkv","infoHash":"invalid"}""") }
+                repeat(9) { add("""{"title":"Show.S01E04.duplicate.mkv","infoHash":"$HASH"}""") }
+                (1..20).forEach { index ->
+                    add("""{"title":"Show.S01E04.source-$index.mkv","infoHash":"${index.toString(16).padStart(40, '0')}"}""")
+                }
+            }
+            server.enqueue(json(config(server, listOf("example"))))
+            server.enqueue(json("""{"streams":[${responseRows.joinToString()}]}"""))
+            val adapter = adapter()
+            val addon = (adapter.discover(server.url("/config").toString()) as NetworkResult.Success).data
+            val last = withTimeout(3_000) { adapter.searchProgressively(addon, request()).toList().last() }
+
+            assertEquals(listOf("Show.S01E04.first.mkv") + (1..19).map { "Show.S01E04.source-$it.mkv" },
+                last.streams.map { it.title })
+            assertEquals(20, last.report.sourceCount)
+            assertEquals(mapOf(SourceSearchReason.INVALID_HASH to 10, SourceSearchReason.DUPLICATE to 9),
+                last.report.reasons)
+            assertEquals(1, last.report.completed)
+            assertEquals(0, last.report.failed)
+            assertTrue(last.report.complete)
+            assertEquals(2, server.requestCount)
+            assertNull(last.error)
+        }
+    }
+
+    @Test fun `queued detail row consumes one of the twenty source slots`() = runBlocking {
+        MockWebServer().use { server ->
+            val responseRows = listOf("""{"title":"Show.S01E04.detail.mkv","url":"/detail"}""") +
+                (1..20).map { index ->
+                    """{"title":"Show.S01E04.source-$index.mkv","infoHash":"${index.toString(16).padStart(40, '0')}"}"""
+                }
+            server.enqueue(json(config(server, listOf("example"), subpages = true)))
+            server.enqueue(json("""{"streams":[${responseRows.joinToString()}]}"""))
+            server.enqueue(MockResponse().setBody("<a href=\"magnet:?xt=urn:btih:$HASH\">source</a>"))
+            val adapter = adapter()
+            val addon = (adapter.discover(server.url("/config").toString()) as NetworkResult.Success).data
+            val last = withTimeout(3_000) { adapter.searchProgressively(addon, request()).toList().last() }
+
+            assertEquals((1..19).map { "Show.S01E04.source-$it.mkv" } + "Show.S01E04.detail.mkv",
+                last.streams.map { it.title })
+            assertEquals(20, last.report.sourceCount)
+            assertTrue(last.report.reasons.isEmpty())
+            assertEquals(1, last.report.completed)
+            assertTrue(last.report.complete)
+            assertEquals(3, server.requestCount)
+            assertNull(last.error)
+        }
+    }
+
     @Test fun `movie search rejects explicit unrelated release labels and retains aliases and sparse rows`() = runBlocking {
         MockWebServer().use { server ->
             val providerConfig = parseExpressObject(config(server, listOf("example"))).apply {

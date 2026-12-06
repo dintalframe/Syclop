@@ -130,20 +130,21 @@ class ExpressAddonAdapter internal constructor(
             suspend fun publish() = resultMutex.withLock {
                 send(ExpressSearchUpdate(streams.values.toList(), report()))
             }
-            suspend fun admit(row: ExpressRow, providerName: String) {
+            suspend fun admit(row: ExpressRow, providerName: String): Boolean {
                 val stream = row.toStream(providerName)
-                if (stream == null) { count(SourceSearchReason.INVALID_HASH); return }
+                if (stream == null) { count(SourceSearchReason.INVALID_HASH); return false }
                 val broadcast = media.turkishBroadcastEpisode?.takeIf { proof ->
                     listOfNotNull(row.filename, row.title).any(proof::matchesBroadcastLabel)
                 }
-                resultMutex.withLock {
+                return resultMutex.withLock {
                     val key = listOf(stream.infoHash, stream.fileIdx, stream.behaviorHints?.filename, broadcast?.cacheKey)
                         .joinToString("|")
-                    if (streams.containsKey(key)) count(SourceSearchReason.DUPLICATE)
+                    if (streams.containsKey(key)) { count(SourceSearchReason.DUPLICATE); false }
                     else if (streams.size < MAX_RESULTS) {
                         streams[key] = stream.copy(nativeKitsuProofCacheKey = kitsuProofKey,
                             nativeTurkishBroadcastEpisode = broadcast)
-                    }
+                        true
+                    } else false
                 }
             }
             data class Task(val url: String, val row: ExpressRow? = null)
@@ -250,8 +251,12 @@ class ExpressAddonAdapter internal constructor(
                                     catch (_: ExpressException) { null }
                                 if (validated == null) { count(SourceSearchReason.INVALID_HASH); continue }
                                 provider.subpages.addLast(Task(validated.toString(), row))
-                            } else admit(row, provider.definition.string("name") ?: provider.id)
-                            admittedRows++
+                                admittedRows++
+                            } else if (admit(row, provider.definition.string("name") ?: provider.id) ||
+                                resultMutex.withLock { streams.size >= MAX_RESULTS }) {
+                                // Keep the row cap once full so later detail links cannot add requests.
+                                admittedRows++
+                            }
                         }
                     }
                     provider.succeeded = true
