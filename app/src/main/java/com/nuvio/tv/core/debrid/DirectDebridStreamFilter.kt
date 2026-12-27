@@ -144,6 +144,26 @@ object DirectDebridStreamFilter {
     fun facts(stream: Stream, settings: DebridSettings): StreamFacts =
         streamFacts(stream, effectivePreferences(settings))
 
+    internal data class ReportedFormats(
+        val resolution: DebridStreamResolution,
+        val quality: DebridStreamQuality,
+        val encode: DebridStreamEncode,
+        val visualTags: List<DebridStreamVisualTag>,
+        val audioTags: List<DebridStreamAudioTag>
+    )
+
+    /** Display-only claims use the release parser without calculating preferences, languages or bitrate. */
+    internal fun reportedFormats(text: String): ReportedFormats {
+        val release = text.lowercase()
+        return ReportedFormats(
+            resolution = resolutionValue(release) ?: DebridStreamResolution.UNKNOWN,
+            quality = streamQuality(null, release),
+            encode = streamEncode(null, release),
+            visualTags = streamVisualTags(emptyList(), release),
+            audioTags = streamAudioTags(emptyList(), release)
+        )
+    }
+
     private fun effectivePreferences(settings: DebridSettings): DebridStreamPreferences {
         val default = DebridStreamPreferences()
         if (settings.streamPreferences != default) return settings.streamPreferences

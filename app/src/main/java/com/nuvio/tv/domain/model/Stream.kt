@@ -157,6 +157,11 @@ data class Stream(
      */
     fun getDisplayDescription(): String? = description ?: title
 
+    // An immutable row is shared by ranking, metadata lookup and multiple menus. Keep the
+    // opaque key on that instance only. A data class copy computes its own identity, and
+    // neither the key nor a reference to the original row is persisted with the stream.
+    @Transient @Volatile private var primaryStableKey: String? = null
+
     /**
      * Returns a stable key for use in LazyColumn/LazyRow.
      * Incorporates all content-identifying fields so the key doesn't change
@@ -164,8 +169,13 @@ data class Stream(
      * disambiguates genuine duplicates (same addon+url+name+title).
      */
     fun stableKey(occurrence: Int = 0): String {
+        val primary = primaryStableKey ?: (sourceIdentity() + "|0").also { primaryStableKey = it }
+        return if (occurrence == 0) primary else primary.dropLast(1) + occurrence
+    }
+
+    private fun sourceIdentity(): String {
         val inherited = nativeFileMetadata?.sourceIdentity?.takeIf { it.length == 64 && it.all { char -> char in '0'..'9' || char in 'a'..'f' } }
-        val identity = inherited ?: run {
+        return inherited ?: run {
             val bytes = java.security.MessageDigest.getInstance("SHA-256").digest(sourceIdentityText().toByteArray(Charsets.UTF_8))
             val alphabet = "0123456789abcdef"
             val chars = CharArray(bytes.size * 2)
@@ -173,7 +183,6 @@ data class Stream(
                 chars[index * 2] = alphabet[value ushr 4]; chars[index * 2 + 1] = alphabet[value and 15] }
             String(chars)
         }
-        return "$identity|$occurrence"
     }
 
     private fun sourceIdentityText(): String = buildString {

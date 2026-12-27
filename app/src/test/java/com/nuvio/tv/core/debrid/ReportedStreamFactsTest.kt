@@ -5,6 +5,17 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class ReportedStreamFactsTest {
+    @Test fun `quality text does not calculate the bitrate rankings for a second time`() {
+        io.mockk.mockkObject(ReportedStreamFacts)
+        try {
+            val stream = source("1080p HEVC HDR10 AAC 5.1 18 Mbps")
+            assertEquals("1080p · HEVC · HDR10 · AAC · 5.1", ReportedStreamFacts.qualitySummary(stream))
+            io.mockk.verify(exactly = 0) { ReportedStreamFacts.rankingBitsPerSecond(any()) }
+        } finally {
+            io.mockk.unmockkObject(ReportedStreamFacts)
+        }
+    }
+
     @Test fun `behavior filename automatically exposes 4K HEVC and fps without imported badges`() {
         val source = source("Big Buck Bunny").copy(behaviorHints = hints("Big.Buck.Bunny.4K.x265.60fps.mkv"))
         assertEquals("4K (2160p) · HEVC · 60 fps", ReportedStreamFacts.qualitySummary(source))

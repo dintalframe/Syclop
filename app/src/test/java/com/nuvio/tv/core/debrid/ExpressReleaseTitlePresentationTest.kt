@@ -7,6 +7,21 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class ExpressReleaseTitlePresentationTest {
+    @Test fun `compact details only omit complete facts already printed on the card`() {
+        val quality = "4K (2160p) · HEVC · HDR10 · 5.1"
+        val stream = source("Fixture.mkv").copy(name = "Cinema edition", description = "HEVC · HDR10 · 5.1")
+        val display = NativeDebridSourceCards.compactDisplay(stream)
+        assertNull(display.descriptionBelow(quality))
+        assertEquals(stream.description, display.descriptionBelow(null))
+        assertEquals(stream.description, NativeDebridSourceCards.displayDescription(stream))
+
+        val mixed = stream.copy(description = "English commentary · hevc · HDR10+\n7.1 · 2.4 GB")
+        assertEquals("English commentary · HDR10+ · 7.1 · 2.4 GB",
+            NativeDebridSourceCards.compactDisplay(mixed).descriptionBelow(quality))
+        val file = stream.copy(description = "Film.HEVC.HDR10.5.1.mkv")
+        assertEquals(file.description, NativeDebridSourceCards.compactDisplay(file).descriptionBelow(quality))
+    }
+
     @Test fun `actual multiline release card becomes one heading without repeated filename hash or Ready body`() {
         val release = "Cyberpunk Edgerunners S02e01 Xvid-afg"
         val original = source(release).copy(name = "Direct TB Instant",

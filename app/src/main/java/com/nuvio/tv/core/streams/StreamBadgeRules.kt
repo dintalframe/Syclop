@@ -400,59 +400,27 @@ internal object StreamBadgeMatcher {
     fun matchedBadges(candidates: List<String>, filters: List<CompiledStreamBadgeFilter>): List<StreamBadge> {
         if (filters.isEmpty() || candidates.isEmpty()) return emptyList()
 
-        val matched = linkedMapOf<String, StreamBadge>()
-        // Reuse a single Matcher instance per filter across all candidates.
-        filters.forEach { filter ->
-            if (matchesAnyCandidateReusable(filter, candidates)) {
-                val key = filter.badge.dedupeKey()
-                if (key !in matched) matched[key] = filter.badge
-            }
-        }
-        return matched.values.toList()
-    }
-
-    fun matchedBadgesPooled(
-        stream: Stream,
-        filters: List<CompiledStreamBadgeFilter>,
-        pool: HashMap<String, StreamBadge>
-    ): List<StreamBadge> {
-        if (filters.isEmpty()) return emptyList()
-        val candidates = badgeMatchCandidates(stream)
-        if (candidates.isEmpty()) return emptyList()
-
-        // Fast path: collect matches without allocating a map when possible.
+        // Each compiled filter already owns its immutable badge. Allocate a map only
+        // when this row has more than one distinct match.
         var firstMatch: StreamBadge? = null
         var matched: LinkedHashMap<String, StreamBadge>? = null
 
-        filters.forEach { filter ->
-            if (matchesAnyCandidateReusable(filter, candidates)) {
-                val key = filter.badge.dedupeKey()
-                val pooled = pool.getOrPut(key) { filter.badge }
-                when {
-                    firstMatch == null && matched == null -> {
-                        firstMatch = pooled
-                    }
-                    matched == null -> {
-                        // Second match — promote to map.
-                        val firstKey = firstMatch!!.dedupeKey()
-                        if (key == firstKey) return@forEach // duplicate
-                        matched = LinkedHashMap<String, StreamBadge>(4).also {
-                            it[firstKey] = firstMatch!!
-                            it[key] = pooled
-                        }
-                    }
-                    else -> {
-                        matched!!.putIfAbsent(key, pooled)
-                    }
-                }
+        for (filter in filters) {
+            if (!matchesAnyCandidateReusable(filter, candidates)) continue
+            if (firstMatch == null) {
+                firstMatch = filter.badge
+                continue
             }
+            val key = filter.badge.dedupeKey()
+            if (matched == null) {
+                val firstKey = firstMatch.dedupeKey()
+                if (key == firstKey) continue
+                matched = LinkedHashMap(4)
+                matched[firstKey] = firstMatch
+            }
+            matched.putIfAbsent(key, filter.badge)
         }
-
-        return when {
-            matched != null -> matched!!.values.toList()
-            firstMatch != null -> listOf(firstMatch!!)
-            else -> emptyList()
-        }
+        return matched?.values?.toList() ?: listOfNotNull(firstMatch)
     }
 
     private fun matchesAnyCandidateReusable(
@@ -503,7 +471,7 @@ internal object StreamBadgeMatcher {
         return false
     }
 
-    private fun badgeMatchCandidates(stream: Stream): List<String> {
+    internal fun badgeMatchCandidates(stream: Stream): List<String> {
         val resolve = stream.clientResolve
         val raw = resolve?.stream?.raw
         val parsed = raw?.parsed

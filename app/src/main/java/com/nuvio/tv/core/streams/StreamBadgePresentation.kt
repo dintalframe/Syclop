@@ -2,7 +2,6 @@ package com.nuvio.tv.core.streams
 
 import com.nuvio.tv.data.local.StreamBadgeSettingsDataStore
 import com.nuvio.tv.domain.model.AddonStreams
-import com.nuvio.tv.domain.model.Stream
 import com.nuvio.tv.domain.model.StreamBadge
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.first
@@ -19,8 +18,6 @@ class StreamBadgePresentation @Inject constructor(
 
     private val lastRulesFilters = AtomicReference<Pair<StreamBadgeRules, List<CompiledStreamBadgeFilter>>?>()
 
-    private val badgeInstancePool = AtomicReference<HashMap<String, StreamBadge>>(HashMap(64))
-
     suspend fun apply(groups: List<AddonStreams>): List<AddonStreams> {
         return withContext(Dispatchers.Default) {
             apply(groups, dataStore.settings.first().rules)
@@ -29,21 +26,22 @@ class StreamBadgePresentation @Inject constructor(
 
     suspend fun hasActiveFilters(): Boolean =
         withContext(Dispatchers.Default) {
-            getBadgeFilters(dataStore.settings.first().rules).isNotEmpty()
+            hasActiveFilters(dataStore.settings.first().rules)
         }
+
+    internal fun hasActiveFilters(rules: StreamBadgeRules): Boolean = getBadgeFilters(rules).isNotEmpty()
 
     fun apply(groups: List<AddonStreams>, rules: StreamBadgeRules): List<AddonStreams> {
         val filters = getBadgeFilters(rules)
         if (filters.isEmpty()) return groups
-        val pool = badgeInstancePool.get()
         return groups.map { group ->
             group.copy(
                 streams = group.streams.map { stream ->
-                    val matchedBadges = StreamBadgeMatcher.matchedBadgesPooled(stream, filters, pool)
+                    val matchedBadges = StreamBadgeMatcher.matchedBadges(stream, filters)
                     if (matchedBadges.isEmpty()) {
                         stream
                     } else {
-                        stream.copy(badges = mergeBadges(stream.badges, matchedBadges, pool))
+                        stream.copy(badges = mergeBadges(stream.badges, matchedBadges))
                     }
                 }
             )
@@ -63,14 +61,6 @@ class StreamBadgePresentation @Inject constructor(
             return cached.second
         }
         val compiled = StreamBadgeMatcher.compile(normalized)
-        // Rebuild the badge instance pool from compiled filters so all
-        // matching operations reuse these canonical instances.
-        val newPool = HashMap<String, StreamBadge>(compiled.size * 2)
-        compiled.forEach { filter ->
-            val key = filter.badge.dedupeKey()
-            newPool.putIfAbsent(key, filter.badge)
-        }
-        badgeInstancePool.set(newPool)
         badgeFilterCache.set(normalized to compiled)
         lastRulesFilters.set(rules to compiled)
         return compiled
@@ -78,21 +68,19 @@ class StreamBadgePresentation @Inject constructor(
 
     private fun mergeBadges(
         existing: List<StreamBadge>,
-        matched: List<StreamBadge>,
-        pool: HashMap<String, StreamBadge>
+        matched: List<StreamBadge>
     ): List<StreamBadge> {
-        // Fast path: no existing badges, just return matched (already pooled).
         if (existing.isEmpty()) return matched
 
         val capacity = existing.size + matched.size
         val merged = LinkedHashMap<String, StreamBadge>(capacity)
         existing.forEach { badge ->
             val key = badge.dedupeKey()
-            if (key !in merged) merged[key] = pool.getOrPut(key) { badge }
+            if (key !in merged) merged[key] = badge
         }
         matched.forEach { badge ->
             val key = badge.dedupeKey()
-            if (key !in merged) merged[key] = badge // already pooled
+            if (key !in merged) merged[key] = badge
         }
         return merged.values.toList()
     }

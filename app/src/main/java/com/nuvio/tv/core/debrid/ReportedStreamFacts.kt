@@ -9,7 +9,9 @@ import java.util.Locale
 object ReportedStreamFacts {
     private const val MAX_TEXT = 20_000
     private const val MAX_BITRATE = 10_000_000_000L
-    private val defaults = DebridSettings()
+    private val channelLayouts = listOf("7.1", "6.1", "5.1", "2.1", "2.0", "1.0")
+        .associateWith { Regex("(?<![A-Za-z0-9.])${Regex.escape(it)}(?![A-Za-z0-9.])") }
+    private val stereo = Regex("(?i)(?<![A-Za-z0-9])stereo(?![A-Za-z0-9])")
     private val bitrate = Regex("(?<![A-Za-z0-9.+-])([0-9]{1,6}(?:\\.[0-9]{1,6})?)\\s*(Mbps|Mbit/s|kbps|kbit/s|Gbps|Gbit/s)(?![A-Za-z/])", RegexOption.IGNORE_CASE)
     private val fps = Regex("(?<![A-Za-z0-9])([0-9]{1,3}(?:\\.[0-9]{1,3})?)[ ._-]*fps(?![A-Za-z])", RegexOption.IGNORE_CASE)
     private val episode = Regex("(?:^|[^a-z0-9])(?:s[0-9]{1,3}(?:e[0-9]{1,4})+|[0-9]{1,3}x[0-9]{1,4}|e[0-9]{1,4})(?:[^a-z0-9]|$)", RegexOption.IGNORE_CASE)
@@ -30,12 +32,8 @@ object ReportedStreamFacts {
 
     fun qualitySummary(stream: Stream): String? {
         val text = text(stream)
-        // Keep the established release parser, including behaviorHints.filename which its
-        // normal text gatherer omits. Remove native facts so checked dimensions never leak
-        // into a row explicitly labelled reported/unverified.
-        val claim = stream.copy(name = null, title = text, description = null, quality = null,
-            clientResolve = null, behaviorHints = null, debridCacheStatus = null, nativeFileMetadata = null)
-        val facts = DirectDebridStreamFilter.facts(claim, defaults)
+        // The release text includes behaviorHints.filename but never inspected file metadata.
+        val facts = DirectDebridStreamFilter.reportedFormats(text)
         val values = mutableListOf<String>()
         facts.resolution.takeUnless { it == DebridStreamResolution.UNKNOWN }?.let {
             values += if (it == DebridStreamResolution.P2160) "4K (2160p)" else it.label
@@ -50,10 +48,13 @@ object ReportedStreamFacts {
         if (DebridStreamVisualTag.TEN_BIT in visual) values += "10bit"
         facts.audioTags.filterNot { it == DebridStreamAudioTag.UNKNOWN }.map { it.label }.distinct().take(3).let(values::addAll)
         // Explicit layout tokens only. A filename's 6ch claim does not prove an LFE.
-        listOf("7.1", "6.1", "5.1", "2.1", "2.0", "1.0").filter {
-            Regex("(?<![A-Za-z0-9.])${Regex.escape(it)}(?![A-Za-z0-9.])").containsMatchIn(text)
-        }.take(3).let(values::addAll)
-        if (Regex("(?i)(?<![A-Za-z0-9])stereo(?![A-Za-z0-9])").containsMatchIn(text) && "2.0" !in values) values += "Stereo"
+        var layouts = 0
+        for ((label, pattern) in channelLayouts) {
+            if (!pattern.containsMatchIn(text)) continue
+            values += label
+            if (++layouts == 3) break
+        }
+        if (stereo.containsMatchIn(text) && "2.0" !in values) values += "Stereo"
         fps.findAll(text).take(8).mapNotNull { match ->
             match.groupValues[1].toBigDecimalOrNull()?.takeIf { it > BigDecimal.ZERO && it <= BigDecimal(240) }
         }.firstOrNull()?.let { values += "${it.stripTrailingZeros().toPlainString()} fps" }

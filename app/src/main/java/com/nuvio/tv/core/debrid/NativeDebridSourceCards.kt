@@ -9,6 +9,12 @@ import java.util.Locale
 /** Display eligibility only. Native service resolution and final playback grants remain required. */
 object NativeDebridSourceCards {
     private val hash = Regex("[a-fA-F0-9]{40}|[a-zA-Z2-7]{32}")
+    private val hexHash = Regex("(?i)[a-f0-9]{40}")
+    private val hiddenBrand = Regex("(?i)\\bMagnify\\s+Scrapers\\b")
+    private val repeatedSeparator = Regex("\\s*[|•]\\s*(?:[|•]\\s*)+")
+    private val whitespace = Regex("\\s+")
+    private val nonBadgeCharacter = Regex("[^A-Z0-9+]")
+    private val videoSuffix = Regex("(?i)\\.(?:mkv|mp4|avi|m4v|ts)$")
     private val seedCount = Regex("(?i)(?:^|(?<=[|•]))\\s*(?:seeds?|seeders?)\\s*[:=]\\s*[0-9][0-9,.]*\\s*(?=$|[|•])")
     private val countThenSeeds = Regex("(?i)(?:^|(?<=[|•]))\\s*[0-9][0-9,.]*\\s+seed(?:er)?s?\\s*(?=$|[|•])")
     private val seedEmoji = Regex("👤\\s*[0-9][0-9,.]*\\s*")
@@ -41,8 +47,8 @@ object NativeDebridSourceCards {
     /** Remove labelled count fields/known provider emoji, never generic film-title words. */
     fun displayText(value: String?): String? = value?.lineSequence()?.map { line ->
         seedEmoji.replace(countThenSeeds.replace(seedCount.replace(line, ""), ""), "")
-            .replace(Regex("(?i)\\bMagnify\\s+Scrapers\\b"), "")
-            .replace(Regex("\\s*[|•]\\s*(?:[|•]\\s*)+"), " | ")
+            .replace(hiddenBrand, "")
+            .replace(repeatedSeparator, " | ")
             .trim().trim('|', '•').trim()
     }?.filter(String::isNotEmpty)?.joinToString("\n")?.takeIf(String::isNotEmpty)
 
@@ -50,21 +56,30 @@ object NativeDebridSourceCards {
     fun displayDescription(stream: Stream): String? =
         displayText(stream.getDisplayDescription()) ?: displayText(stream.title)
 
-    data class CompactDisplay(val title: String?, val description: String?)
+    data class CompactDisplay(val title: String?, val description: String?, val badges: List<StreamBadge>) {
+        /** Remove whole, already-visible facts only. Keep filenames, notes and the full details intact. */
+        fun descriptionBelow(visibleQuality: String?): String? {
+            if (description == null || visibleQuality.isNullOrBlank()) return description
+            val facts = visibleQuality.split(" · ")
+            return description.splitToSequence(" · ")
+                .filterNot { part -> facts.any { it.equals(part, ignoreCase = true) } }
+                .joinToString(" · ").takeIf { it.isNotBlank() }
+        }
+    }
 
     /** A bounded card projection only: the full text and every resolver field stay on Stream. */
     fun compactDisplay(stream: Stream, fileSizeShownInBadges: Boolean = false): CompactDisplay {
         val badges = compactBadges(stream.badges)
         val badgeKeys = badges.mapTo(hashSetOf()) { displayKey(it.name) }
         val knownHash = stream.getEffectiveInfoHash()
-        fun pureHash(value: String) = Regex("(?i)[a-f0-9]{40}").matches(value) ||
+        fun pureHash(value: String) = hexHash.matches(value) ||
             knownHash?.equals(value, ignoreCase = true) == true
         val seen = hashSetOf<String>()
         val lines = displayDescription(stream).orEmpty().lineSequence().take(32)
-            .map { it.trim().replace(Regex("\\s+"), " ") }
+            .map { it.trim().replace(whitespace, " ") }
             .filter { it.isNotBlank() && !pureHash(it) && !readyLine.matches(it) }
             .filter { seen.add(displayKey(it)) }.toList()
-        val originalName = displayText(stream.getDisplayNameOrNull())?.replace(Regex("\\s+"), " ")
+        val originalName = displayText(stream.getDisplayNameOrNull())?.replace(whitespace, " ")
             ?.takeUnless(::pureHash)
         val redundantServiceName = badges.any { it.tagStyle.startsWith("native-service:") } &&
             originalName?.let { serviceHeading.matches(it) } == true
@@ -75,14 +90,14 @@ object NativeDebridSourceCards {
             val key = displayKey(line)
             key == titleKey || key in badgeKeys || fileSizeShownInBadges && sizeLine.matches(line)
         }.joinToString(" · ").takeIf { it.isNotBlank() }
-        return CompactDisplay(title, details)
+        return CompactDisplay(title, details, badges)
     }
 
     /** Native provider labels stay first; overlapping generic tags add no extra rows. */
     fun compactBadges(badges: List<StreamBadge>): List<StreamBadge> {
         val visible = badges.filterNot { isSeederBadge(it.name) || !visibleAddonName(it.name) }
             .distinctBy { if (it.name.isBlank()) it.imageURL else it.name.trim().lowercase(Locale.ROOT) }
-        fun key(value: String) = value.uppercase(Locale.ROOT).replace(Regex("[^A-Z0-9+]"), "")
+        fun key(value: String) = value.uppercase(Locale.ROOT).replace(nonBadgeCharacter, "")
         val names = visible.mapTo(hashSetOf()) { key(it.name) }
         return visible.filterNot { badge -> when (key(badge.name)) {
             "HDR" -> names.any { it.startsWith("HDR10") || it.startsWith("DOLBYVISION") || it == "DV" || it == "HLG" }
@@ -95,12 +110,12 @@ object NativeDebridSourceCards {
     private val readyLine = Regex("(?i)^(?:Not\\s+)?Ready(?:\\s*\\([A-Za-z][A-Za-z /+.-]{0,79}\\))?$")
     private val sizeLine = Regex("(?i)^[0-9]+(?:[.,][0-9]+)?\\s*(?:[KMGT]i?B|bytes?)$")
     private val serviceHeading = Regex("(?i)^(?:(?:4K|QHD|FHD|HD|Direct)\\s+)?(?:RD|TB|AD|PM|Automatic|Debrid)(?:\\s*/\\s*(?:RD|TB|AD|PM))*\\s+Instant$")
-    private fun displayKey(value: String) = value.trim().replace(Regex("(?i)\\.(?:mkv|mp4|avi|m4v|ts)$"), "")
+    private fun displayKey(value: String) = value.trim().replace(videoSuffix, "")
         .filter(Char::isLetterOrDigit).lowercase(Locale.ROOT)
 
     /** Hide this aggregator's branding without changing source identity or discovery. */
     fun visibleAddonName(name: String?): Boolean = !name.orEmpty().trim()
-        .replace(Regex("\\s+"), " ").equals("Magnify Scrapers", ignoreCase = true)
+        .replace(whitespace, " ").equals("Magnify Scrapers", ignoreCase = true)
 
     fun isSeederBadge(name: String): Boolean = seederBadge.matches(name.trim()) || seedEmoji.matches(name.trim())
 }
