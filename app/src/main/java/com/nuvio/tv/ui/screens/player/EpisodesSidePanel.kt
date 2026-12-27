@@ -62,6 +62,10 @@ import androidx.tv.material3.ExperimentalTvMaterial3Api
 import androidx.tv.material3.Card
 import androidx.tv.material3.CardDefaults
 import com.nuvio.tv.domain.model.Stream
+import com.nuvio.tv.ui.components.RetainSourceRowFocus
+import com.nuvio.tv.ui.components.rememberSourceRowKeys
+import com.nuvio.tv.ui.components.rememberSourceRowRequester
+import com.nuvio.tv.ui.components.InitialSourceFocus
 import com.nuvio.tv.domain.model.Video
 import com.nuvio.tv.ui.theme.NuvioPrimitives
 import com.nuvio.tv.ui.theme.NuvioTheme
@@ -108,6 +112,7 @@ internal fun EpisodesSidePanel(
     onOpenSettings: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
+    var closeButtonHasFocus by remember { mutableStateOf(false) }
     LaunchedEffect(
         uiState.showEpisodeStreams
     ) {
@@ -146,6 +151,7 @@ internal fun EpisodesSidePanel(
 
                     DialogButton(
                         text = stringResource(R.string.episodes_panel_close),
+                        modifier = Modifier.onFocusChanged { closeButtonHasFocus = it.isFocused },
                         onClick = onClose,
                         isPrimary = false
                     )
@@ -156,6 +162,7 @@ internal fun EpisodesSidePanel(
                 if (uiState.showEpisodeStreams) {
                     EpisodeStreamsView(
                         uiState = uiState,
+                        closeButtonHasFocus = closeButtonHasFocus,
                         onBackToEpisodes = onBackToEpisodes,
                         onReload = onReloadEpisodeStreams,
                         onAddonFilterSelected = onAddonFilterSelected,
@@ -178,6 +185,7 @@ internal fun EpisodesSidePanel(
 @Composable
 private fun EpisodeStreamsView(
     uiState: PlayerUiState,
+    closeButtonHasFocus: Boolean,
     onBackToEpisodes: () -> Unit,
     onReload: () -> Unit,
     onAddonFilterSelected: (String?) -> Unit,
@@ -188,7 +196,6 @@ private fun EpisodeStreamsView(
     val streamListState = rememberLazyListState()
     var userMovedFromFirstResult by remember { mutableStateOf(false) }
     var firstResultFocusAssigned by remember { mutableStateOf(false) }
-    var firstStreamFocusRequestId by remember { mutableStateOf(0) }
     var listHasFocus by remember { mutableStateOf(false) }
     val scope = rememberCoroutineScope()
     var focusJob by remember { mutableStateOf<kotlinx.coroutines.Job?>(null) }
@@ -215,81 +222,57 @@ private fun EpisodeStreamsView(
         }
     }
 
-    val streamKeys = remember(uiState.episodeFilteredStreams) {
-        val seen = mutableMapOf<String, Int>()
-        uiState.episodeFilteredStreams.map { stream ->
-            val base = stream.stableKey(0)
-            val count = seen.getOrDefault(base, 0)
-            seen[base] = count + 1
-            stream.stableKey(count)
-        }
-    }
+    val streamKeys = rememberSourceRowKeys(uiState.episodeFilteredStreams)
     val firstStreamKey = streamKeys.firstOrNull()
     val latestStreamKeys = rememberUpdatedState(streamKeys)
     val streamFocusRequesters = remember { mutableMapOf<String, FocusRequester>() }
-    streamKeys.forEach { key ->
-        streamFocusRequesters.getOrPut(key) { /* The remembered map preserves identity. */ @Suppress("RememberInComposition") FocusRequester() }
-    }
-    var firstCardHasFocus by remember(firstStreamKey) { mutableStateOf(false) }
-
     var focusedStreamKey by remember { mutableStateOf<String?>(null) }
     var backButtonHasFocus by remember { mutableStateOf(false) }
+    val headerHasFocus = backButtonHasFocus || closeButtonHasFocus
     var chipsHasFocus by remember { mutableStateOf(false) }
     var recoveryActionsHaveFocus by remember { mutableStateOf(false) }
     val retryFocusRequester = remember { FocusRequester() }
+    val showPartialRetry = uiState.episodeStreamsError != null && uiState.episodeFilteredStreams.isNotEmpty() &&
+        !uiState.isLoadingEpisodeStreams && uiState.episodeResolutionFailure == null
+    fun retrySearch() {
+        focusJob?.cancel()
+        userMovedFromFirstResult = false
+        firstResultFocusAssigned = false
+        onReload()
+    }
     val waitingForProviders = uiState.episodeStreamsError == null && uiState.episodeSourceChips.any { chip ->
         chip.status == SourceChipStatus.LOADING &&
             (uiState.episodeSelectedAddonFilter == null || chip.name == uiState.episodeSelectedAddonFilter)
     }
     val terminalEmpty = !uiState.isLoadingEpisodeStreams && !waitingForProviders &&
         uiState.episodeFilteredStreams.isEmpty() && uiState.episodeResolutionFailure == null
-    LaunchedEffect(terminalEmpty, userMovedFromFirstResult, backButtonHasFocus, chipsHasFocus) {
-        if (!terminalEmpty || userMovedFromFirstResult || backButtonHasFocus || chipsHasFocus) return@LaunchedEffect
+    LaunchedEffect(terminalEmpty, userMovedFromFirstResult, headerHasFocus, chipsHasFocus) {
+        if (!terminalEmpty || userMovedFromFirstResult || headerHasFocus || chipsHasFocus) return@LaunchedEffect
         repeat(12) {
             withFrameNanos { }
-            if (userMovedFromFirstResult || backButtonHasFocus || chipsHasFocus) return@LaunchedEffect
+            if (userMovedFromFirstResult || headerHasFocus || chipsHasFocus) return@LaunchedEffect
             if (runCatching { retryFocusRequester.requestFocus() }.getOrDefault(false)) return@LaunchedEffect
         }
     }
 
-    LaunchedEffect(streamKeys, focusedStreamKey, listHasFocus, backButtonHasFocus, chipsHasFocus) {
-        if (!listHasFocus || backButtonHasFocus || chipsHasFocus || recoveryActionsHaveFocus) return@LaunchedEffect
-        val key = focusedStreamKey ?: return@LaunchedEffect
-        val newIndex = streamKeys.indexOf(key)
-        if (newIndex < 0) return@LaunchedEffect
-        val firstVisible = streamListState.firstVisibleItemIndex
-        val lastVisible = streamListState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: firstVisible
-        if (newIndex < firstVisible || newIndex > lastVisible) {
-            streamListState.scrollToItem(newIndex)
-        }
-        if (backButtonHasFocus || chipsHasFocus || recoveryActionsHaveFocus) return@LaunchedEffect
-        val requester = streamFocusRequesters[key]
-        if (requester != null) {
-            withFrameNanos { }
-            if (!listHasFocus || backButtonHasFocus || chipsHasFocus || recoveryActionsHaveFocus || focusedStreamKey != key) return@LaunchedEffect
-            runCatching { requester.requestFocus() }
-        }
-    }
+    RetainSourceRowFocus(
+        keys = streamKeys,
+        provider = uiState.episodeSelectedAddonFilter,
+        focusedKey = focusedStreamKey,
+        listHadFocus = listHasFocus,
+        enabled = !headerHasFocus && !chipsHasFocus && !recoveryActionsHaveFocus,
+        list = streamListState,
+        requesters = streamFocusRequesters
+    )
 
-    LaunchedEffect(uiState.isLoadingEpisodeStreams, firstStreamKey, userMovedFromFirstResult, firstResultFocusAssigned, uiState.episodeResolutionFailure) {
-        if (uiState.episodeResolutionFailure == null && !uiState.isLoadingEpisodeStreams && firstStreamKey != null &&
-            !userMovedFromFirstResult && !firstResultFocusAssigned
-        ) {
-            firstResultFocusAssigned = true
-            firstStreamFocusRequestId += 1
-        }
-    }
-
-    LaunchedEffect(firstStreamFocusRequestId, uiState.episodeResolutionFailure) {
-        val requestedKey = firstStreamKey
-        if (firstStreamFocusRequestId <= 0 || requestedKey == null || uiState.episodeResolutionFailure != null) return@LaunchedEffect
-        streamListState.scrollToItem(0)
-        repeat(30) {
-            withFrameNanos { }
-            if (firstCardHasFocus) return@LaunchedEffect
-            runCatching { streamFocusRequesters.getValue(requestedKey).requestFocus() }
-        }
-    }
+    InitialSourceFocus(
+        enabled = !uiState.isLoadingEpisodeStreams && uiState.episodeResolutionFailure == null &&
+            !userMovedFromFirstResult && !firstResultFocusAssigned && !headerHasFocus && !chipsHasFocus,
+        firstKey = firstStreamKey,
+        list = streamListState,
+        requesters = streamFocusRequesters,
+        onAssigned = { firstResultFocusAssigned = true }
+    )
 
     fun requestChipFocus(index: Int) {
         if (index !in chipFocusRequesters.indices) return
@@ -389,11 +372,7 @@ private fun EpisodeStreamsView(
                 selectedAddon = uiState.episodeSelectedAddonFilter,
                 isStillFetching = uiState.isLoadingEpisodeStreams ||
                     uiState.episodeSourceChips.any { it.status == SourceChipStatus.LOADING },
-                onRefresh = {
-                    userMovedFromFirstResult = false
-                    firstResultFocusAssigned = false
-                    onReload()
-                },
+                onRefresh = ::retrySearch,
                 onAddonSelected = { onAddonFilterSelectedGuarded(it) },
                 externalFocusRequesters = chipFocusRequesters,
                 externalOrderedNames = orderedAddonNames,
@@ -424,23 +403,18 @@ private fun EpisodeStreamsView(
                 focusJob = scope.coroutineLaunch {
                     repeat(3) {
                         val index = latestStreamKeys.value.indexOf(key)
-                        if (index < 0 || backButtonHasFocus || chipsHasFocus) return@coroutineLaunch
+                        if (index < 0 || headerHasFocus || chipsHasFocus) return@coroutineLaunch
                         streamListState.scrollToItem(index)
                         withFrameNanos { }
-                        if (backButtonHasFocus || chipsHasFocus) return@coroutineLaunch
+                        if (headerHasFocus || chipsHasFocus) return@coroutineLaunch
                         if (runCatching { streamFocusRequesters[key]?.requestFocus() }.getOrNull() == true) return@coroutineLaunch
                     }
                 }
-            }, onReload = {
-                focusJob?.cancel()
-                userMovedFromFirstResult = false
-                firstResultFocusAssigned = false
-                onReload()
-            }, onOpenSettings = onOpenSettings,
+            }, onReload = ::retrySearch, onOpenSettings = onOpenSettings,
             modifier = Modifier.onFocusChanged { recoveryActionsHaveFocus = it.hasFocus })
     }
 
-    // --- Content ---
+    if (showPartialRetry) SourcePanelPartialError(retryFocusRequester, ::retrySearch)
     when {
         (uiState.isLoadingEpisodeStreams || waitingForProviders) && uiState.episodeFilteredStreams.isEmpty() -> {
             Box(
@@ -458,7 +432,7 @@ private fun EpisodeStreamsView(
             }
         }
 
-        uiState.episodeStreamsError != null -> {
+        uiState.episodeStreamsError != null && uiState.episodeFilteredStreams.isEmpty() -> {
             Text(
                 text = uiState.episodeStreamsError,
                 style = MaterialTheme.typography.bodyLarge,
@@ -544,7 +518,7 @@ private fun EpisodeStreamsView(
                 }) { index, stream ->
                     StreamItem(
                         stream = stream,
-                        focusRequester = streamFocusRequesters.getValue(streamKeys[index]),
+                        focusRequester = rememberSourceRowRequester(streamKeys[index], streamFocusRequesters),
                         showFileSizeBadges = uiState.showFileSizeBadges,
                         showAddonLogo = uiState.showAddonLogo,
                         badgePlacement = uiState.streamBadgePlacement,
@@ -553,14 +527,12 @@ private fun EpisodeStreamsView(
                             if (focused) {
                                 focusedStreamKey = streamKeys[index]
                             }
-                            if (index == 0) {
-                                firstCardHasFocus = focused
-                            }
                         },
                         onUpKey = if (index == 0) {{
                             val idx = if (uiState.episodeSelectedAddonFilter == null) 1
                                       else orderedAddonNames.indexOf(uiState.episodeSelectedAddonFilter) + 2
-                            if (orderedAddonNames.isNotEmpty()) requestChipFocus(idx)
+                            if (showPartialRetry) runCatching { retryFocusRequester.requestFocus() }
+                            else if (orderedAddonNames.isNotEmpty()) requestChipFocus(idx)
                             else runCatching { backButtonFocusRequester.requestFocus() }
                         }} else null
                     )
@@ -572,12 +544,7 @@ private fun EpisodeStreamsView(
         Spacer(Modifier.height(NuvioTheme.spacing.md))
         DialogButton(text = stringResource(R.string.stream_retry), isPrimary = true,
             modifier = Modifier.focusRequester(retryFocusRequester),
-            onClick = {
-                focusJob?.cancel()
-                userMovedFromFirstResult = false
-                firstResultFocusAssigned = false
-                onReload()
-            })
+            onClick = ::retrySearch)
     }
 }
 

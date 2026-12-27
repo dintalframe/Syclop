@@ -51,6 +51,10 @@ import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.input.key.key
 import androidx.compose.ui.input.key.onKeyEvent
 import com.nuvio.tv.domain.model.Stream
+import com.nuvio.tv.ui.components.RetainSourceRowFocus
+import com.nuvio.tv.ui.components.rememberSourceRowKeys
+import com.nuvio.tv.ui.components.rememberSourceRowRequester
+import com.nuvio.tv.ui.components.InitialSourceFocus
 import com.nuvio.tv.ui.components.LoadingIndicator
 import com.nuvio.tv.ui.components.SourceChipStatus
 import com.nuvio.tv.ui.components.SourceResolutionRecovery
@@ -80,7 +84,6 @@ internal fun StreamSourcesSidePanel(
     val streamListState = rememberLazyListState()
     var userMovedFromFirstResult by remember { mutableStateOf(false) }
     var firstResultFocusAssigned by remember { mutableStateOf(false) }
-    var firstStreamFocusRequestId by remember { mutableStateOf(0) }
     var listHasFocus by remember { mutableStateOf(false) }
     val scope = rememberCoroutineScope()
     var focusJob by remember { mutableStateOf<kotlinx.coroutines.Job?>(null) }
@@ -107,28 +110,23 @@ internal fun StreamSourcesSidePanel(
         }
     }
 
-    val streamKeys = remember(uiState.sourceFilteredStreams) {
-        val seen = mutableMapOf<String, Int>()
-        uiState.sourceFilteredStreams.map { stream ->
-            val base = stream.stableKey(0)
-            val count = seen.getOrDefault(base, 0)
-            seen[base] = count + 1
-            stream.stableKey(count)
-        }
-    }
+    val streamKeys = rememberSourceRowKeys(uiState.sourceFilteredStreams)
     val firstStreamKey = streamKeys.firstOrNull()
     val latestStreamKeys = rememberUpdatedState(streamKeys)
     val streamFocusRequesters = remember { mutableMapOf<String, FocusRequester>() }
-    streamKeys.forEach { key ->
-        streamFocusRequesters.getOrPut(key) { /* The remembered map preserves identity. */ @Suppress("RememberInComposition") FocusRequester() }
-    }
-    var firstCardHasFocus by remember(firstStreamKey) { mutableStateOf(false) }
-
     var focusedStreamKey by remember { mutableStateOf<String?>(null) }
     var closeButtonHasFocus by remember { mutableStateOf(false) }
     var chipsHasFocus by remember { mutableStateOf(false) }
     var recoveryActionsHaveFocus by remember { mutableStateOf(false) }
     val retryFocusRequester = remember { FocusRequester() }
+    val showPartialRetry = uiState.sourceStreamsError != null && uiState.sourceFilteredStreams.isNotEmpty() &&
+        !uiState.isLoadingSourceStreams && uiState.sourceResolutionFailure == null
+    fun retrySearch() {
+        focusJob?.cancel()
+        userMovedFromFirstResult = false
+        firstResultFocusAssigned = false
+        onReload()
+    }
     val waitingForProviders = uiState.sourceStreamsError == null && uiState.sourceChips.any { chip ->
         chip.status == SourceChipStatus.LOADING &&
             (uiState.sourceSelectedAddonFilter == null || chip.name == uiState.sourceSelectedAddonFilter)
@@ -146,47 +144,24 @@ internal fun StreamSourcesSidePanel(
         }
     }
 
-    LaunchedEffect(streamKeys, focusedStreamKey, listHasFocus, closeButtonHasFocus, chipsHasFocus) {
-        if (!listHasFocus || closeButtonHasFocus || chipsHasFocus || recoveryActionsHaveFocus) return@LaunchedEffect
-        val key = focusedStreamKey ?: return@LaunchedEffect
-        val newIndex = streamKeys.indexOf(key)
-        if (newIndex < 0) return@LaunchedEffect
-        val firstVisible = streamListState.firstVisibleItemIndex
-        val lastVisible = streamListState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: firstVisible
-        if (newIndex < firstVisible || newIndex > lastVisible) {
-            streamListState.scrollToItem(newIndex)
-        }
-        val requester = streamFocusRequesters[key]
-        if (requester != null) {
-            withFrameNanos { }
-            if (!listHasFocus || closeButtonHasFocus || chipsHasFocus || recoveryActionsHaveFocus || focusedStreamKey != key) return@LaunchedEffect
-            runCatching { requester.requestFocus() }
-        }
-    }
+    RetainSourceRowFocus(
+        keys = streamKeys,
+        provider = uiState.sourceSelectedAddonFilter,
+        focusedKey = focusedStreamKey,
+        listHadFocus = listHasFocus,
+        enabled = !closeButtonHasFocus && !chipsHasFocus && !recoveryActionsHaveFocus,
+        list = streamListState,
+        requesters = streamFocusRequesters
+    )
 
-    // Request initial focus when loading finishes and streams are available,
-    // only if the user has not navigated away or focused the chips row.
-    LaunchedEffect(uiState.isLoadingSourceStreams, firstStreamKey, userMovedFromFirstResult, firstResultFocusAssigned, closeButtonHasFocus, chipsHasFocus, uiState.sourceResolutionFailure) {
-        if (uiState.sourceResolutionFailure == null && !uiState.isLoadingSourceStreams && firstStreamKey != null &&
-            !userMovedFromFirstResult && !firstResultFocusAssigned && !closeButtonHasFocus && !chipsHasFocus
-        ) {
-            firstResultFocusAssigned = true
-            firstStreamFocusRequestId += 1
-        }
-    }
-
-    LaunchedEffect(firstStreamFocusRequestId, userMovedFromFirstResult, closeButtonHasFocus, chipsHasFocus, uiState.sourceResolutionFailure) {
-        val requestedKey = firstStreamKey
-        if (firstStreamFocusRequestId <= 0 || requestedKey == null ||
-            userMovedFromFirstResult || closeButtonHasFocus || chipsHasFocus || uiState.sourceResolutionFailure != null
-        ) return@LaunchedEffect
-        streamListState.scrollToItem(0)
-        repeat(30) {
-            withFrameNanos { }
-            if (firstCardHasFocus || userMovedFromFirstResult || closeButtonHasFocus || chipsHasFocus) return@LaunchedEffect
-            runCatching { streamFocusRequesters.getValue(requestedKey).requestFocus() }
-        }
-    }
+    InitialSourceFocus(
+        enabled = !uiState.isLoadingSourceStreams && uiState.sourceResolutionFailure == null &&
+            !userMovedFromFirstResult && !firstResultFocusAssigned && !closeButtonHasFocus && !chipsHasFocus,
+        firstKey = firstStreamKey,
+        list = streamListState,
+        requesters = streamFocusRequesters,
+        onAssigned = { firstResultFocusAssigned = true }
+    )
 
     fun requestChipFocus(index: Int) {
         if (index !in chipFocusRequesters.indices) return
@@ -329,11 +304,7 @@ internal fun StreamSourcesSidePanel(
                         selectedAddon = uiState.sourceSelectedAddonFilter,
                         isStillFetching = uiState.isLoadingSourceStreams ||
                             uiState.sourceChips.any { it.status == SourceChipStatus.LOADING },
-                        onRefresh = {
-                            userMovedFromFirstResult = false
-                            firstResultFocusAssigned = false
-                            onReload()
-                        },
+                        onRefresh = ::retrySearch,
                         onAddonSelected = { onAddonFilterSelectedGuarded(it) },
                         externalFocusRequesters = chipFocusRequesters,
                         externalOrderedNames = orderedAddonNames,
@@ -370,15 +341,11 @@ internal fun StreamSourcesSidePanel(
                                 if (runCatching { streamFocusRequesters[key]?.requestFocus() }.getOrNull() == true) return@coroutineLaunch
                             }
                         }
-                    }, onReload = {
-                        focusJob?.cancel()
-                        userMovedFromFirstResult = false
-                        firstResultFocusAssigned = false
-                        onReload()
-                    }, onOpenSettings = onOpenSettings,
+                    }, onReload = ::retrySearch, onOpenSettings = onOpenSettings,
                     modifier = Modifier.onFocusChanged { recoveryActionsHaveFocus = it.hasFocus })
             }
 
+            if (showPartialRetry) SourcePanelPartialError(retryFocusRequester, ::retrySearch)
             when {
                 (uiState.isLoadingSourceStreams || waitingForProviders) && uiState.sourceFilteredStreams.isEmpty() -> {
                     Box(
@@ -396,7 +363,7 @@ internal fun StreamSourcesSidePanel(
                     }
                 }
 
-                uiState.sourceStreamsError != null -> {
+                uiState.sourceStreamsError != null && uiState.sourceFilteredStreams.isEmpty() -> {
                     Text(
                         text = uiState.sourceStreamsError,
                         style = MaterialTheme.typography.bodyLarge,
@@ -514,7 +481,7 @@ internal fun StreamSourcesSidePanel(
                         }) { index, stream ->
                             StreamItem(
                                 stream = stream,
-                                focusRequester = streamFocusRequesters.getValue(streamKeys[index]),
+                                focusRequester = rememberSourceRowRequester(streamKeys[index], streamFocusRequesters),
                                 isCurrentStream = index == currentStreamIndex,
                                 showFileSizeBadges = uiState.showFileSizeBadges,
                                 showAddonLogo = uiState.showAddonLogo,
@@ -524,14 +491,12 @@ internal fun StreamSourcesSidePanel(
                                     if (focused) {
                                         focusedStreamKey = streamKeys[index]
                                     }
-                                    if (index == 0) {
-                                        firstCardHasFocus = focused
-                                    }
                                 },
                                 onUpKey = if (index == 0) {{
                                     val idx = if (uiState.sourceSelectedAddonFilter == null) 1
                                               else orderedAddonNames.indexOf(uiState.sourceSelectedAddonFilter) + 2
-                                    if (orderedAddonNames.isNotEmpty()) requestChipFocus(idx)
+                                    if (showPartialRetry) runCatching { retryFocusRequester.requestFocus() }
+                                    else if (orderedAddonNames.isNotEmpty()) requestChipFocus(idx)
                                     else runCatching { closeButtonFocusRequester.requestFocus() }
                                 }} else null
                             )
@@ -544,16 +509,26 @@ internal fun StreamSourcesSidePanel(
                 DialogButton(
                     text = stringResource(R.string.stream_retry),
                     isPrimary = true,
-                    onClick = {
-                        focusJob?.cancel()
-                        userMovedFromFirstResult = false
-                        firstResultFocusAssigned = false
-                        onReload()
-                    },
+                    onClick = ::retrySearch,
                     modifier = Modifier.focusRequester(retryFocusRequester)
                 )
             }
         }
+    }
+}
+
+@Composable
+internal fun SourcePanelPartialError(retryFocus: FocusRequester, onRetry: () -> Unit) {
+    Row(
+        modifier = Modifier.fillMaxWidth().padding(bottom = NuvioTheme.spacing.sm),
+        horizontalArrangement = Arrangement.spacedBy(NuvioTheme.spacing.md),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Text(stringResource(R.string.source_search_interrupted), modifier = Modifier.weight(1f),
+            style = MaterialTheme.typography.bodyMedium,
+            color = NuvioTheme.colors.TextSecondary, maxLines = 2, overflow = TextOverflow.Ellipsis)
+        DialogButton(stringResource(R.string.stream_retry), onClick = onRetry, isPrimary = false,
+            modifier = Modifier.focusRequester(retryFocus))
     }
 }
 

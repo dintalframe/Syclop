@@ -167,7 +167,7 @@ class SourceRepairTvTest {
         onStreamSelected: (Stream, String, Int) -> Unit = { _, _, _ -> }) {
         compose.setContent {
             NuvioTheme {
-                RightStreamSection(isLoading = false, resumeText = null, error = null,
+                RightStreamSection(isLoading = false, error = null,
                     searchDiagnostics = emptyList(), streams = sources(), availableAddons = listOf("Fixture"),
                     sourceChips = listOf(SourceChipItem("Fixture", SourceChipStatus.SUCCESS)),
                     selectedAddonFilter = null, showFileSizeBadges = false, showAddonLogo = false,

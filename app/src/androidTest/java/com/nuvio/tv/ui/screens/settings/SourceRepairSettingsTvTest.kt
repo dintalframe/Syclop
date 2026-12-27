@@ -102,7 +102,7 @@ class SourceRepairSettingsTvTest {
                                     Column(Modifier.fillMaxSize()) {
                                         Text(sourceContext)
                                         returnedMaxResults.value?.let { Text("Returned max results: $it") }
-                                        RightStreamSection(isLoading = false, resumeText = null, error = null,
+                                        RightStreamSection(isLoading = false, error = null,
                                             searchDiagnostics = emptyList(), streams = emptyList(),
                                             availableAddons = listOf("Fixture sources"),
                                             sourceChips = listOf(SourceChipItem("Fixture sources", SourceChipStatus.SUCCESS)),

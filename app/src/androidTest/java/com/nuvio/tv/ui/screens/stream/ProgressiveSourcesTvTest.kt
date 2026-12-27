@@ -77,6 +77,25 @@ class ProgressiveSourcesTvTest {
             .assertIsDisplayed().assertIsFocused()
     }
 
+    @Test fun interruptedSearchKeepsAvailableRowsPlayableAndOffersRetry() {
+        val source = source("Playable result", 'b')
+        val chosen = mutableListOf<Stream>()
+        var retries = 0
+        show(streams = { listOf(source) }, error = "Interrupted provider",
+            onRetry = { retries++ }, onSelected = { row, _, _ -> chosen += row })
+        compose.onNodeWithText("Playable result").assertIsDisplayed().assertIsFocused()
+        compose.mainClock.advanceTimeBy(600)
+        capture("source-interrupted-playable")
+        instrumentation.sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_CENTER)
+        compose.runOnIdle { assertEquals(listOf(source), chosen) }
+
+        val retry = compose.onNodeWithText(instrumentation.targetContext.getString(R.string.stream_retry))
+        instrumentation.sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_UP)
+        retry.assertIsDisplayed().assertIsFocused()
+        instrumentation.sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_CENTER)
+        compose.runOnIdle { assertEquals(1, retries) }
+    }
+
     @Test fun explicitSearchErrorDoesNotOfferFilterReviewForAnOldHiddenCount() {
         show(streams = { emptyList() }, error = "Synthetic search failure", hiddenByPreferencesCount = { 3 })
 
@@ -239,6 +258,60 @@ class ProgressiveSourcesTvTest {
         compose.onNodeWithText("First discovered source").assertIsFocused()
     }
 
+    @Test fun largeBatchKeepsTheRemoteOnTheSourceBeingBrowsed() = updateRows(remove = false)
+    @Test fun sourceRemovalFocusesTheNeighborWithoutStartingIt() = updateRows(remove = true)
+
+    private fun updateRows(remove: Boolean) {
+        val first = source("First result", 'a')
+        val chosen = source("Chosen source", 'b')
+        val next = source("Next result", 'c')
+        val rows = mutableStateOf(listOf(first, chosen, next))
+        val selections = mutableListOf<Stream>()
+        show(streams = { rows.value }, onSelected = { row, _, _ -> selections += row })
+        compose.onNodeWithText("First result").assertIsFocused()
+        instrumentation.sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_DOWN)
+        compose.onNodeWithText("Chosen source").assertIsFocused()
+        compose.runOnIdle {
+            rows.value = if (remove) listOf(first, next) else List(25) { index ->
+                source("Later result $index", 'd').copy(fileIdx = index)
+            } + rows.value
+        }
+        val expected = if (remove) next else chosen
+        compose.onNodeWithText(expected.name!!).assertIsDisplayed().assertIsFocused()
+        compose.runOnIdle { assertEquals(emptyList<Stream>(), selections) }
+        instrumentation.sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_CENTER)
+        compose.runOnIdle { assertEquals(listOf(expected), selections) }
+        if (remove) {
+            compose.runOnIdle { rows.value = listOf(first) }
+            compose.onNodeWithText("First result").assertIsDisplayed().assertIsFocused()
+            compose.runOnIdle { assertEquals(listOf(next), selections) }
+        }
+    }
+
+    @Test fun arrivingPartySourceKeepsTheRemoteOnTheRowBeingBrowsed() {
+        val rows = listOf(source("First result", 'a'), source("My selected source", 'b'))
+        val shared = mutableStateOf<SharedStream?>(null)
+        val chosen = mutableListOf<Stream>()
+        show(streams = { rows }, sharedStream = { shared.value }, onSelected = { row, _, _ -> chosen += row })
+        compose.onNodeWithText("First result").assertIsFocused()
+        instrumentation.sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_DOWN)
+        compose.onNodeWithText("My selected source").assertIsFocused()
+
+        compose.runOnIdle {
+            shared.value = SharedStream("Host", source("New party source", 'c')
+                .copy(url = "https://fixture.invalid/party.mp4", infoHash = null))
+        }
+        compose.onNodeWithText("My selected source").assertIsFocused()
+        instrumentation.sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_CENTER)
+        compose.runOnIdle { assertEquals(listOf(rows[1]), chosen) }
+    }
+
+    @Test fun partySourceCanReceiveInitialFocusBeforeOtherRowsAreReady() {
+        val party = source("First party source", 'c').copy(url = "https://fixture.invalid/party.mp4", infoHash = null)
+        show(streams = { emptyList() }, sharedStream = { SharedStream("Host", party) })
+        compose.onNodeWithText("First party source").assertIsFocused()
+    }
+
     @Test fun remoteRetryFocusesTheFirstRecoveredSource() {
         val streams = mutableStateOf(emptyList<Stream>())
         val diagnostic = SourceSearchDiagnostics(providers = 1, failed = 1, complete = true,
@@ -357,6 +430,7 @@ class ProgressiveSourcesTvTest {
     private fun show(
         streams: () -> List<Stream>,
         error: String? = null,
+        sharedStream: () -> SharedStream? = { null },
         diagnostics: List<SourceSearchDiagnostics> = emptyList(),
         hiddenByPreferencesCount: () -> Int = { 0 },
         sourceChips: () -> List<SourceChipItem> = { listOf(SourceChipItem("Synthetic sources", SourceChipStatus.SUCCESS)) },
@@ -374,12 +448,12 @@ class ProgressiveSourcesTvTest {
             NuvioTheme {
                 val restoring = shouldRestoreFocusedStream()
                 key(restoring) {
-                    RightStreamSection(isLoading = false, resumeText = null, error = error,
+                    RightStreamSection(isLoading = false, error = error,
                         searchDiagnostics = diagnostics, streams = streams(), availableAddons = listOf("Synthetic sources"),
                         sourceChips = sourceChips(),
                         selectedAddonFilter = selectedAddonFilter(), showFileSizeBadges = false, showAddonLogo = false,
                         badgePlacement = StreamBadgePlacement.BOTTOM, onAddonFilterSelected = onAddonFilterSelected, onRefresh = {},
-                        sharedStream = null, partySource = null, onSharedStreamSelected = {}, onStreamSelected = onSelected,
+                        sharedStream = sharedStream(), partySource = null, onSharedStreamSelected = {}, onStreamSelected = onSelected,
                         focusedStreamIndex = focusedStreamIndex(), selectedStreamKey = selectedStreamKey(),
                         shouldRestoreFocusedStream = restoring,
                         onRestoreFocusedStreamHandled = onRestoreFocusedStreamHandled, onRetry = onRetry, hazeState = null,

@@ -28,6 +28,9 @@ import com.nuvio.tv.core.tracking.TrackingScrobbleEvent
 import com.nuvio.tv.core.tracking.buildTrackingMediaReference
 import com.nuvio.tv.core.util.parseRuntimeMinutes
 import com.nuvio.tv.core.streams.StreamBadgePresentation
+import com.nuvio.tv.core.streams.SOURCE_STREAM_PAGE_SIZE
+import com.nuvio.tv.core.streams.sourceStreamPage
+import com.nuvio.tv.core.streams.SourceStreamBadgeWork
 import com.nuvio.tv.core.streams.YouTubeStreamResolver
 import com.nuvio.tv.data.local.PlayerPreference
 import com.nuvio.tv.data.local.PlayerSettings
@@ -58,6 +61,9 @@ import com.nuvio.tv.ui.util.localizedGenreLabel
 import dagger.hilt.android.lifecycle.HiltViewModel
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.coroutineScope
@@ -77,12 +83,12 @@ import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import javax.inject.Inject
 
 private const val TAG = "StreamScreenViewModel"
 private const val DIRECT_AUTOPLAY_HARD_TIMEOUT_MS = 60_000L
-private const val STREAM_FILTER_PAGE_SIZE = 100
 
 @HiltViewModel
 class StreamScreenViewModel @Inject constructor(
@@ -127,10 +133,9 @@ class StreamScreenViewModel @Inject constructor(
     private var streamLoadCompleted = false
     private var sourceChipErrorDismissJob: Job? = null
     private var streamBadgePresentationJob: Job? = null
-    private var streamFilterExpandJob: Job? = null
     private var streamFilterFullList: List<Stream> = emptyList()
     private var streamBadgePresentationRequestId = 0L
-    private var badgedAddonNames: Set<String> = emptySet()
+    private val streamBadgeWork = SourceStreamBadgeWork()
     private var playbackMetaVideos: List<Video>? = null
     private var bitrateJob: Job? = null
     @Volatile private var bitrateSettings: com.nuvio.tv.domain.model.DebridSettings? = null
@@ -269,66 +274,57 @@ class StreamScreenViewModel @Inject constructor(
     }
 
     private fun scheduleStreamBadgePresentation(groups: List<AddonStreams>) {
-        // Only process addon groups that haven't been badged yet
-        val newGroups = groups.filter { it.addonName !in badgedAddonNames }
-        if (newGroups.isEmpty()) return
-
-        // Don't cancel a running job — let it finish its current addons.
-        // After it completes, it will check for any new addons that arrived.
-        if (streamBadgePresentationJob?.isActive == true) return
-
-        streamBadgePresentationJob = viewModelScope.launch(kotlinx.coroutines.Dispatchers.Default) {
-            // Nothing can match without active filters, so skip rebuilding the
-            // stream lists for every chunk.
-            if (!streamBadgePresentation.hasActiveFilters()) {
-                badgedAddonNames = badgedAddonNames + newGroups.map { it.addonName }.toSet()
-                return@launch
-            }
-            var pending = newGroups
-            while (pending.isNotEmpty()) {
-                val allNewStreams = pending.flatMap { it.streams }
-                val chunks = allNewStreams.chunked(5)
-                for (chunk in chunks) {
-                    ensureActive()
-                    val chunkGroup = AddonStreams(addonName = "", addonLogo = null, streams = chunk)
-                    val badgedChunk = streamBadgePresentation.apply(listOf(chunkGroup))
-                        .firstOrNull()?.streams ?: chunk
-                    ensureActive()
-                    val badgedByKey = badgedChunk.associateBy { it.badgeMergeKey() }
+        if (groups.none { it.streams.isNotEmpty() } || streamBadgePresentationJob?.isActive == true) return
+        val requestId = streamBadgePresentationRequestId
+        val selectionRevision = bitrateSettingsStore.activeProfileSelectionRevision
+        val credentialRevision = bitrateSettingsStore.activeCredentialRevision
+        if (credentialRevision < 0L || bitrateSettingsStore.activeProfileId.value != playbackProfileId) return
+        lateinit var job: Job
+        fun current() = job.isActive && streamBadgePresentationJob === job &&
+            requestId == streamBadgePresentationRequestId && credentialRevision >= 0L &&
+            bitrateSettingsStore.activeProfileId.value == playbackProfileId &&
+            bitrateSettingsStore.activeProfileSelectionRevision == selectionRevision &&
+            bitrateSettingsStore.activeCredentialRevision == credentialRevision
+        job = viewModelScope.launch(Dispatchers.Default, start = CoroutineStart.LAZY) {
+            var scanned: List<AddonStreams>? = null
+            try {
+                streamBadgeWork.process(
+                    streamBadgeSettings, streamBadgePresentation, ::current,
+                    rows = { _uiState.value.addonStreams.also { scanned = it }.flatMap { it.streams } }
+                ) { updates ->
+                    val fullFiltered = updates.apply(streamFilterFullList)
                     updateUiStateIfChanged { state ->
-                        val updatedAddonStreams = state.addonStreams.map { group ->
-                            group.copy(
-                                streams = group.streams.map { stream ->
-                                    badgedByKey[stream.badgeMergeKey()] ?: stream
-                                }
-                            )
+                        if (!current()) return@updateUiStateIfChanged state
+                        val updatedGroups = state.addonStreams.map { group ->
+                            val streams = updates.apply(group.streams)
+                            if (streams === group.streams) group else group.copy(streams = streams)
                         }
-                        val updatedAllStreams = rankBitrateStreams(updatedAddonStreams.flatMap { it.streams })
-                        val currentFilter = state.selectedAddonFilter
-                        val fullFiltered = if (currentFilter == null) {
-                            updatedAllStreams
-                        } else {
-                            updatedAllStreams.filter { it.addonName == currentFilter }
-                        }
-                        streamFilterFullList = fullFiltered
-                        val pageEnd = state.filteredStreams.size
-                            .coerceAtLeast(STREAM_FILTER_PAGE_SIZE.coerceAtMost(fullFiltered.size))
-                            .coerceAtMost(fullFiltered.size)
                         state.copy(
-                            addonStreams = updatedAddonStreams,
-                            allStreams = updatedAllStreams,
-                            filteredStreams = if (pageEnd >= fullFiltered.size) fullFiltered
-                                else fullFiltered.subList(0, pageEnd)
+                            addonStreams = updatedGroups,
+                            allStreams = updates.apply(state.allStreams),
+                            filteredStreams = updates.apply(state.filteredStreams)
                         )
                     }
+                    if (current()) streamFilterFullList = fullFiltered
                 }
-                // Mark processed addons as done
-                badgedAddonNames = badgedAddonNames + pending.map { it.addonName }.toSet()
-                // Check if new addons arrived while we were processing
-                val currentAddons = _uiState.value.addonStreams
-                pending = currentAddons.filter { it.addonName !in badgedAddonNames }
+            } catch (error: CancellationException) {
+                throw error
+            } catch (error: Exception) {
+                Log.w(TAG, "Source badge matching failed error=${error.javaClass.simpleName}")
+                scanned = null
+            }
+            // Finish on Main as part of this worker. Cancelled searches must not post a
+            // separate callback after the viewer has left the screen.
+            withContext(Dispatchers.Main.immediate) {
+                if (streamBadgePresentationJob !== job) return@withContext
+                val latest = _uiState.value.addonStreams
+                val pending = scanned != null && scanned !== latest && current()
+                streamBadgePresentationJob = null
+                if (pending) scheduleStreamBadgePresentation(latest)
             }
         }
+        streamBadgePresentationJob = job
+        job.start()
     }
 
     init {
@@ -403,8 +399,7 @@ class StreamScreenViewModel @Inject constructor(
             val all = rankBitrateStreams(state.addonStreams.flatMap { it.streams })
             val filtered = if(state.selectedAddonFilter == null) all else all.filter { it.addonName == state.selectedAddonFilter }
             streamFilterFullList = filtered
-            val end = state.filteredStreams.size.coerceAtLeast(STREAM_FILTER_PAGE_SIZE).coerceAtMost(filtered.size)
-            state.copy(allStreams = all, filteredStreams = filtered.take(end))
+            state.copy(allStreams = all, filteredStreams = filtered.sourceStreamPage(state.filteredStreams.size))
         }
     }
 
@@ -514,13 +509,14 @@ class StreamScreenViewModel @Inject constructor(
         navigationState["streamFiltersManualSelection"] = true
         filterReviewPending = true
         cancelStreamsLoad()
-        badgedAddonNames = emptySet()
+        streamBadgeWork.reset()
     }
 
     fun cancelStreamsLoad() {
-        streamLoadScope?.cancel()
+        val previousScope = streamLoadScope
         streamLoadScope = null
         streamLoadJob = null
+        previousScope?.cancel()
         streamBadgePresentationJob?.cancel()
         streamBadgePresentationRequestId += 1
         updateUiStateIfChanged { it.copy(isLoading = false) }
@@ -533,23 +529,117 @@ class StreamScreenViewModel @Inject constructor(
         return streamAutoPlayMode != StreamAutoPlayMode.MANUAL
     }
 
+    private fun launchOwnedStreamsLoad(
+        owner: CoroutineScope,
+        onFailure: (Throwable) -> Unit,
+        onComplete: () -> Unit,
+        block: suspend CoroutineScope.() -> Unit
+    ): Job = owner.launch(start = CoroutineStart.LAZY) {
+        try {
+            coroutineScope(block)
+            if (streamLoadScope === owner && owner.isActive) onComplete()
+        } catch (error: CancellationException) {
+            if (streamLoadScope === owner && owner.isActive) onFailure(error)
+            throw error
+        } catch (error: Exception) {
+            if (streamLoadScope === owner && owner.isActive) onFailure(error)
+        } finally {
+            if (streamLoadScope === owner) {
+                streamLoadScope = null
+                streamLoadJob = null
+                updateUiStateIfChanged { it.copy(isLoading = false) }
+            }
+            owner.cancel()
+        }
+    }
+
     private fun loadStreams(forceRefresh: Boolean = false) {
         streamRepository.setLocalPluginSearchPaused(false)
-        streamLoadScope?.cancel()
+        val previousScope = streamLoadScope
         streamLoadScope = null
         streamLoadJob = null
+        previousScope?.cancel()
         streamBadgePresentationJob?.cancel()
         streamBadgePresentationRequestId += 1
         if (forceRefresh || _uiState.value.addonStreams.isEmpty()) {
-            badgedAddonNames = emptySet()
+            streamBadgeWork.reset()
         }
         sourceChipErrorDismissJob?.cancel()
-        val newScope = kotlinx.coroutines.CoroutineScope(viewModelScope.coroutineContext + kotlinx.coroutines.SupervisorJob())
+        val newScope = CoroutineScope(viewModelScope.coroutineContext +
+            kotlinx.coroutines.SupervisorJob(viewModelScope.coroutineContext.job))
         streamLoadScope = newScope
-        streamLoadJob = newScope.launch {
+        val selectionRevision = bitrateSettingsStore.activeProfileSelectionRevision
+        val credentialRevision = bitrateSettingsStore.activeCredentialRevision
+        var searchSettings: com.nuvio.tv.domain.model.DebridSettings? = null
+
+        fun ownsLoad(): Boolean = streamLoadScope === newScope && newScope.isActive
+
+        fun sourceContextIsCurrent(): Boolean =
+            credentialRevision >= 0L && bitrateSettingsStore.activeProfileId.value == playbackProfileId &&
+                bitrateSettingsStore.activeProfileSelectionRevision == selectionRevision &&
+                bitrateSettingsStore.activeCredentialRevision == credentialRevision
+
+        fun requireCurrentLoad() {
+            if (!ownsLoad() || !sourceContextIsCurrent()) {
+                throw CancellationException("The source search is no longer current.")
+            }
+        }
+
+        fun failSearch(error: Throwable) {
+            if (!ownsLoad()) return
+            Log.w(TAG, "Source discovery interrupted error=${error.javaClass.simpleName}")
+            val accountChanged = !sourceContextIsCurrent()
+            val retainRows = !accountChanged &&
+                (searchSettings == null || bitrateSettings == searchSettings)
+            // Release ownership before cancelling children, so an immediate resume can reattach.
+            streamLoadScope = null
+            streamLoadJob = null
             streamLoadCompleted = false
-            bitrateSettings = bitrateSettingsStore.settings.first()
+            streamBadgePresentationJob?.cancel()
+            streamBadgePresentationRequestId += 1
+            directAutoPlayFlowEnabledForSession = false
+            if (!retainRows) {
+                streamFilterFullList = emptyList()
+                streamBadgeWork.reset()
+                bitrateJob?.cancel()
+                nativeMetadataStreams.clear()
+                bitrateRequestKey = null
+                lastSelectedBitrateStream = null
+            }
+            updateUiStateIfChanged { state ->
+                state.copy(
+                    isLoading = false,
+                    autoPlayDecided = true,
+                    error = context.getString(R.string.stream_error_fetch_failed),
+                    isDirectAutoPlayFlow = false,
+                    showDirectAutoPlayOverlay = false,
+                    directAutoPlayMessage = null,
+                    directAutoPlayProgress = null,
+                    addonStreams = if (retainRows) state.addonStreams else emptyList(),
+                    allStreams = if (retainRows) state.allStreams else emptyList(),
+                    filteredStreams = if (retainRows) state.filteredStreams else emptyList(),
+                    availableAddons = if (retainRows) state.availableAddons else emptyList(),
+                    sourceChips = if (accountChanged) emptyList() else state.sourceChips,
+                    selectedAddonFilter = if (accountChanged) null else state.selectedAddonFilter,
+                    autoPlayStream = if (retainRows) state.autoPlayStream else null,
+                    autoPlayPlaybackInfo = if (retainRows) state.autoPlayPlaybackInfo else null
+                )
+            }
+            markRemainingSourceChipsAsError()
+            externalPlaybackTracker.releaseAutoNextOverlay(forceRelease = true)
+        }
+
+        streamLoadJob = launchOwnedStreamsLoad(newScope, ::failSearch, onComplete = {
+            requireCurrentLoad()
+            streamLoadCompleted = true
+        }) search@{
+            streamLoadCompleted = false
+            requireCurrentLoad()
+            searchSettings = bitrateSettingsStore.settings.first()
+            requireCurrentLoad()
+            bitrateSettings = searchSettings
             val playerSettings = playerSettingsDataStore.playerSettings.first()
+            requireCurrentLoad()
             if (manualSelection) {
                 directAutoPlayModeInitializedForSession = true
                 directAutoPlayFlowEnabledForSession = false
@@ -608,6 +698,7 @@ class StreamScreenViewModel @Inject constructor(
                     contentKey = streamCacheKey,
                     maxAgeMs = playerSettings.streamReuseLastLinkCacheHours * 60L * 60L * 1000L
                 )
+                requireCurrentLoad()
                 if (cached != null) {
                     autoPlayHandledForSession = true
                     resolvedAutoPlayTarget = true
@@ -684,33 +775,16 @@ class StreamScreenViewModel @Inject constructor(
             } else null
 
             fun applySuccess(addonStreamGroups: List<AddonStreams>, isAllLoaded: Boolean) {
+                requireCurrentLoad()
                 val orderedAddonStreams = StreamAutoPlaySelector.orderAddonStreams(
                     addonStreamGroups,
                     installedAddonOrder,
                     preferredServerNames
                 )
 
-                // Preserve badges already computed by prior badge jobs so they
-                // don't vanish when repository emits fresh (badge-less) streams.
-                val existingBadgedStreams = _uiState.value.allStreams
-                    .filter { it.badges.isNotEmpty() }
-                    .associateBy { it.badgeMergeKey() }
-
-                val mergedAddonStreams = if (existingBadgedStreams.isEmpty()) {
-                    orderedAddonStreams
-                } else {
-                    orderedAddonStreams.map { group ->
-                        group.copy(
-                            streams = group.streams.map { stream ->
-                                val existing = existingBadgedStreams[stream.badgeMergeKey()]
-                                if (existing != null && stream.badges.isEmpty()) {
-                                    stream.copy(badges = existing.badges)
-                                } else {
-                                    stream
-                                }
-                            }
-                        )
-                    }
+                val mergedAddonStreams = orderedAddonStreams.map { group ->
+                    val streams = streamBadgeWork.applyKnown(group.streams)
+                    if (streams === group.streams) group else group.copy(streams = streams)
                 }
 
                 val allStreams = rankBitrateStreams(mergedAddonStreams.flatMap { it.streams })
@@ -801,13 +875,7 @@ class StreamScreenViewModel @Inject constructor(
                     allStreams.filter { it.addonName == currentFilter }
                 }
                 streamFilterFullList = fullFiltered
-                val currentPageSize = _uiState.value.filteredStreams.size
-                val isFirstLoad = currentPageSize == 0
-                val paginatedStreams = if (isFirstLoad && fullFiltered.size > STREAM_FILTER_PAGE_SIZE) {
-                    fullFiltered.subList(0, STREAM_FILTER_PAGE_SIZE)
-                } else {
-                    fullFiltered
-                }
+                val paginatedStreams = fullFiltered.sourceStreamPage(_uiState.value.filteredStreams.size)
 
                 updateUiStateIfChanged {
                     it.copy(
@@ -856,7 +924,7 @@ class StreamScreenViewModel @Inject constructor(
                             )
                         }
                     }
-                    return@launch
+                    return@search
                 }
             }
 
@@ -884,49 +952,54 @@ class StreamScreenViewModel @Inject constructor(
                     return
                 }
                 debridPreparationLaunched = true
-                viewModelScope.launch {
-                    directDebridStreamPreparer.prepare(
-                        streams = _uiState.value.allStreams,
-                        season = season,
-                        episode = episode,
-                        playerSettings = playerSettings,
-                        installedAddonNames = installedAddonOrder.toSet(),
-                        nativeVideoId = videoId
-                    ) { original, prepared ->
-                        updateUiStateIfChanged { state ->
-                            val updatedGroups = directDebridStreamPreparer.replacePreparedStream(
-                                groups = state.addonStreams,
-                                original = original,
-                                prepared = prepared
-                            )
-                            if (updatedGroups == state.addonStreams) {
-                                state
-                            } else {
-                                val updatedAllStreams = rankBitrateStreams(updatedGroups.flatMap { addonStreams ->
-                                    addonStreams.streams
-                                })
-                                val currentFilter = state.selectedAddonFilter
-                                val fullFiltered = if (currentFilter == null) {
-                                    updatedAllStreams
-                                } else {
-                                    updatedAllStreams.filter { it.addonName == currentFilter }
-                                }
-                                streamFilterFullList = fullFiltered
-                                val pageEnd = state.filteredStreams.size
-                                    .coerceAtLeast(STREAM_FILTER_PAGE_SIZE.coerceAtMost(fullFiltered.size))
-                                    .coerceAtMost(fullFiltered.size)
-                                state.copy(
-                                    addonStreams = updatedGroups,
-                                    allStreams = updatedAllStreams,
-                                    filteredStreams = if (pageEnd >= fullFiltered.size) fullFiltered
-                                        else fullFiltered.subList(0, pageEnd)
+                launch {
+                    try {
+                        directDebridStreamPreparer.prepare(
+                            streams = _uiState.value.allStreams,
+                            season = season,
+                            episode = episode,
+                            playerSettings = playerSettings,
+                            installedAddonNames = installedAddonOrder.toSet(),
+                            nativeVideoId = videoId
+                        ) { original, prepared ->
+                            if (!ownsLoad() || !sourceContextIsCurrent()) return@prepare
+                            updateUiStateIfChanged { state ->
+                                if (!ownsLoad() || !sourceContextIsCurrent()) return@updateUiStateIfChanged state
+                                val updatedGroups = directDebridStreamPreparer.replacePreparedStream(
+                                    groups = state.addonStreams,
+                                    original = original,
+                                    prepared = prepared
                                 )
+                                if (updatedGroups == state.addonStreams) {
+                                    state
+                                } else {
+                                    val updatedAllStreams = rankBitrateStreams(updatedGroups.flatMap { addonStreams ->
+                                        addonStreams.streams
+                                    })
+                                    val currentFilter = state.selectedAddonFilter
+                                    val fullFiltered = if (currentFilter == null) {
+                                        updatedAllStreams
+                                    } else {
+                                        updatedAllStreams.filter { it.addonName == currentFilter }
+                                    }
+                                    streamFilterFullList = fullFiltered
+                                    state.copy(
+                                        addonStreams = updatedGroups,
+                                        allStreams = updatedAllStreams,
+                                        filteredStreams = fullFiltered.sourceStreamPage(state.filteredStreams.size)
+                                    )
+                                }
                             }
                         }
+                    } catch (error: CancellationException) {
+                        throw error
+                    } catch (error: Exception) {
+                        Log.w(TAG, "Background source preparation failed error=${error.javaClass.simpleName}")
                     }
                 }
             }
 
+            var collectionStoppedByWatchdog = false
             val streamLoadInner = launch {
                 streamRepository.getStreamsFromAllAddons(
                     type = contentType,
@@ -935,6 +1008,7 @@ class StreamScreenViewModel @Inject constructor(
                     episode = episode,
                     forceRefresh = forceRefresh
                 ).collect { result ->
+                    requireCurrentLoad()
                     when (result) {
                         is NetworkResult.Success -> {
                             lastSuccessData = result.data
@@ -1058,6 +1132,12 @@ class StreamScreenViewModel @Inject constructor(
                     externalPlaybackTracker.releaseAutoNextOverlay(forceRelease = true)
                 }
             }
+            streamLoadInner.invokeOnCompletion { error ->
+                if (error != null && !collectionStoppedByWatchdog && ownsLoad()) {
+                    failSearch(error)
+                    newScope.cancel()
+                }
+            }
 
             // Timeout semantics:
             // - 0 (instant): timeoutElapsed immediately, first addon response
@@ -1152,6 +1232,7 @@ class StreamScreenViewModel @Inject constructor(
                             )
                         }
                         externalPlaybackTracker.releaseAutoNextOverlay(forceRelease = true)
+                        collectionStoppedByWatchdog = true
                         streamLoadInner.cancel()
                         markRemainingSourceChipsAsError()
                     }
@@ -1170,8 +1251,8 @@ class StreamScreenViewModel @Inject constructor(
             // to the player), preventing a false "completed" flag that
             // would block resumption on return.
             ensureActive()
-            streamLoadCompleted = true
         }
+        streamLoadJob?.start()
     }
 
     private fun shouldAttemptEmbeddedMetaStreamLookup(): Boolean {
@@ -1418,7 +1499,6 @@ class StreamScreenViewModel @Inject constructor(
     }
 
     private fun filterByAddon(addonName: String?) {
-        streamFilterExpandJob?.cancel()
         updateUiStateIfChanged { state ->
             if (state.selectedAddonFilter == addonName) {
                 return@updateUiStateIfChanged state
@@ -1429,11 +1509,7 @@ class StreamScreenViewModel @Inject constructor(
                 state.allStreams.filter { it.addonName == addonName }
             }
             streamFilterFullList = fullFiltered
-            val paginatedStreams = if (fullFiltered.size > STREAM_FILTER_PAGE_SIZE) {
-                fullFiltered.subList(0, STREAM_FILTER_PAGE_SIZE)
-            } else {
-                fullFiltered
-            }
+            val paginatedStreams = fullFiltered.sourceStreamPage(previousVisibleCount = 0)
             state.copy(
                 selectedAddonFilter = addonName,
                 filteredStreams = paginatedStreams
@@ -1445,9 +1521,8 @@ class StreamScreenViewModel @Inject constructor(
         val current = _uiState.value.filteredStreams
         val full = streamFilterFullList
         if (current.size >= full.size) return
-        val nextEnd = (current.size + STREAM_FILTER_PAGE_SIZE).coerceAtMost(full.size)
         updateUiStateIfChanged {
-            it.copy(filteredStreams = full.subList(0, nextEnd))
+            it.copy(filteredStreams = full.sourceStreamPage(current.size + SOURCE_STREAM_PAGE_SIZE))
         }
     }
 
@@ -1974,8 +2049,43 @@ class StreamScreenViewModel @Inject constructor(
         startFromBeginning: Boolean = false,
         autoLaunch: Boolean = false,
         context: android.content.Context
-    ) {
-        if (playbackInfo.isTorrent || !authorizePlaybackUrl(url)) return
+    ): Boolean {
+        if (playbackInfo.isTorrent || !authorizePlaybackUrl(url)) return false
+        val launched = try {
+            prepareExternalPlayer(playbackInfo, url, resumePositionMs, startFromBeginning, autoLaunch, context)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            updateUiStateIfChanged {
+                it.copy(playbackErrorMessage = context.getString(R.string.player_stream_error_open_external_link_failed))
+            }
+            false
+        }
+        if (!launched) {
+            streamRepository.setLocalPluginSearchPaused(false)
+            externalPlayerLaunched = false
+            externalPlayerLaunchTimeMs = 0L
+            updateUiStateIfChanged {
+                it.copy(
+                    showDirectAutoPlayOverlay = false,
+                    externalPlayerOverlayVisible = false,
+                    directAutoPlayMessage = null,
+                    directAutoPlayProgress = null
+                )
+            }
+            externalPlaybackTracker.releaseAutoNextOverlay(forceRelease = true)
+        }
+        return launched
+    }
+
+    private suspend fun prepareExternalPlayer(
+        playbackInfo: StreamPlaybackInfo,
+        url: String,
+        resumePositionMs: Long,
+        startFromBeginning: Boolean,
+        autoLaunch: Boolean,
+        context: android.content.Context
+    ): Boolean {
         streamRepository.setLocalPluginSearchPaused(true)
         externalOverlayHideJob?.cancel()
         // Preserve the current message; blanking it made the card's Crossfade flash
@@ -2101,23 +2211,18 @@ class StreamScreenViewModel @Inject constructor(
                 if (!preloaded) {
                     throw Exception(context.getString(R.string.torrent_error_start_timeout, 60))
                 }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
             } catch (e: Exception) {
-                Log.e(TAG, "Failed to start torrent stream for external player", e)
                 updateUiStateIfChanged {
                     it.copy(
-                        showDirectAutoPlayOverlay = false,
-                        externalPlayerOverlayVisible = false,
-                        directAutoPlayMessage = null,
-                        directAutoPlayProgress = null,
                         playbackErrorMessage = context.getString(
                             R.string.player_error_failed_start_torrent,
                             e.message ?: context.getString(R.string.error_unknown)
                         )
                     )
                 }
-                externalPlaybackTracker.releaseAutoNextOverlay(forceRelease = true)
-                streamRepository.setLocalPluginSearchPaused(false)
-                return
+                return false
             } finally {
                 call?.cancel()
                 fetchJob?.cancel()
@@ -2173,7 +2278,7 @@ class StreamScreenViewModel @Inject constructor(
         // protects against spurious ON_RESUME after the player intent is sent.
         externalPlayerLaunchTimeMs = System.currentTimeMillis()
 
-        val launched = externalPlaybackTracker.launchPlayer(
+        return externalPlaybackTracker.launchPlayer(
             metadata = metadata,
             url = playUrl,
             title = metadata.buildPlayerTitle(),
@@ -2187,19 +2292,6 @@ class StreamScreenViewModel @Inject constructor(
             },
             context = context
         )
-        if (!launched) {
-            streamRepository.setLocalPluginSearchPaused(false)
-            externalPlayerLaunched = false
-            externalPlayerLaunchTimeMs = 0L
-            updateUiStateIfChanged {
-                it.copy(
-                    showDirectAutoPlayOverlay = false,
-                    externalPlayerOverlayVisible = false,
-                    directAutoPlayMessage = null,
-                    directAutoPlayProgress = null
-                )
-            }
-        }
     }
 
     /**
@@ -2366,21 +2458,6 @@ class StreamScreenViewModel @Inject constructor(
         }
     }
 
-}
-
-private fun Stream.badgeMergeKey(): Pair<String, String?> {
-    infoHash?.lowercase()?.let { hash -> return "$addonName|$hash:${fileIdx ?: ""}" to nativeSourceProofKey }
-    // Use the playable URL as primary key - but for streams without a playable URL
-    // (e.g. statistic/informational entries that only have externalUrl), fall back
-    // to name+title+description to avoid all such streams collapsing to one key.
-    val playableUrl = url ?: clientResolve?.let { resolve ->
-        resolve.stream?.raw?.filename ?: resolve.infoHash
-    }
-    if (playableUrl != null) {
-        val nameSuffix = name?.takeIf { it.isNotBlank() }?.let { "|$it" } ?: ""
-        return "$addonName|$playableUrl$nameSuffix" to nativeSourceProofKey
-    }
-    return "$addonName|${name}:${title}:${description?.hashCode() ?: 0}" to nativeSourceProofKey
 }
 
 data class StreamPlaybackInfo(

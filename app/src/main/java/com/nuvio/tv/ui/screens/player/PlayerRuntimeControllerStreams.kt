@@ -13,7 +13,10 @@ import com.nuvio.tv.core.network.NetworkResult
 import com.nuvio.tv.core.player.StreamAutoPlaySelector
 import com.nuvio.tv.core.player.automaticSourceIdentity
 import com.nuvio.tv.core.player.hasPinnedHosterContract
-import com.nuvio.tv.core.streams.ServicePlaybackOrigin
+import com.nuvio.tv.core.streams.SourceStreamBadgeUpdates
+import com.nuvio.tv.core.streams.SOURCE_STREAM_PAGE_SIZE
+import com.nuvio.tv.core.streams.sourceStreamPage
+import com.nuvio.tv.core.streams.withoutSourceBadges
 import com.nuvio.tv.data.local.InternalPlayerEngine
 import com.nuvio.tv.data.local.PlayerSettings
 import com.nuvio.tv.data.local.StreamAutoPlayMode
@@ -31,6 +34,7 @@ import com.nuvio.tv.ui.screens.stream.resolveAutomaticStreamFallback
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.currentCoroutineContext
@@ -43,6 +47,7 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.coroutines.withContext
 
 /** Hard ceiling for next-episode stream search to prevent hanging forever. */
 private const val NEXT_EPISODE_HARD_TIMEOUT_MS = 120_000L
@@ -50,53 +55,49 @@ private const val CLOUD_LIBRARY_AUTO_NEXT_TIMEOUT_MS = 65_000L
 
 /**
  * Schedules incremental badge matching for source streams in the background.
- * Only processes addon groups not yet badged, emits UI update every 5 streams.
+ * One worker matches new or changed row inputs and patches badges without changing ordering.
  */
 internal fun PlayerRuntimeController.scheduleSourceBadgeApplication() {
     val state = _uiState.value
     val requestKey = state.sourceStreamsRequestKey
-    val newAddons = state.sourceAvailableAddons.filter { it !in sourceBadgedAddonNames }
-    if (newAddons.isEmpty()) return
-
-    sourceBadgeJob = scope.launch(kotlinx.coroutines.Dispatchers.Default) {
-        val allNewStreams = newAddons.flatMap { addonName ->
-            state.sourceAllStreams.filter { it.addonName == addonName }
-        }
-        if (_uiState.value.sourceStreamsRequestKey != requestKey) return@launch
-        if (allNewStreams.isEmpty() || !streamBadgePresentation.hasActiveFilters()) {
-            currentCoroutineContext().ensureActive()
-            if (_uiState.value.sourceStreamsRequestKey != requestKey) return@launch
-            sourceBadgedAddonNames = sourceBadgedAddonNames + newAddons.toSet()
-            return@launch
-        }
-        val chunks = allNewStreams.chunked(5)
-        for (chunk in chunks) {
-            val chunkGroup = com.nuvio.tv.domain.model.AddonStreams(addonName = "", addonLogo = null, streams = chunk)
-            val badgedChunk = streamBadgePresentation.apply(listOf(chunkGroup))
-                .firstOrNull()?.streams ?: chunk
-            currentCoroutineContext().ensureActive()
-            val badgedByKey = badgedChunk.associateBy { it.sourceBadgeMergeKey() }
-            _uiState.update { current ->
-                if (!isActive || current.sourceStreamsRequestKey != requestKey) return@update current
-                val updatedAll = current.sourceAllStreams.map { s ->
-                    badgedByKey[s.sourceBadgeMergeKey()] ?: s
+    if (state.sourceAllStreams.isEmpty() || sourceBadgeJob?.isActive == true) return
+    val origin = currentServiceOrigin()
+    lateinit var job: Job
+    fun current() = job.isActive && sourceBadgeJob === job && ownsServiceOrigin(origin) &&
+        _uiState.value.sourceStreamsRequestKey == requestKey
+    job = scope.launch(kotlinx.coroutines.Dispatchers.Default, start = CoroutineStart.LAZY) {
+        var scanned: List<Stream>? = null
+        try {
+            sourceBadgeWork.process(
+                streamBadgeSettingsDataStore.settings, streamBadgePresentation, ::current,
+                rows = { _uiState.value.sourceAllStreams.also { scanned = it } }
+            ) { updates ->
+                val fullFiltered = updates.apply(sourceFilterFullList)
+                _uiState.update { latest ->
+                    if (!current() || latest.sourceStreamsRequestKey != requestKey) return@update latest
+                    latest.copy(
+                        sourceAllStreams = updates.apply(latest.sourceAllStreams),
+                        sourceFilteredStreams = updates.apply(latest.sourceFilteredStreams)
+                    )
                 }
-                val selectedAddon = current.sourceSelectedAddonFilter
-                val fullFiltered = updatedAll.filterByAddon(selectedAddon)
-                sourceFilterFullList = fullFiltered
-                val pageEnd = current.sourceFilteredStreams.size.coerceAtMost(fullFiltered.size)
-                    .coerceAtLeast(SOURCE_FILTER_PAGE_SIZE.coerceAtMost(fullFiltered.size))
-                current.copy(
-                    sourceAllStreams = updatedAll,
-                    sourceFilteredStreams = if (pageEnd >= fullFiltered.size) fullFiltered
-                        else fullFiltered.subList(0, pageEnd)
-                )
+                if (current()) sourceFilterFullList = fullFiltered
             }
-            if (_uiState.value.sourceStreamsRequestKey != requestKey) return@launch
-            val coveredAddons = chunk.map { it.addonName }.toSet()
-            sourceBadgedAddonNames = sourceBadgedAddonNames + coveredAddons
+        } catch (error: CancellationException) {
+            throw error
+        } catch (error: Exception) {
+            Log.w("PlayerViewModel", "Source badge matching failed error=${error.javaClass.simpleName}")
+            scanned = null
+        }
+        // Keep the final handoff cancellable with the same player request.
+        withContext(kotlinx.coroutines.Dispatchers.Main.immediate) {
+            if (sourceBadgeJob !== job) return@withContext
+            val pending = scanned != null && scanned !== _uiState.value.sourceAllStreams && current()
+            sourceBadgeJob = null
+            if (pending) scheduleSourceBadgeApplication()
         }
     }
+    sourceBadgeJob = job
+    job.start()
 }
 
 /**
@@ -104,30 +105,34 @@ internal fun PlayerRuntimeController.scheduleSourceBadgeApplication() {
  */
 internal fun PlayerRuntimeController.scheduleEpisodeBadgeApplication() {
     episodeBadgeJob?.cancel()
+    val state = _uiState.value
+    val streams = state.episodeAllStreams
+    if (streams.isEmpty()) return
+    val origin = currentServiceOrigin()
     episodeBadgeJob = scope.launch(kotlinx.coroutines.Dispatchers.Default) {
-        val streams = _uiState.value.episodeAllStreams
-        if (streams.isEmpty()) return@launch
-        val group = com.nuvio.tv.domain.model.AddonStreams(addonName = "", addonLogo = null, streams = streams)
-        val badged = streamBadgePresentation.apply(listOf(group))
-        val badgedStreams = badged.flatMap { it.streams }
-        if (badgedStreams == streams) return@launch
-        _uiState.update { current ->
-            val selectedAddon = current.episodeSelectedAddonFilter
-            current.copy(
-                episodeAllStreams = badgedStreams,
-                episodeFilteredStreams = if (selectedAddon == null) badgedStreams else badgedStreams.filter { it.addonName == selectedAddon }
-            )
+        try {
+            val group = AddonStreams("", null, streams.map { it.withoutSourceBadges() })
+            val result = streamBadgePresentation.apply(listOf(group)).firstOrNull() ?: return@launch
+            ensureActive()
+            val updates = SourceStreamBadgeUpdates(result.streams)
+            if (updates.isEmpty) return@launch
+            withContext(kotlinx.coroutines.Dispatchers.Main.immediate) {
+                _uiState.update { current ->
+                    if (!ownsServiceOrigin(origin) || current.episodeStreamsForVideoId != state.episodeStreamsForVideoId ||
+                        current.episodeStreamsSeason != state.episodeStreamsSeason ||
+                        current.episodeStreamsEpisode != state.episodeStreamsEpisode) return@update current
+                    current.copy(
+                        episodeAllStreams = updates.apply(current.episodeAllStreams),
+                        episodeFilteredStreams = updates.apply(current.episodeFilteredStreams)
+                    )
+                }
+            }
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (failure: Exception) {
+            Log.w("PlayerViewModel", "Episode badge matching failed (${failure.javaClass.simpleName})")
         }
     }
-}
-
-private fun Stream.sourceBadgeMergeKey(): Pair<String, String?> {
-    infoHash?.lowercase()?.let { return "$addonName|$it:${fileIdx ?: ""}" to nativeSourceProofKey }
-    val playableUrl = url ?: clientResolve?.let { resolve ->
-        resolve.stream?.raw?.filename ?: resolve.infoHash
-    }
-    if (playableUrl != null) return "$addonName|$playableUrl" to nativeSourceProofKey
-    return "$addonName|${name}:${title}:${description?.hashCode() ?: 0}" to nativeSourceProofKey
 }
 
 internal fun PlayerRuntimeController.showEpisodesPanel() {
@@ -210,6 +215,25 @@ internal fun PlayerRuntimeController.currentSourceStreamsRequest(): SourceStream
     }
 }
 
+// A provider can stop during setup, after progress, or after publishing some rows. Only
+// settle the menu that owns this request. Closing it cancels the whole discovery scope.
+private fun CoroutineScope.launchPanelDiscovery(
+    onFinished: (interrupted: Boolean) -> Unit,
+    discover: suspend CoroutineScope.() -> Unit
+): Job = launch {
+    var interrupted = true
+    try {
+        discover()
+        interrupted = false
+    } catch (cancelled: CancellationException) {
+        throw cancelled
+    } catch (failure: Exception) {
+        Log.w("PlayerViewModel", "Source discovery stopped (${failure.javaClass.simpleName})")
+    } finally {
+        if (this@launchPanelDiscovery.isActive) onFinished(interrupted)
+    }
+}
+
 internal fun PlayerRuntimeController.loadSourceStreams(forceRefresh: Boolean) {
     streamRepository.setLocalPluginSearchPaused(false)
     val request = currentSourceStreamsRequest() ?: return
@@ -240,13 +264,25 @@ internal fun PlayerRuntimeController.loadSourceStreams(forceRefresh: Boolean) {
     val isResume = !forceRefresh && !targetChanged && requestKey == sourceStreamsCacheRequestKey && hasCachedPayload && !sourceStreamsFetchCompleted
     sourceStreamsScope?.cancel()
     sourceStreamsJob = null
-    val newScope = kotlinx.coroutines.CoroutineScope(scope.coroutineContext + kotlinx.coroutines.SupervisorJob())
+    val newScope = CoroutineScope(scope.coroutineContext + kotlinx.coroutines.SupervisorJob(scope.coroutineContext[Job]))
     sourceStreamsScope = newScope
     sourceChipErrorDismissJob?.cancel()
-    sourceStreamsJob = newScope.launch {
+    sourceStreamsJob = newScope.launchPanelDiscovery(onFinished = { interrupted ->
+        if (sourceStreamsScope === newScope && _uiState.value.sourceStreamsRequestKey == requestKey) {
+            _uiState.update { state ->
+                state.copy(
+                    isLoadingSourceStreams = false,
+                    sourceStreamsError = if (interrupted) context.getString(com.nuvio.tv.R.string.source_search_interrupted)
+                        else state.sourceStreamsError
+                )
+            }
+            sourceStreamsFetchCompleted = !interrupted && _uiState.value.sourceStreamsError == null
+            markRemainingSourceChipsAsError(requestKey)
+        }
+    }) {
         sourceStreamsFetchCompleted = false
         if (forceRefresh || targetChanged) {
-            sourceBadgedAddonNames = emptySet()
+            sourceBadgeWork.reset()
             sourceBadgeJob?.cancel()
             sourceFilterFullList = emptyList()
         }
@@ -296,18 +332,7 @@ internal fun PlayerRuntimeController.loadSourceStreams(forceRefresh: Boolean) {
                         } else {
                             allStreams
                         }
-                        // Preserve badges already computed by prior badge jobs
-                        val existingBadged = it.sourceAllStreams
-                            .filter { s -> s.badges.isNotEmpty() }
-                            .associateBy { s -> s.sourceBadgeMergeKey() }
-                        val badgePreserved = if (existingBadged.isEmpty()) {
-                            mergedAllStreams
-                        } else {
-                            mergedAllStreams.map { s ->
-                                val existing = existingBadged[s.sourceBadgeMergeKey()]
-                                if (existing != null && s.badges.isEmpty()) s.copy(badges = existing.badges) else s
-                            }
-                        }
+                        val badgePreserved = sourceBadgeWork.applyKnown(mergedAllStreams)
                         val mergedAvailableAddons = if (isResume && it.sourceAvailableAddons.isNotEmpty()) {
                             (it.sourceAvailableAddons + availableAddons).distinct()
                         } else {
@@ -320,11 +345,7 @@ internal fun PlayerRuntimeController.loadSourceStreams(forceRefresh: Boolean) {
                             badgePreserved.filter { stream -> stream.addonName == selectedAddon }
                         }
                         sourceFilterFullList = filteredStreams
-                        val paginatedStreams = if (filteredStreams.size > SOURCE_FILTER_PAGE_SIZE) {
-                            filteredStreams.subList(0, SOURCE_FILTER_PAGE_SIZE)
-                        } else {
-                            filteredStreams
-                        }
+                        val paginatedStreams = filteredStreams.sourceStreamPage(it.sourceFilteredStreams.size)
                         it.copy(
                             isLoadingSourceStreams = false,
                             sourceAllStreams = badgePreserved,
@@ -338,15 +359,13 @@ internal fun PlayerRuntimeController.loadSourceStreams(forceRefresh: Boolean) {
                         )
                     }
                     if (!newScope.isActive || _uiState.value.sourceStreamsRequestKey != requestKey) return@collect
-                    launchSourceDebridPreparationIfNeeded(
-                        launched = debridPreparationLaunched,
-                        streams = allStreams,
-                        season = seasonArg,
-                        episode = episodeArg,
-                        installedAddonNames = installedAddonNames,
-                        requestKey = requestKey,
-                        nativeVideoId = nativeVideoId,
-                    ) { debridPreparationLaunched = true }
+                    if (!debridPreparationLaunched) {
+                        debridPreparationLaunched = preparePanelStreams(
+                            newScope, allStreams, seasonArg, episodeArg, installedAddonNames, nativeVideoId
+                        ) { original, prepared ->
+                            replacePreparedSourceStream(original, prepared, requestKey)
+                        }
+                    }
                     scheduleSourceBadgeApplication()
                 }
 
@@ -368,10 +387,6 @@ internal fun PlayerRuntimeController.loadSourceStreams(forceRefresh: Boolean) {
                 }
             }
         }
-        currentCoroutineContext().ensureActive()
-        if (_uiState.value.sourceStreamsRequestKey != requestKey) return@launch
-        sourceStreamsFetchCompleted = true
-        markRemainingSourceChipsAsError(requestKey)
     }
 }
 
@@ -392,34 +407,34 @@ private fun Stream.mergeKey(): Pair<String, String?> {
     return source to if (nativeKitsuProofCacheKey != null) "kitsu" else nativeSourceProofKey
 }
 
-private fun PlayerRuntimeController.launchSourceDebridPreparationIfNeeded(
-    launched: Boolean,
+// Preparation can outlive the provider flow, but never the request that initiated it.
+// The same movie/episode key can be reused by Refresh, so the scope also identifies the owner.
+private fun PlayerRuntimeController.preparePanelStreams(
+    owner: CoroutineScope,
     streams: List<Stream>,
     season: Int?,
     episode: Int?,
     installedAddonNames: Set<String>,
-    requestKey: String,
     nativeVideoId: String?,
-    markLaunched: () -> Unit
-) {
-    if (launched || streams.none { it.isReadyForDebridPreparation() }) {
-        return
-    }
-    markLaunched()
-    scope.launch {
-        val playerSettings = playerSettingsDataStore.playerSettings.first()
-        if (_uiState.value.sourceStreamsRequestKey != requestKey) return@launch
-        directDebridStreamPreparer.prepare(
-            streams = streams,
-            season = season,
-            episode = episode,
-            playerSettings = playerSettings,
-            installedAddonNames = installedAddonNames,
-            nativeVideoId = nativeVideoId
-        ) { original, prepared ->
-            replacePreparedSourceStream(original, prepared, requestKey)
+    onPrepared: (Stream, Stream) -> Unit
+): Boolean {
+    if (streams.none { it.isReadyForDebridPreparation() }) return false
+    val origin = currentServiceOrigin()
+    owner.launch {
+        try {
+            val settings = playerSettingsDataStore.playerSettings.first()
+            if (!ownsServiceOrigin(origin)) return@launch
+            directDebridStreamPreparer.prepare(streams, season, episode, settings,
+                installedAddonNames, nativeVideoId) { original, prepared ->
+                if (owner.isActive && ownsServiceOrigin(origin)) onPrepared(original, prepared)
+            }
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (failure: Exception) {
+            Log.w("PlayerViewModel", "Background source preparation stopped (${failure.javaClass.simpleName})")
         }
     }
+    return true
 }
 
 private fun PlayerRuntimeController.replacePreparedSourceStream(
@@ -440,12 +455,9 @@ private fun PlayerRuntimeController.replacePreparedSourceStream(
             val selectedAddon = state.sourceSelectedAddonFilter
             val fullFiltered = updatedStreams.filterByAddon(selectedAddon)
             sourceFilterFullList = fullFiltered
-            val pageEnd = state.sourceFilteredStreams.size.coerceAtMost(fullFiltered.size)
-                .coerceAtLeast(SOURCE_FILTER_PAGE_SIZE.coerceAtMost(fullFiltered.size))
             state.copy(
                 sourceAllStreams = updatedStreams,
-                sourceFilteredStreams = if (pageEnd >= fullFiltered.size) fullFiltered
-                    else fullFiltered.subList(0, pageEnd)
+                sourceFilteredStreams = fullFiltered.sourceStreamPage(state.sourceFilteredStreams.size)
             )
         }
     }
@@ -475,11 +487,7 @@ internal fun PlayerRuntimeController.filterSourceStreamsByAddon(addonName: Strin
         allStreams.filter { it.addonName == addonName }
     }
     sourceFilterFullList = fullFiltered
-    val paginatedStreams = if (fullFiltered.size > SOURCE_FILTER_PAGE_SIZE) {
-        fullFiltered.subList(0, SOURCE_FILTER_PAGE_SIZE)
-    } else {
-        fullFiltered
-    }
+    val paginatedStreams = fullFiltered.sourceStreamPage(previousVisibleCount = 0)
     _uiState.update {
         it.copy(
             sourceSelectedAddonFilter = addonName,
@@ -492,13 +500,10 @@ internal fun PlayerRuntimeController.expandSourceFilteredStreamsIfNeeded() {
     val current = _uiState.value.sourceFilteredStreams
     val full = sourceFilterFullList
     if (current.size >= full.size) return
-    val nextEnd = (current.size + SOURCE_FILTER_PAGE_SIZE).coerceAtMost(full.size)
     _uiState.update {
-        it.copy(sourceFilteredStreams = full.subList(0, nextEnd))
+        it.copy(sourceFilteredStreams = full.sourceStreamPage(current.size + SOURCE_STREAM_PAGE_SIZE))
     }
 }
-
-private const val SOURCE_FILTER_PAGE_SIZE = 100
 
 private suspend fun PlayerRuntimeController.updateSourceChipsForFetchStart(
     type: String,
@@ -638,6 +643,7 @@ private suspend fun PlayerRuntimeController.updateEpisodeSourceChipsForFetchStar
     }
 
     val ordered = (serverSourceNames(type, videoId) + addonNames + pluginNames).distinct()
+    currentCoroutineContext().ensureActive()
     _uiState.update {
         it.copy(
             episodeSourceChips = ordered.map { name -> SourceChipItem(name, SourceChipStatus.LOADING) }
@@ -645,7 +651,7 @@ private suspend fun PlayerRuntimeController.updateEpisodeSourceChipsForFetchStar
     }
 }
 
-private fun PlayerRuntimeController.markRemainingEpisodeSourceChipsAsError() {
+private fun PlayerRuntimeController.markRemainingEpisodeSourceChipsAsError(owner: CoroutineScope) {
     var markedAnyError = false
     _uiState.update { state ->
         if (!state.episodeSourceChips.any { it.status == SourceChipStatus.LOADING }) return@update state
@@ -662,7 +668,7 @@ private fun PlayerRuntimeController.markRemainingEpisodeSourceChipsAsError() {
     }
     if (!markedAnyError) return
 
-    scope.launch {
+    owner.launch {
         delay(1600L)
         _uiState.update { state ->
             state.copy(
@@ -1401,16 +1407,16 @@ internal fun PlayerRuntimeController.loadStreamsForEpisode(video: Video, forceRe
     if (forceRefresh || state.episodeStreamsForVideoId != video.id ||
         state.episodeStreamsSeason != video.season || state.episodeStreamsEpisode != video.episode) {
         _uiState.update {
-        it.copy(episodeResolutionFailure = null, episodeFailedStreamKey = null, episodeAttemptedSourceKeys = emptySet())
+            it.copy(episodeResolutionFailure = null, episodeFailedStreamKey = null, episodeAttemptedSourceKeys = emptySet())
+        }
     }
-    }
-    val hasCachedPayload = state.episodeAllStreams.isNotEmpty() ||
-        (state.episodeStreamsError != null && episodeStreamsJob?.isActive == true)
+    val hasCachedPayload = (state.episodeAllStreams.isNotEmpty() && state.episodeStreamsError == null) ||
+        episodeStreamsJob?.isActive == true
     if (!forceRefresh && requestKey == episodeStreamsCacheRequestKey && hasCachedPayload) {
         _uiState.update {
             it.copy(
                 showEpisodeStreams = true,
-                isLoadingEpisodeStreams = false,
+                isLoadingEpisodeStreams = state.isLoadingEpisodeStreams && state.episodeAllStreams.isEmpty(),
                 episodeStreamsForVideoId = video.id,
                 episodeStreamsSeason = video.season,
                 episodeStreamsEpisode = video.episode,
@@ -1421,14 +1427,26 @@ internal fun PlayerRuntimeController.loadStreamsForEpisode(video: Video, forceRe
     }
 
     val targetChanged = requestKey != episodeStreamsCacheRequestKey
+    episodeBadgeJob?.cancel()
     episodeStreamsScope?.cancel()
     episodeStreamsScope = null
     episodeStreamsJob = null
-    val newScope = kotlinx.coroutines.CoroutineScope(scope.coroutineContext + kotlinx.coroutines.SupervisorJob())
+    val newScope = CoroutineScope(scope.coroutineContext + kotlinx.coroutines.SupervisorJob(scope.coroutineContext[Job]))
     episodeStreamsScope = newScope
-    episodeStreamsJob = newScope.launch {
+    episodeStreamsJob = newScope.launchPanelDiscovery(onFinished = { interrupted ->
+        if (episodeStreamsScope === newScope && episodeStreamsCacheRequestKey == requestKey) {
+            _uiState.update { state ->
+                if (streamResolutionOwner == StreamResolutionOwner.EPISODE_SOURCES) state
+                else state.copy(
+                    isLoadingEpisodeStreams = false,
+                    episodeStreamsError = if (interrupted) context.getString(com.nuvio.tv.R.string.source_search_interrupted)
+                        else state.episodeStreamsError
+                )
+            }
+            markRemainingEpisodeSourceChipsAsError(newScope)
+        }
+    }) {
         episodeStreamsCacheRequestKey = requestKey
-        val previousAddonFilter = _uiState.value.episodeSelectedAddonFilter
         _uiState.update {
             it.copy(
                 showEpisodeStreams = true,
@@ -1462,6 +1480,8 @@ internal fun PlayerRuntimeController.loadStreamsForEpisode(video: Video, forceRe
             episode = video.episode,
             forceRefresh = forceRefresh
         ).collect { result ->
+            currentCoroutineContext().ensureActive()
+            if (episodeStreamsScope !== newScope || episodeStreamsCacheRequestKey != requestKey) return@collect
             when (result) {
                 is NetworkResult.Success -> {
                     val addonStreams = StreamAutoPlaySelector.orderAddonStreams(result.data, installedAddonOrder, preferredServerNames)
@@ -1486,13 +1506,13 @@ internal fun PlayerRuntimeController.loadStreamsForEpisode(video: Video, forceRe
                             episodeStreamsError = null
                         )
                     }
-                    launchEpisodeDebridPreparationIfNeeded(
-                        launched = debridPreparationLaunched,
-                        streams = allStreams,
-                        season = video.season,
-                        episode = video.episode,
-                        installedAddonNames = installedAddonNames,
-                    ) { debridPreparationLaunched = true }
+                    if (!debridPreparationLaunched) {
+                        debridPreparationLaunched = preparePanelStreams(
+                            newScope, allStreams, video.season, video.episode, installedAddonNames, video.id
+                        ) { original, prepared ->
+                            if (episodeStreamsCacheRequestKey == requestKey) replacePreparedEpisodeStream(original, prepared)
+                        }
+                    }
                     scheduleEpisodeBadgeApplication()
                 }
 
@@ -1509,34 +1529,6 @@ internal fun PlayerRuntimeController.loadStreamsForEpisode(video: Video, forceRe
                     _uiState.update { it.copy(isLoadingEpisodeStreams = true) }
                 }
             }
-        }
-        markRemainingEpisodeSourceChipsAsError()
-    }
-}
-
-private fun PlayerRuntimeController.launchEpisodeDebridPreparationIfNeeded(
-    launched: Boolean,
-    streams: List<Stream>,
-    season: Int?,
-    episode: Int?,
-    installedAddonNames: Set<String>,
-    markLaunched: () -> Unit
-) {
-    if (launched || streams.none { it.isReadyForDebridPreparation() }) {
-        return
-    }
-    markLaunched()
-    scope.launch {
-        val playerSettings = playerSettingsDataStore.playerSettings.first()
-        directDebridStreamPreparer.prepare(
-            streams = streams,
-            season = season,
-            episode = episode,
-            playerSettings = playerSettings,
-            installedAddonNames = installedAddonNames,
-            nativeVideoId = _uiState.value.episodeStreamsForVideoId ?: currentVideoId
-        ) { original, prepared ->
-            replacePreparedEpisodeStream(original, prepared)
         }
     }
 }
@@ -2177,13 +2169,10 @@ internal fun PlayerRuntimeController.playNextEpisode(userInitiated: Boolean = fa
     val autoPlayJob = scope.launch(start = CoroutineStart.LAZY) {
         val requestJob = currentCoroutineContext().job
         val startingVideoId = currentVideoId
-        fun accountOrigin() = debridSettingsDataStore?.let {
-            ServicePlaybackOrigin(it.activeProfileId.value, it.activeProfileSelectionRevision, it.activeCredentialRevision)
-        }
-        val account = accountOrigin()
+        val account = currentServiceOrigin()
         fun playbackContextIsCurrent() = isActive && currentVideoId == startingVideoId &&
             Triple(nextEpisodeVideo?.id, nextEpisodeVideo?.season, nextEpisodeVideo?.episode) == nextTarget &&
-            accountOrigin() == account && (account == null || account.profileId == profileId && account.accountRevision >= 0L)
+            ownsServiceOrigin(account)
         fun isCurrent() = playbackContextIsCurrent() && nextEpisodeAutoPlayJob === requestJob &&
             _uiState.value.let { Triple(it.episodeStreamsForVideoId, it.episodeStreamsSeason, it.episodeStreamsEpisode) == pickerTarget }
         val attemptedSourceKeys = linkedSetOf<String>()

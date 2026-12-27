@@ -9,10 +9,12 @@ import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsFocused
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.performSemanticsAction
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import com.nuvio.tv.R
@@ -40,6 +42,106 @@ class PlayerSourceRecoveryTvTest {
     @Test fun episodeSourcesExcludeExhaustedAttemptsAndOfferAnUnseenProgressiveAlternate() = progressiveAlternative(true)
     @Test fun currentSourcesRejectedAccountOffersSettingsWithoutChangingPlaybackOrRows() = openSettings(false)
     @Test fun episodeSourcesMissingAccountOffersSettingsWithoutChangingPlaybackOrRows() = openSettings(true)
+    @Test fun currentSourcesArePlayableAndRetryIsOnePressUpAfterAnInterruptedSearch() = interrupted(false)
+    @Test fun episodeSourcesArePlayableAndRetryIsOnePressUpAfterAnInterruptedSearch() = interrupted(true)
+    @Test fun currentSourceKeepsFocusAfterLargeBatchArrives() = updateRows(episode = false, remove = false)
+    @Test fun episodeSourceKeepsFocusAfterLargeBatchArrives() = updateRows(episode = true, remove = false)
+    @Test fun currentSourceRemovalFocusesTheNeighborWithoutStartingIt() = updateRows(episode = false, remove = true)
+    @Test fun episodeSourceRemovalFocusesTheNeighborWithoutStartingIt() = updateRows(episode = true, remove = true)
+    @Test fun currentSourceRemovalLeavesFocusOnTheChosenFilter() = removeWhileFiltering(false)
+    @Test fun episodeSourceRemovalLeavesFocusOnTheChosenFilter() = removeWhileFiltering(true)
+
+    private fun removeWhileFiltering(episode: Boolean) {
+        val first = source("First result", 'a')
+        val next = source("Next result", 'b')
+        fun loaded(rows: List<Stream>) = state(rows, first, episode).copy(
+            sourceResolutionFailure = null, episodeResolutionFailure = null,
+            sourceFailedStreamKey = null, episodeFailedStreamKey = null)
+        val ui = mutableStateOf(loaded(listOf(first, next)))
+        show(ui, episode)
+        compose.onNodeWithText("First result").assertIsFocused()
+        instrumentation.sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_UP)
+        val filter = compose.onNodeWithText(label(R.string.stream_filter_all))
+        filter.assertIsFocused()
+        compose.runOnIdle { ui.value = loaded(listOf(next)) }
+        compose.onNodeWithText("Next result").assertIsDisplayed()
+        filter.assertIsFocused()
+    }
+
+    private fun updateRows(episode: Boolean, remove: Boolean) {
+        val first = source("First result", 'a')
+        val chosen = source("Chosen source", 'b')
+        val next = source("Next result", 'c')
+        val initial = listOf(first, chosen, next)
+        fun loaded(rows: List<Stream>) = state(rows, first, episode).copy(
+            sourceResolutionFailure = null, episodeResolutionFailure = null,
+            sourceFailedStreamKey = null, episodeFailedStreamKey = null)
+        val ui = mutableStateOf(loaded(initial))
+        val selections = mutableListOf<Stream>()
+        show(ui, episode, onSelected = { selections += it })
+        compose.onNodeWithText("First result").assertIsFocused()
+        instrumentation.sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_DOWN)
+        compose.onNodeWithText("Chosen source").assertIsFocused()
+        compose.runOnIdle {
+            val rows = if (remove) listOf(first, next) else List(25) { index ->
+                source("Later result $index", 'd').copy(fileIdx = index)
+            } + initial
+            ui.value = loaded(rows)
+        }
+        val expected = if (remove) next else chosen
+        compose.onNodeWithText(expected.name!!).assertIsDisplayed().assertIsFocused()
+        compose.runOnIdle { assertEquals(emptyList<Stream>(), selections) }
+        instrumentation.sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_CENTER)
+        compose.runOnIdle { assertEquals(listOf(expected), selections) }
+        if (remove) {
+            compose.runOnIdle { ui.value = loaded(listOf(first)) }
+            compose.onNodeWithText("First result").assertIsDisplayed().assertIsFocused()
+            compose.runOnIdle { assertEquals(listOf(next), selections) }
+        }
+    }
+
+    private fun interrupted(episode: Boolean) {
+        val first = source("Available result", 'a')
+        val diagnostic = "Fixture provider request failed with internal code 42"
+        val state = mutableStateOf(state(listOf(first), first, episode).copy(
+            episodeResolutionFailure = null, sourceResolutionFailure = null,
+            sourceStreamsError = diagnostic.takeUnless { episode },
+            episodeStreamsError = diagnostic.takeIf { episode }
+        ))
+        val selections = mutableListOf<Stream>()
+        var retries = 0
+        show(state, episode, onSelected = { selections += it }, onReload = { retries++ })
+        compose.onNodeWithText("Available result").assertIsDisplayed().assertIsFocused()
+        compose.onNodeWithText(diagnostic).assertDoesNotExist()
+        compose.onNodeWithText(label(R.string.source_search_interrupted)).assertIsDisplayed()
+        instrumentation.sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_CENTER)
+        compose.runOnIdle { assertEquals(listOf(first), selections) }
+        instrumentation.sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_UP)
+        compose.onNodeWithText(label(R.string.stream_retry)).assertIsDisplayed().assertIsFocused()
+        instrumentation.sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_CENTER)
+        compose.runOnIdle { assertEquals(1, retries) }
+    }
+
+    @Test fun arrivingEpisodeSourcesLeaveFocusOnTheBackButton() {
+        val first = source("New episode source", 'a')
+        val state = mutableStateOf(state(emptyList(), first, episode = true).copy(
+            episodeResolutionFailure = null, isLoadingEpisodeStreams = true))
+        // The loading indicator keeps animating until the provider completes.
+        compose.mainClock.autoAdvance = false
+        show(state, episode = true)
+        compose.mainClock.advanceTimeBy(400)
+        val back = compose.onNodeWithText(label(R.string.episodes_panel_back))
+        back.performSemanticsAction(SemanticsActions.RequestFocus) { it() }
+        compose.mainClock.advanceTimeByFrame()
+        back.assertIsFocused()
+        compose.runOnIdle {
+            state.value = state.value.copy(episodeAllStreams = listOf(first),
+                episodeFilteredStreams = listOf(first), isLoadingEpisodeStreams = false)
+        }
+        compose.mainClock.autoAdvance = true
+        compose.onNodeWithText("New episode source").assertIsDisplayed()
+        back.assertIsFocused()
+    }
 
     private fun chooseAlternative(episode: Boolean) {
         val failed = source("Failed source", 'a')

@@ -4,6 +4,7 @@ import com.nuvio.tv.core.debrid.DirectDebridFailure
 import com.nuvio.tv.core.debrid.DirectDebridFailureReason
 import com.nuvio.tv.core.debrid.DirectDebridPlayableResult
 import com.nuvio.tv.core.network.NetworkResult
+import com.nuvio.tv.core.streams.SourceStreamBadgeWork
 import com.nuvio.tv.domain.model.AddonStreams
 import com.nuvio.tv.domain.model.Stream
 import com.nuvio.tv.domain.model.StreamClientResolve
@@ -177,6 +178,7 @@ class PlayerSourceRecoveryTest {
         every { f.controller.serverStreams.preferredSourceNames(any(), any()) } returns emptySet()
         every { f.controller.serverStreams.sources(any(), any(), any(), any(), any()) } returns emptyList()
         every { f.controller.scheduleSourceBadgeApplication() } just Runs
+        every { f.controller.sourceBadgeWork } returns SourceStreamBadgeWork()
         every { f.controller.streamRepository.getStreamsFromAllAddons("series", "fixture:1:1", 1, 1, false) } returns
             flowOf(NetworkResult.Success(listOf(AddonStreams("Synthetic sources", null, listOf(recovered)))))
         try {

@@ -9,19 +9,25 @@ import com.nuvio.tv.R
 import com.nuvio.tv.core.debrid.DirectDebridFailure
 import com.nuvio.tv.core.debrid.DirectDebridFailureReason
 import com.nuvio.tv.core.debrid.DirectDebridResolveResult
+import com.nuvio.tv.core.debrid.DirectDebridResolver
 import com.nuvio.tv.core.party.PartyRepository
 import com.nuvio.tv.core.party.PartyUiState
+import com.nuvio.tv.core.player.ExternalPlaybackTracker
 import com.nuvio.tv.core.torrent.TorrentSettings
 import com.nuvio.tv.data.local.DebridSettingsDataStore
+import com.nuvio.tv.data.local.PlayerSettings
 import com.nuvio.tv.data.local.PlayerSettingsDataStore
 import com.nuvio.tv.data.local.StreamBadgeSettingsDataStore
 import com.nuvio.tv.domain.model.Stream
 import com.nuvio.tv.domain.repository.WatchProgressRepository
+import io.mockk.coEvery
+import io.mockk.coVerify
 import io.mockk.every
 import io.mockk.mockk
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.emptyFlow
 import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Rule
@@ -30,6 +36,34 @@ import org.junit.Test
 /** Real final-failure publication and acknowledgement; no provider, account or player tasks run. */
 class StreamSourceRepairViewModelTest {
     @get:Rule val mainDispatcher = MainDispatcherRule()
+
+    @Test fun `refused external autoplay reports failure and keeps the source list usable`() = runTest {
+        withFixture { fixture ->
+            assertEquals(false, fixture.handoff(accepted = false))
+            val state = fixture.vm.uiState.value
+            assertEquals(false, state.externalPlayerOverlayVisible)
+            assertEquals(false, state.showDirectAutoPlayOverlay)
+            assertEquals(listOf(fixture.source), state.filteredStreams)
+        }
+    }
+
+    @Test fun `external autoplay reports success only after the tracker accepts the handoff`() = runTest {
+        withFixture { fixture ->
+            assertEquals(true, fixture.handoff(accepted = true))
+            assertEquals(true, fixture.vm.uiState.value.externalPlayerOverlayVisible)
+        }
+    }
+
+    @Test fun `a failing external player leaves the picker open without exposing the failed URL`() = runTest {
+        withFixture { fixture ->
+            assertEquals(false, fixture.handoff(accepted = null))
+            val state = fixture.vm.uiState.value
+            assertEquals(false, state.externalPlayerOverlayVisible)
+            assertEquals(false, state.showDirectAutoPlayOverlay)
+            assertEquals(listOf(fixture.source), state.filteredStreams)
+            assertEquals(EXPLANATION, state.playbackErrorMessage)
+        }
+    }
 
     @Test fun `transient notification acknowledgement cannot erase a typed resolution failure`() {
         for (reason in DirectDebridFailureReason.entries) withFixture { fixture ->
@@ -171,12 +205,14 @@ class StreamSourceRepairViewModelTest {
         private val watchProgress = mockk<WatchProgressRepository> {
             every { getProgress(any(), any()) } returns flowOf(null)
         }
+        private val resolver = mockk<DirectDebridResolver>(relaxed = true)
+        private val external = mockk<ExternalPlaybackTracker>(relaxed = true)
         val vm = StreamScreenViewModel(context, mockk(relaxed = true), mockk(relaxed = true),
             mockk(relaxed = true), mockk(relaxed = true), playerStore, mockk(relaxed = true),
             mockk(relaxed = true), badgeStore, mockk(relaxed = true), torrentStore,
-            watchProgress, mockk(relaxed = true), mockk(relaxed = true), mockk(relaxed = true),
+            watchProgress, mockk(relaxed = true), resolver, mockk(relaxed = true),
             mockk(relaxed = true), mockk(relaxed = true), mockk(relaxed = true), debridStore,
-            mockk(relaxed = true), mockk(relaxed = true), mockk(relaxed = true), mockk(relaxed = true),
+            mockk(relaxed = true), external, mockk(relaxed = true), mockk(relaxed = true),
             mockk(relaxed = true), mockk(relaxed = true), mockk(relaxed = true), party,
             mockk(relaxed = true), SavedStateHandle(mapOf("profileId" to "1", "videoId" to "fixture",
                 "contentType" to "movie", "title" to "Fixture", "manualSelection" to "true")))
@@ -187,6 +223,20 @@ class StreamSourceRepairViewModelTest {
             val state = field("_uiState").get(vm) as MutableStateFlow<StreamScreenUiState>
             state.value = state.value.copy(isLoading = false, allStreams = listOf(source),
                 filteredStreams = listOf(source))
+        }
+
+        suspend fun handoff(accepted: Boolean?) = run {
+            val url = "https://fixture.invalid/owned.mp4"
+            every { playerStore.playerSettings } returns flowOf(PlayerSettings())
+            coEvery { resolver.isPlaybackAuthorized(url, any(), any(), any(), any(), any()) } returns true
+            coEvery { external.launchPlayer(any(), url, any(), any(), any(), any(), any(),
+                true, any(), any(), any(), any()) } answers { accepted ?: error("failed for $url") }
+            val info = StreamPlaybackInfo(url, "Fixture", "Source", null, false, false, null,
+                null, null, null, "movie", null, null, null, null, "fixture", null, null, null, null, 1)
+            val result = vm.launchExternalPlayer(info, url, autoLaunch = true, context = context)
+            coVerify(exactly = 1) { external.launchPlayer(any(), url, any(), any(), any(), any(),
+                any(), true, any(), any(), any(), any()) }
+            result
         }
 
         fun fail(reason: DirectDebridFailureReason) =

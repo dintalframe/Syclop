@@ -487,7 +487,7 @@ class PlayerRuntimeController internal constructor(
     internal var sourceStreamsJob: Job? = null
     internal var sourceBadgeJob: Job? = null
     internal var sourceFilterFullList: List<com.nuvio.tv.domain.model.Stream> = emptyList()
-    internal var sourceBadgedAddonNames: Set<String> = emptySet()
+    internal val sourceBadgeWork = com.nuvio.tv.core.streams.SourceStreamBadgeWork()
     internal var sourceStreamsScope: kotlinx.coroutines.CoroutineScope? = null
     internal var episodeStreamsScope: kotlinx.coroutines.CoroutineScope? = null
     internal var episodeBadgeJob: Job? = null

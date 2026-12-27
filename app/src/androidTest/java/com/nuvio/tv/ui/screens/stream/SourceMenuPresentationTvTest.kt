@@ -17,6 +17,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.graphics.toPixelMap
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalLayoutDirection
@@ -150,10 +151,10 @@ class SourceMenuPresentationTvTest {
                     Row(Modifier.fillMaxSize()) {
                         LeftContentSection(title = "The Midnight Signal", logo = null,
                             isEpisode = isEpisode, season = 2.takeIf { isEpisode }, episode = 3.takeIf { isEpisode },
-                            episodeName = "The Other Side".takeIf { isEpisode }, runtime = 47,
-                            genres = "Mystery · Science fiction", year = "2026",
+                            episodeName = "The Other Side".takeIf { isEpisode }, runtime = if (isEpisode) 47 else 107,
+                            genres = "Mystery · Science fiction", year = "2026", resumeText = "Continue at 32:14",
                             modifier = Modifier.weight(0.34f).fillMaxHeight())
-                        RightStreamSection(isLoading = false, resumeText = "Continue at 32:14", error = null,
+                        RightStreamSection(isLoading = false, error = null,
                             searchDiagnostics = emptyList(), streams = listOf(first, second),
                             availableAddons = listOf("Fixture provider"),
                             sourceChips = listOf(SourceChipItem("Fixture provider", SourceChipStatus.SUCCESS)),
@@ -169,13 +170,23 @@ class SourceMenuPresentationTvTest {
         }
         compose.onNodeWithText("The Midnight Signal").assertIsDisplayed()
         compose.onNodeWithText("Fixture provider").assertIsDisplayed()
-        if (isEpisode) compose.onNodeWithText("The Other Side").assertIsDisplayed()
+        if (isEpisode) {
+            compose.onNodeWithText("The Other Side").assertIsDisplayed()
+            compose.onNodeWithText("47m").assertIsDisplayed()
+        } else {
+            compose.onNodeWithText("Mystery · Science fiction").assertIsDisplayed()
+            compose.onNodeWithText("2026 · 1h 47m").assertIsDisplayed()
+        }
         focus(first.name!!)
         // Layout/semantics can be ready while AnimatedVisibility has not reached the display.
         compose.mainClock.advanceTimeBy(600)
         waitForRenderedText(instrumentation.targetContext.resources.getQuantityString(
             R.plurals.split_watch_source_count, 2, 2))
         waitForRenderedText(first.name!!)
+        compose.onNodeWithText("HEVC · HDR10 · 5.1").assertDoesNotExist()
+        compose.onNodeWithText("Reported quality (unverified): 4K (2160p) · HEVC · HDR10 · 5.1")
+            .assertIsDisplayed()
+        compose.onNodeWithText("Continue at 32:14").assertIsDisplayed()
         capture(if (isEpisode) "full-episode-source-picker" else "full-movie-source-picker")
         instrumentation.sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_DOWN)
         compose.onNodeWithText(second.name!!).assertIsFocused()
@@ -302,9 +313,10 @@ class SourceMenuPresentationTvTest {
             var dark = 0
             for (y in 0 until pixels.height step 2) {
                 for (x in 0 until pixels.width step 2) {
-                    val pixel = pixels[x, y]
-                    if (pixel.red > 0.5f && pixel.green > 0.5f && pixel.blue > 0.5f) light++
-                    if (pixel.red < 0.2f && pixel.green < 0.2f && pixel.blue < 0.2f) dark++
+                    // Both the menu surface and the tinted focus fill must have readable text.
+                    val luminance = pixels[x, y].luminance()
+                    if (luminance > 0.35f) light++
+                    if (luminance < 0.045f) dark++
                 }
             }
             light >= 10 && dark >= 10
