@@ -66,8 +66,13 @@ class UpdateOfferDetailsTvTest {
         press(KeyEvent.KEYCODE_DPAD_CENTER)
         val scroller = compose.onNode(hasScrollAction())
         scroller.assertIsFocused()
-        val before = scroller.fetchSemanticsNode().config[SemanticsProperties.VerticalScrollAxisRange].value()
+        val range = scroller.fetchSemanticsNode().config[SemanticsProperties.VerticalScrollAxisRange]
+        val before = range.value()
+        assertTrue("Long notes must have more content below", range.maxValue() > before)
         press(KeyEvent.KEYCODE_DPAD_DOWN)
+        // The key launches animateScrollBy. The key event can finish before its first frame.
+        compose.waitUntil(timeoutMillis = 2_000) { range.value() > before }
+        scroller.assertIsFocused()
         val after = scroller.fetchSemanticsNode().config[SemanticsProperties.VerticalScrollAxisRange].value()
         assertTrue("D-pad Down must scroll full notes", after > before)
         assertEquals(0, fixture.downloads)
