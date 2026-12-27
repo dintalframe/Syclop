@@ -72,7 +72,6 @@ import com.nuvio.tv.core.player.DolbyVisionExtractorsFactory
 import com.nuvio.tv.core.player.DoviBridge
 import com.nuvio.tv.core.player.LastPlaybackDiagnostics
 import com.nuvio.tv.core.tracking.TrackingScrobbleAction
-import com.nuvio.tv.core.streams.ServicePlaybackOrigin
 import com.nuvio.tv.core.util.findCause
 import com.nuvio.tv.ui.screens.settings.MemoryBudget
 import com.nuvio.tv.data.local.AudioLanguageOption
@@ -138,17 +137,7 @@ private fun PlayerRuntimeController.disposeExoPlayerBeforeRebuild() {
         currentMediaSession = null
     } catch (_: Exception) {
     }
-    _exoPlayer?.let { player ->
-        runCatching { player.playWhenReady = false }
-        runCatching { player.pause() }
-        runCatching { player.stop() }
-        runCatching { player.clearMediaItems() }
-        runCatching { player.clearVideoSurface() }
-        // Release native libass resources (renderer, tracks, fonts) before the player.
-        runCatching { player.releaseAssHandlerCompat() }
-        runCatching { player.release() }
-    }
-    _exoPlayer = null
+    if (_exoPlayer != null) releaseExoEngine()
     playbackSpeedAwareAudioSink = null
 }
 
@@ -177,15 +166,11 @@ internal fun PlayerRuntimeController.initializePlayer(
     val streamHeaders = currentHeaders.toMap()
     val infoHash = currentInfoHash
     val fileIndex = currentFileIdx
-    fun accountOrigin() = debridSettingsDataStore?.let { settings ->
-        ServicePlaybackOrigin(settings.activeProfileId.value, settings.activeProfileSelectionRevision,
-            settings.activeCredentialRevision)
-    }
-    val account = accountOrigin()
+    val account = currentServiceOrigin()
     fun sessionIsCurrent() = resumeRequestGate.isCurrent(resumeToken) &&
         currentProgressWriteOwner() == owner && playbackOrigin === origin &&
         currentStreamUrl == streamUrl && currentHeaders == streamHeaders &&
-        currentInfoHash == infoHash && currentFileIdx == fileIndex && accountOrigin() == account &&
+        currentInfoHash == infoHash && currentFileIdx == fileIndex && currentServiceOrigin() == account &&
         (progressLease == null || progressWriteCoordinator.mayPublish(progressLease))
     fun initializationIsCurrent() = afrPreflightGate.isCurrent(afrPreflightToken) &&
         !isInBackground && sessionIsCurrent()
@@ -1173,8 +1158,9 @@ internal fun PlayerRuntimeController.initializePlayer(
                         newPosition: Player.PositionInfo,
                         reason: Int
                     ) {
-                        if (isReleasingPlayer || reason != Player.DISCONTINUITY_REASON_SEEK) return
-                        if (_exoPlayer === this@apply) suppressPlaybackCleanupForSeek(newPosition.positionMs)
+                        if (!shouldHandleExoPlayerEvent(this@apply)) return
+                        if (reason != Player.DISCONTINUITY_REASON_SEEK) return
+                        suppressPlaybackCleanupForSeek(newPosition.positionMs)
                         // Holding the seek button emits a discontinuity per step, and reading the
                         // span set on each one is real work on a cache holding thousands of spans.
                         val seekedToMs = newPosition.positionMs
@@ -1195,7 +1181,7 @@ internal fun PlayerRuntimeController.initializePlayer(
                     }
 
                     override fun onPlaybackStateChanged(playbackState: Int) {
-                        if (isReleasingPlayer) return
+                        if (!shouldHandleExoPlayerEvent(this@apply)) return
                         logScrobbleDiagnostic(
                             "exo_playback_state",
                             "playbackState=$playbackState playWhenReady=$playWhenReady isPlaying=$isPlaying " +
@@ -1428,6 +1414,7 @@ internal fun PlayerRuntimeController.initializePlayer(
                     }
 
                     override fun onIsPlayingChanged(isPlaying: Boolean) {
+                        if (!shouldHandleExoPlayerEvent(this@apply)) return
                         logScrobbleDiagnostic(
                             "exo_is_playing_changed",
                             "isPlaying=$isPlaying playbackState=$playbackState playWhenReady=$playWhenReady " +
@@ -1463,12 +1450,13 @@ internal fun PlayerRuntimeController.initializePlayer(
                     }
 
                     override fun onTracksChanged(tracks: Tracks) {
-                        if (_exoPlayer !== this@apply) return
+                        if (!shouldHandleExoPlayerEvent(this@apply)) return
                         updateAvailableTracks(tracks)
                         publishBadgeMediaInfo(badgePlayer)
                     }
 
                     override fun onVideoSizeChanged(videoSize: androidx.media3.common.VideoSize) {
+                        if (!shouldHandleExoPlayerEvent(this@apply)) return
                         if (videoSize.width > 0 && videoSize.height > 0) {
                             currentVideoWidth = videoSize.width
                             currentVideoHeight = videoSize.height
@@ -1477,6 +1465,7 @@ internal fun PlayerRuntimeController.initializePlayer(
                     }
 
                     override fun onRenderedFirstFrame() {
+                        if (!shouldHandleExoPlayerEvent(this@apply)) return
                         val isFirstFrame = !hasRenderedFirstFrame  // capture BEFORE flipping
                         hasRenderedFirstFrame = true
                         mediaSourceFactory.unlockStartupPrefetch()
@@ -1511,7 +1500,7 @@ internal fun PlayerRuntimeController.initializePlayer(
                     }
 
                     override fun onPlayerError(error: PlaybackException) {
-                        if (isReleasingPlayer && error.errorCode == PlaybackException.ERROR_CODE_TIMEOUT) return
+                        if (!shouldHandleExoPlayerEvent(this@apply)) return
                         cancelFirstFrameWatchdog()
                         val detailedError = error.toDisplayMessage(context)
                         cancelStableProgressReset()

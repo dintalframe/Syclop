@@ -8,7 +8,6 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
 import com.nuvio.tv.data.local.toTrackPreference
-import com.nuvio.tv.core.streams.ServicePlaybackOrigin
 
 internal fun PlayerRuntimeController.preparePlaybackBeforeStart(
     url: String,
@@ -57,17 +56,13 @@ internal fun PlayerRuntimeController.preparePlaybackBeforeStart(
     val selectedMediaType = contentType
     val infoHash = currentInfoHash
     val fileIndex = currentFileIdx
-    fun accountOrigin() = debridSettingsDataStore?.let { settings ->
-        ServicePlaybackOrigin(settings.activeProfileId.value, settings.activeProfileSelectionRevision,
-            settings.activeCredentialRevision)
-    }
-    val account = accountOrigin()
+    val account = currentServiceOrigin()
     fun sessionIsCurrent() = resumeRequestGate.isCurrent(resumeRequest) &&
         currentProgressWriteOwner() == owner && playbackOrigin === origin &&
         currentVideoId == selectedVideoId && currentSeason == selectedSeason &&
         currentEpisode == selectedEpisode && contentType == selectedMediaType &&
         currentStreamUrl == playbackUrl && currentHeaders == playbackHeaders &&
-        currentInfoHash == infoHash && currentFileIdx == fileIndex && accountOrigin() == account &&
+        currentInfoHash == infoHash && currentFileIdx == fileIndex && currentServiceOrigin() == account &&
         (progressLease == null || progressWriteCoordinator.mayPublish(progressLease))
     suspend fun preparationIsCurrent() = currentCoroutineContext().isActive &&
         afrPreflightGate.isCurrent(preflightToken) && !isInBackground && sessionIsCurrent()

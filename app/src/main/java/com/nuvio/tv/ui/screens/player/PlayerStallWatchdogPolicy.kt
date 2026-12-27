@@ -33,8 +33,9 @@ internal object PlayerStallWatchdogPolicy {
     }
 
     fun evaluate(input: Input): Decision {
+        if (input.userPausedManually) return Decision.KeepWaiting
         if (!input.hasRenderedFirstFrame) {
-            if (!input.userPausedManually && input.initialBufferingElapsedMs >= INITIAL_BUFFERING_TIMEOUT_MS) {
+            if (input.initialBufferingElapsedMs >= INITIAL_BUFFERING_TIMEOUT_MS) {
                 return Decision.TimeoutInitialBuffering
             }
             // Before playback starts, a seek can discard buffered data without producing a

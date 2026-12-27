@@ -11,6 +11,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Toc
+import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.MoreHoriz
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Speed
@@ -68,6 +69,36 @@ class PlayerOverlayFocusReturnTvTest {
             assertEquals(true, fixture.uiState.showMoreDialog)
             assertEquals(false, fixture.uiState.showSpeedDialog)
         }
+    }
+
+    @Test
+    fun backFromMoreReturnsOnceAndRespectsTheNextDpadMove() {
+        show()
+        focusControl(R.string.cd_more_actions)
+        press(KeyEvent.KEYCODE_DPAD_CENTER)
+        compose.onNodeWithContentDescription(label(R.string.cd_playback_speed)).assertIsFocused()
+        press(KeyEvent.KEYCODE_BACK)
+        compose.onNodeWithContentDescription(label(R.string.cd_more_actions)).assertIsFocused()
+        press(KeyEvent.KEYCODE_DPAD_LEFT)
+        compose.onNodeWithContentDescription(label(R.string.player_chapters)).assertIsFocused()
+        compose.mainClock.advanceTimeBy(400)
+        compose.onNodeWithContentDescription(label(R.string.player_chapters)).assertIsFocused()
+    }
+
+    @Test
+    fun returningFromStreamInfoRestoresItsButtonAndKeepsTheNextDpadMove() {
+        val fixture = show()
+        focusControl(R.string.cd_more_actions)
+        press(KeyEvent.KEYCODE_DPAD_CENTER)
+        press(KeyEvent.KEYCODE_DPAD_RIGHT)
+        compose.onNodeWithContentDescription(label(R.string.cd_stream_info)).assertIsFocused()
+        press(KeyEvent.KEYCODE_DPAD_CENTER)
+        compose.runOnIdle { assertEquals(true, fixture.uiState.showStreamInfoOverlay) }
+        press(KeyEvent.KEYCODE_BACK)
+        compose.onNodeWithContentDescription(label(R.string.cd_stream_info)).assertIsFocused()
+        press(KeyEvent.KEYCODE_DPAD_LEFT)
+        compose.mainClock.advanceTimeBy(400)
+        compose.onNodeWithContentDescription(label(R.string.cd_playback_speed)).assertIsFocused()
     }
 
     @Test
@@ -159,13 +190,20 @@ class PlayerOverlayFocusReturnTvTest {
                 BackHandler(enabled = state.showChaptersPanel) {
                     fixture.uiState = fixture.uiState.copy(showChaptersPanel = false)
                 }
+                BackHandler(enabled = state.showMoreDialog) {
+                    fixture.focusState.recordOpener(PlayerControlTarget.MORE)
+                    fixture.uiState = fixture.uiState.copy(showMoreDialog = false)
+                }
+                BackHandler(enabled = state.showStreamInfoOverlay) {
+                    fixture.uiState = fixture.uiState.copy(showStreamInfoOverlay = false)
+                }
                 Box(Modifier.fillMaxSize().background(NuvioTheme.colors.Background).padding(32.dp)) {
-                    if (state.showControls && !state.showChaptersPanel && !state.showSpeedDialog) {
+                    if (state.showControls && !state.showChaptersPanel && !state.showSpeedDialog && !state.showStreamInfoOverlay) {
                         Column(
                             modifier = Modifier.align(Alignment.BottomStart),
                             verticalArrangement = Arrangement.spacedBy(12.dp)
                         ) {
-                            if (state.showMoreDialog) {
+                            if (state.showMoreDialog) Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                                 ControlButton(
                                     icon = Icons.Default.Speed,
                                     contentDescription = label(R.string.cd_playback_speed),
@@ -174,6 +212,16 @@ class PlayerOverlayFocusReturnTvTest {
                                     onClick = {
                                         fixture.focusState.recordOpener(PlayerControlTarget.SPEED)
                                         fixture.speedOpenQueued = true
+                                    }
+                                )
+                                ControlButton(
+                                    icon = Icons.Default.Info,
+                                    contentDescription = label(R.string.cd_stream_info),
+                                    focusedLabel = focusedLabel,
+                                    focusRequester = fixture.focusState.requester(PlayerControlTarget.STREAM_INFO),
+                                    onClick = {
+                                        fixture.focusState.recordOpener(PlayerControlTarget.STREAM_INFO)
+                                        fixture.uiState = fixture.uiState.copy(showStreamInfoOverlay = true)
                                     }
                                 )
                             }
@@ -240,7 +288,7 @@ class PlayerOverlayFocusReturnTvTest {
     private fun openMoreAndSelectSpeed() {
         focusControl(R.string.cd_more_actions)
         press(KeyEvent.KEYCODE_DPAD_CENTER)
-        focusControl(R.string.cd_playback_speed)
+        compose.onNodeWithContentDescription(label(R.string.cd_playback_speed)).assertIsFocused()
         press(KeyEvent.KEYCODE_DPAD_CENTER)
     }
 

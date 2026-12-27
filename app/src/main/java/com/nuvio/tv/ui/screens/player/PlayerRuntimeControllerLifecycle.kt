@@ -80,16 +80,7 @@ internal fun PlayerRuntimeController.releasePlayer(
     mpvStableProgressResetJob?.cancel()
     mpvStableProgressResetJob = null
     releaseMpvPlayer()
-    _exoPlayer?.let { player ->
-        runCatching { player.playWhenReady = false }
-        runCatching { player.pause() }
-        runCatching { player.stop() }
-        runCatching { player.clearMediaItems() }
-        runCatching { player.clearVideoSurface() }
-        runCatching { player.releaseAssHandlerCompat() }
-        runCatching { player.release() }
-    }
-    _exoPlayer = null
+    releaseExoEngine()
     _loadControl = null
     currentBitrateAwareLoadControl = null
     currentParallelChunkOverheadMb = 0
@@ -98,6 +89,32 @@ internal fun PlayerRuntimeController.releasePlayer(
     playbackSpeedAwareAudioSink = null
     resetPlaybackTimeline()
     isReleasingPlayer = false
+}
+
+/** Detach before stop/clear can synchronously call the outgoing listener. */
+internal fun PlayerRuntimeController.releaseExoEngine() {
+    val player = _exoPlayer
+    _exoPlayer = null
+    cancelFirstFrameWatchdog()
+    cancelStallWatchdog()
+    // The old engine's empty-tracks callback is ignored. Clear its projections explicitly
+    // or a retry may consume the saved languages against the previous player's selections.
+    _uiState.update {
+        it.copy(
+            isPlaying = false,
+            audioTracks = emptyList(), subtitleTracks = emptyList(),
+            selectedAudioTrackIndex = -1, selectedSubtitleTrackIndex = -1,
+            isHdrVideo = false
+        )
+    }
+    if (player == null) return
+    runCatching { player.playWhenReady = false }
+    runCatching { player.pause() }
+    runCatching { player.stop() }
+    runCatching { player.clearMediaItems() }
+    runCatching { player.clearVideoSurface() }
+    runCatching { player.releaseAssHandlerCompat() }
+    runCatching { player.release() }
 }
 
 internal fun PlayerRuntimeController.notifyAudioSessionUpdate(active: Boolean) {

@@ -4,7 +4,6 @@ import android.util.Log
 import android.os.SystemClock
 import com.nuvio.tv.BuildConfig
 import com.nuvio.tv.core.network.NetworkResult
-import com.nuvio.tv.core.streams.ServicePlaybackOrigin
 import com.nuvio.tv.core.player.OpenSubtitlesHasher
 import androidx.media3.common.C
 import androidx.media3.common.Player
@@ -143,16 +142,13 @@ internal fun PlayerRuntimeController.fetchAddonSubtitles() {
     val url = currentStreamUrl
     val headers = currentHeaders.toMap()
     val progressLease = owner?.let { progressWriteCoordinator.capture(it, completedAtCapture = false) }
-    fun accountOrigin() = debridSettingsDataStore?.let {
-        ServicePlaybackOrigin(it.activeProfileId.value, it.activeProfileSelectionRevision, it.activeCredentialRevision)
-    }
-    val account = accountOrigin()
+    val account = currentServiceOrigin()
     val lookup = scope.launch(start = CoroutineStart.LAZY) {
         val lookupJob = coroutineContext[Job]
         fun isCurrent() = isActive && subtitleFetchJob === lookupJob && !isInBackground &&
             buildSubtitleFetchRequest() == request && currentProgressWriteOwner() == owner &&
             playbackOrigin === origin && resumeRequestGate.isCurrent(resumeToken) &&
-            currentStreamUrl == url && currentHeaders == headers && accountOrigin() == account &&
+            currentStreamUrl == url && currentHeaders == headers && currentServiceOrigin() == account &&
             (account == null || account.profileId == profileId) &&
             (progressLease == null || progressWriteCoordinator.mayPublish(progressLease))
         if (!isCurrent()) return@launch
@@ -778,7 +774,6 @@ internal fun PlayerRuntimeController.clearPendingInitialResumePosition() {
 internal fun PlayerRuntimeController.retryCurrentStreamFromStartAfter416() {
     if (hasRetriedCurrentStreamAfter416) return
     hasRetriedCurrentStreamAfter416 = true
-    pendingResumeProgress = null
     scheduleDeferredPlayerReinitialize(fromPositionMs = 0L, clearResumeProgress = true)
 }
 
@@ -841,7 +836,7 @@ internal fun PlayerRuntimeController.maybeScheduleStallWatchdog() {
 
     stallWatchdogJob = scope.launch {
         var lastBufferedPosition = player.bufferedPosition
-        val initialBufferingStartedAtMs = SystemClock.elapsedRealtime()
+        var initialBufferingStartedAtMs = SystemClock.elapsedRealtime()
         var lastAdvanceAtMs = initialBufferingStartedAtMs
         if (!hasRenderedFirstFrame) {
             Log.d(PlayerRuntimeController.TAG, "EXO_STARTUP: stage=initial_buffering_wait state=BUFFERING firstFrame=false")
@@ -850,6 +845,7 @@ internal fun PlayerRuntimeController.maybeScheduleStallWatchdog() {
         while (isActive) {
             delay(PlayerRuntimeController.STALL_WATCHDOG_POLL_INTERVAL_MS)
             val livePlayer = _exoPlayer ?: return@launch
+            if (livePlayer !== player) return@launch
             if (livePlayer.playbackState != Player.STATE_BUFFERING) {
                 // Buffering resolved on its own.
                 return@launch
@@ -857,6 +853,13 @@ internal fun PlayerRuntimeController.maybeScheduleStallWatchdog() {
 
             val nowMs = SystemClock.elapsedRealtime()
             val bufferedNow = livePlayer.bufferedPosition
+            if (userPausedManually) {
+                // Pausing is not a stalled request, and must not spend the recovery budget.
+                lastBufferedPosition = bufferedNow
+                initialBufferingStartedAtMs = nowMs
+                lastAdvanceAtMs = nowMs
+                continue
+            }
             if (bufferedNow > lastBufferedPosition) {
                 // Real progress — reset the stall timer.
                 lastBufferedPosition = bufferedNow
@@ -947,33 +950,38 @@ internal fun PlayerRuntimeController.maybeScheduleFirstFrameWatchdog() {
     if (firstFrameWatchdogJob?.isActive == true) return
 
     firstFrameWatchdogJob = scope.launch {
-        delay(PlayerRuntimeController.FIRST_FRAME_TIMEOUT_MS)
+        fun waitingForVideo() = shouldHandleExoPlayerEvent(player) && !isInBackground &&
+            !userPausedManually && currentStreamHasVideoTrack && !hasRenderedFirstFrame &&
+            player.playbackState == Player.STATE_READY
 
-        val livePlayer = _exoPlayer ?: return@launch
-        if (hasRenderedFirstFrame) return@launch
-        if (livePlayer.playbackState != Player.STATE_READY) return@launch
+        delay(PlayerRuntimeController.FIRST_FRAME_TIMEOUT_MS)
+        if (!waitingForVideo()) return@launch
 
         if (PlayerFirstFrameWatchdogPolicy.evaluate(
                 PlayerFirstFrameWatchdogPolicy.Input(
                     hasRenderedFirstFrame = hasRenderedFirstFrame,
                     currentStreamHasVideoTrack = currentStreamHasVideoTrack,
-                    playbackState = livePlayer.playbackState,
-                    playWhenReady = livePlayer.playWhenReady,
+                    playbackState = player.playbackState,
+                    playWhenReady = player.playWhenReady,
                     userPausedManually = userPausedManually,
                 )
             ) == PlayerFirstFrameWatchdogPolicy.RecoveryAction.ForcePlayWhenReady
         ) {
-            livePlayer.playWhenReady = true
-            livePlayer.play()
-            return@launch
+            player.playWhenReady = true
+            if (!waitingForVideo()) return@launch
+            player.play()
+            // A forced start may stay READY without another callback. Give it a full
+            // first-frame interval, then check the codec path once without another play.
+            delay(PlayerRuntimeController.FIRST_FRAME_TIMEOUT_MS)
+            if (!waitingForVideo()) return@launch
         }
-        if (!livePlayer.playWhenReady) return@launch
+        if (!player.playWhenReady) return@launch
 
-        val currentPosition = livePlayer.currentPosition
+        val currentPosition = player.currentPosition
         when (
             PlayerFirstFrameCodecRecoveryPolicy.evaluateAfterWatchdogTimeout(
                 PlayerFirstFrameCodecRecoveryPolicy.Input(
-                    playWhenReady = livePlayer.playWhenReady,
+                    playWhenReady = player.playWhenReady,
                     isManualDv81Mode2Active = isManualDv81Mode2ActiveForCurrentPlayback,
                     dv7Mode1AlreadyForced = dv7Mode1ForcedStreamUrls.contains(currentStreamUrl),
                     currentVideoTrackIsLikelyVc1 = currentVideoTrackIsLikelyVc1,
@@ -985,7 +993,7 @@ internal fun PlayerRuntimeController.maybeScheduleFirstFrameWatchdog() {
                 retryCurrentStreamWithDv7Mode1Fallback(currentPosition)
             }
             PlayerFirstFrameCodecRecoveryPolicy.RecoveryAction.FailVc1Unsupported -> {
-                val exoError = livePlayer.playerError ?: return@launch
+                val exoError = player.playerError ?: return@launch
                 handleVc1PlaybackFailure(errorMessage = exoError.toDisplayMessage(context))
             }
             PlayerFirstFrameCodecRecoveryPolicy.RecoveryAction.None -> Unit
@@ -1025,23 +1033,33 @@ internal fun PlayerRuntimeController.scheduleDeferredPlayerReinitialize(
     fromPositionMs: Long,
     clearResumeProgress: Boolean = false
 ) {
+    val player = _exoPlayer
+    val request = resumeRequestGate.token()
+    val account = currentServiceOrigin()
+    val origin = playbackOrigin
+    val url = currentStreamUrl
+    val headers = currentHeaders.toMap()
     cancelFirstFrameWatchdog()
     cancelStallWatchdog()
-    if (clearResumeProgress) {
-        pendingResumeProgress = null
-    }
-    _uiState.update {
-        it.copy(
-            pendingSeekPosition = if (fromPositionMs > 0L) fromPositionMs else null,
-            error = null,
-            showLoadingOverlay = it.loadingOverlayEnabled
-        )
-    }
     scope.launch {
         yield()
+        if (_exoPlayer !== player || !resumeRequestGate.isCurrent(request) ||
+            playbackOrigin !== origin || !ownsServiceOrigin(account) ||
+            currentStreamUrl != url || currentHeaders != headers
+        ) return@launch
+        val paused = userPausedManually
         runCatching {
             releasePlayer(flushPlaybackState = true, keepTorrentStream = true)
-            initializePlayer(currentStreamUrl, currentHeaders)
+            // Publish resume data only once this recovery owns the engine handoff.
+            if (clearResumeProgress) pendingResumeProgress = null
+            _uiState.update {
+                it.copy(
+                    pendingSeekPosition = fromPositionMs.takeIf { position -> position > 0L },
+                    error = null,
+                    showLoadingOverlay = it.loadingOverlayEnabled
+                )
+            }
+            initializePlayer(url, headers, startPaused = paused)
         }.onFailure { e ->
             _uiState.update {
                 it.copy(

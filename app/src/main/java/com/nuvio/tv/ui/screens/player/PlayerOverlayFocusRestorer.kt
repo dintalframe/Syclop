@@ -7,7 +7,7 @@ import androidx.compose.ui.focus.FocusRequester
 import com.nuvio.tv.ui.screens.detail.requestFocusAfterFrames
 
 internal enum class PlayerControlTarget {
-    PLAY_PAUSE, SOURCES, AUDIO, SUBTITLES, CHAPTERS, EPISODES, PARTY, MORE, SPEED
+    PLAY_PAUSE, SOURCES, AUDIO, SUBTITLES, CHAPTERS, EPISODES, PARTY, MORE, SPEED, STREAM_INFO
 }
 
 /** Owns control identities above AnimatedVisibility so a panel can return to its opener. */
@@ -34,8 +34,8 @@ internal class PlayerControlsFocusState {
         return true
     }
 
-    suspend fun restore() {
-        val target = pendingTarget ?: PlayerControlTarget.PLAY_PAUSE
+    suspend fun restore(moreOpen: Boolean) {
+        val target = pendingTarget ?: if (moreOpen) PlayerControlTarget.SPEED else PlayerControlTarget.PLAY_PAUSE
         pendingTarget = null
         val restored = requester(target).requestFocusAfterFrames(frames = 0)
         if (!restored && target != PlayerControlTarget.PLAY_PAUSE) {
@@ -51,11 +51,6 @@ internal fun PlayerOverlayFocusRestorer(
     suppressRestore: Boolean = false,
     onReopenMore: () -> Unit
 ) {
-    // ViewModel.uiState is asynchronous: confirm that Speed was actually visible before
-    // reopening More. A rejected request (for example tunneling) must not open a layer.
-    LaunchedEffect(uiState.showSpeedDialog) {
-        if (focusState.observeSpeedVisibility(uiState.showSpeedDialog)) onReopenMore()
-    }
     val controlsReady = !suppressRestore && uiState.error == null && uiState.showControls &&
         !uiState.showLoadingOverlay && !uiState.showPauseOverlay && !uiState.showStreamInfoOverlay &&
         !uiState.showEpisodesPanel && !uiState.showSourcesPanel && !uiState.showChaptersPanel &&
@@ -63,11 +58,17 @@ internal fun PlayerOverlayFocusRestorer(
         !uiState.showSubtitleStylePanel && !uiState.showSubtitleDelayOverlay &&
         !uiState.showSubtitleTimingDialog && !uiState.showSpeedDialog &&
         uiState.postPlayMode !is PostPlayMode.StillWatching
-    LaunchedEffect(controlsReady) {
+    LaunchedEffect(controlsReady, uiState.showMoreDialog, uiState.showSpeedDialog) {
+        // Wait for More to be mounted again before consuming the Speed opener. A rejected
+        // Speed request (e.g. tunneling) must never cause a later layer to open.
+        if (focusState.observeSpeedVisibility(uiState.showSpeedDialog) && !uiState.showMoreDialog) {
+            onReopenMore()
+            return@LaunchedEffect
+        }
         if (controlsReady) {
             // Request as soon as the actual control is attached. The shared helper only
             // retries missing nodes across frames, without a delayed default reset.
-            focusState.restore()
+            focusState.restore(uiState.showMoreDialog)
         }
     }
 }

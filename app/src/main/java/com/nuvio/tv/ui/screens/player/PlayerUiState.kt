@@ -281,6 +281,14 @@ data class PlaybackTimelineState(
     val watchedDurationMs: Long = 0L
 )
 
+/** Only the control clock rounds to seconds. Scrubbing and progress keep the original timeline. */
+internal fun PlaybackTimelineState.sameTimeReadout(other: PlaybackTimelineState): Boolean = when {
+    isLive != other.isLive -> false
+    isLive -> watchedDurationMs / 1_000L == other.watchedDurationMs / 1_000L
+    else -> currentPosition / 1_000L == other.currentPosition / 1_000L &&
+        duration / 1_000L == other.duration / 1_000L
+}
+
 data class TrackInfo(
     val index: Int,
     val name: String,

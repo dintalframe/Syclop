@@ -258,12 +258,10 @@ fun PlayerScreen(
     val streamsFocusRequester = remember { FocusRequester() }
     val sourceStreamsFocusRequester = remember { FocusRequester() }
     val skipIntroFocusRequester = remember { FocusRequester() }
-    val streamInfoFocusRequester = remember { FocusRequester() }
+    val streamInfoFocusRequester = controlsFocusState.requester(PlayerControlTarget.STREAM_INFO)
     val postPlayRecommendationFocusRequester = remember { FocusRequester() }
     val postPlayRecommendationPlayerWindowFocusRequester = remember { FocusRequester() }
     var skipButtonActuallyVisible by remember { mutableStateOf(false) }
-    var restoreStreamInfoFocus by remember { mutableStateOf(false) }
-    var focusMoreAfterBack by remember { mutableStateOf(false) }
     var hideControlsAfterStreamInfo by remember { mutableStateOf(false) }
     val nextEpisodeFocusRequester = remember { FocusRequester() }
     var subtitleDelayFocusTarget by remember { mutableStateOf(SubtitleDelayFocusTarget.SLIDER) }
@@ -306,6 +304,8 @@ fun PlayerScreen(
     }
     val dismissStreamInfoOverlay = {
         viewModel.onEvent(PlayerEvent.OnDismissStreamInfo)
+        if (hideControlsAfterStreamInfo) viewModel.hideControls()
+        hideControlsAfterStreamInfo = false
     }
     val returnToPlayerFromPostPlay = {
         viewModel.returnToPlayerFromPostPlay()
@@ -385,17 +385,10 @@ fun PlayerScreen(
             viewModel.onEvent(PlayerEvent.OnDismissTransientOverlay)
         } else if (uiState.showStreamInfoOverlay) {
             dismissStreamInfoOverlay()
-            if (hideControlsAfterStreamInfo) {
-                viewModel.hideControls()
-            } else if (uiState.showControls) {
-                restoreStreamInfoFocus = true
-                viewModel.onEvent(PlayerEvent.OnShowMoreDialog)
-            }
-            hideControlsAfterStreamInfo = false
         } else if (uiState.showPauseOverlay) {
             viewModel.onEvent(PlayerEvent.OnDismissPauseOverlay)
         } else if (uiState.showMoreDialog) {
-            focusMoreAfterBack = true
+            controlsFocusState.recordOpener(PlayerControlTarget.MORE)
             viewModel.onEvent(PlayerEvent.OnDismissMoreDialog)
         } else if (uiState.showSubtitleTimingDialog) {
             viewModel.onEvent(PlayerEvent.OnDismissSubtitleTimingDialog)
@@ -619,25 +612,6 @@ fun PlayerScreen(
         if (!uiState.showSubtitleTimingDialog) {
             subtitleTimingConsumeNextConfirmKeyUp = false
         }
-    }
-    LaunchedEffect(uiState.showStreamInfoOverlay, uiState.showControls, uiState.showMoreDialog) {
-        if (!uiState.showStreamInfoOverlay && uiState.showControls && uiState.showMoreDialog && restoreStreamInfoFocus) {
-            delay(250)
-            runCatching { streamInfoFocusRequester.requestFocus() }
-            restoreStreamInfoFocus = false
-        }
-    }
-    val moreDialogOpen by rememberUpdatedState(uiState.showMoreDialog)
-    val controlsVisibleForMoreBack by rememberUpdatedState(uiState.showControls)
-    val playerHasError by rememberUpdatedState(uiState.error != null)
-    LaunchedEffect(focusMoreAfterBack) {
-        if (!focusMoreAfterBack) return@LaunchedEffect
-        runCatching { moreButtonFocusRequester.requestFocus() }
-        delay(200)
-        if (!moreDialogOpen && controlsVisibleForMoreBack && !playerHasError) {
-            moreButtonFocusRequester.requestFocusAfterFrames(frames = 0)
-        }
-        focusMoreAfterBack = false
     }
 
     val transparentLetterbox = uiState.transparentLetterbox &&
@@ -987,16 +961,10 @@ fun PlayerScreen(
                         }
                         KeyEvent.KEYCODE_INFO -> {
                             if (uiState.showStreamInfoOverlay) {
-                                viewModel.onEvent(PlayerEvent.OnDismissStreamInfo)
-                                if (hideControlsAfterStreamInfo) {
-                                    viewModel.hideControls()
-                                } else if (uiState.showControls) {
-                                    restoreStreamInfoFocus = true
-                                    viewModel.onEvent(PlayerEvent.OnShowMoreDialog)
-                                }
-                                hideControlsAfterStreamInfo = false
+                                dismissStreamInfoOverlay()
                             } else {
                                 hideControlsAfterStreamInfo = !uiState.showControls
+                                if (uiState.showMoreDialog) controlsFocusState.recordOpener(PlayerControlTarget.STREAM_INFO)
                                 viewModel.onEvent(PlayerEvent.OnShowStreamInfo)
                             }
                             true
@@ -1645,6 +1613,7 @@ fun PlayerScreen(
                 onReportPlaybackIssue = { viewModel.onEvent(PlayerEvent.OnReportPlaybackIssue) },
                 onToggleMoreActions = {
                     if (uiState.showMoreDialog) {
+                        controlsFocusState.recordOpener(PlayerControlTarget.MORE)
                         viewModel.onEvent(PlayerEvent.OnDismissMoreDialog)
                     } else {
                         viewModel.onEvent(PlayerEvent.OnShowMoreDialog)
@@ -1674,7 +1643,8 @@ fun PlayerScreen(
                     }
                 }.takeUnless { uiState.isServerStream },
                 onShowStreamInfo = {
-                    restoreStreamInfoFocus = true
+                    hideControlsAfterStreamInfo = false
+                    controlsFocusState.recordOpener(PlayerControlTarget.STREAM_INFO)
                     viewModel.onEvent(PlayerEvent.OnShowStreamInfo)
                 },
                 onResetHideTimer = {
@@ -2737,12 +2707,6 @@ private fun PlayerControlsOverlay(
     }
     val isLivePlayback by livePlayback.collectAsState(initial = viewModel.playbackTimeline.value.isLive)
     val startFromBeginningFocusRequester = remember { FocusRequester() }
-    var moreWasOpen by remember { mutableStateOf(false) }
-    LaunchedEffect(uiState.showMoreDialog) {
-        if (uiState.showMoreDialog) moreActionsFocusRequester.requestFocusAfterFrames()
-        else if (moreWasOpen && !uiState.showSpeedDialog) moreButtonFocusRequester.requestFocusAfterFrames()
-        moreWasOpen = uiState.showMoreDialog
-    }
     val showNextEpisodeButton = uiState.canManuallyPlayNextEpisode()
     val progressUpTarget = if (isLivePlayback) {
         progressBarUpFocusRequester ?: playPauseFocusRequester
@@ -3117,7 +3081,10 @@ private fun PlayerControlsProgressBarHost(
 
 @Composable
 private fun PlayerControlsTimeTextHost(viewModel: PlayerViewModel) {
-    val playbackTimeline by viewModel.playbackTimeline.collectAsState()
+    val clock = remember(viewModel) {
+        viewModel.playbackTimeline.distinctUntilChanged(PlaybackTimelineState::sameTimeReadout)
+    }
+    val playbackTimeline by clock.collectAsState(initial = viewModel.playbackTimeline.value)
     val timeText = if (playbackTimeline.isLive) {
         stringResource(R.string.player_live_watched, formatTime(playbackTimeline.watchedDurationMs))
     } else {
