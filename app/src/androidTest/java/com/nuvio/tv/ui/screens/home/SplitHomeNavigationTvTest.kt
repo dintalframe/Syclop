@@ -172,6 +172,26 @@ class SplitHomeNavigationTvTest {
         gallery("Gallery first").assertIsFocused()
     }
 
+    @Test fun delayedHistoryLeavesTheSelectedGalleryTitleAndItsActionInPlace() {
+        val fixture = Fixture()
+        val history = fixture.progress
+        fixture.progress = emptyList()
+        fixture.loading = true
+        render(fixture)
+        gallery("Gallery first").assertIsFocused()
+        press(KeyEvent.KEYCODE_DPAD_RIGHT)
+        gallery("Gallery second").assertIsFocused()
+
+        compose.runOnIdle {
+            fixture.progress = history
+            fixture.loading = false
+        }
+        compose.waitForIdle()
+        gallery("Gallery second").assertIsFocused()
+        press(KeyEvent.KEYCODE_DPAD_CENTER)
+        compose.runOnIdle { assertEquals(listOf("second"), fixture.opened) }
+    }
+
     @Test fun returnFromDetailsRestoresTheSameGalleryTitleAfterAnInsertion() {
         val fixture = Fixture()
         render(fixture)

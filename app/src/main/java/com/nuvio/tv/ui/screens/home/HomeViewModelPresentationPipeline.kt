@@ -85,7 +85,6 @@ private data class ModernLayoutPrefs(
     val detailImdbRatingsVisibility: DetailImdbRatingsVisibility = DetailImdbRatingsVisibility.SHOW_ALL,
 )
 
-@OptIn(FlowPreview::class)
 internal fun HomeViewModel.observeLayoutPreferencesPipeline() {
     val coreLayoutPrefsFlow = combine(
         combine(
@@ -197,8 +196,7 @@ internal fun HomeViewModel.observeLayoutPreferencesPipeline() {
                 detailImdbRatingsVisibility = modernPrefs.detailImdbRatingsVisibility,
             )
         }
-            .distinctUntilChanged()
-            .debounce(300)
+            .homeLayoutChanges()
             .collectLatest { prefs ->
                 val effectivePosterLabelsEnabled = if (prefs.layout == HomeLayout.MODERN) {
                     false

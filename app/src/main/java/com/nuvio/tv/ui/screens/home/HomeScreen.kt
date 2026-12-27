@@ -201,8 +201,6 @@ fun HomeScreen(
     val hasCatalogContent = uiState.catalogRows.any { it.items.isNotEmpty() }
     val hasCollectionContent = uiState.homeRows.any { it is HomeRow.CollectionRow }
     val hasHeroContent = uiState.heroItems.isNotEmpty()
-    val gridHasVisibleTitles = uiState.homeLayout == HomeLayout.GRID &&
-        uiState.gridItems.any { it is GridItem.Content || it is GridItem.CollectionFolder }
     val modernPresentationReady =
         uiState.homeLayout != HomeLayout.MODERN ||
             modernPresentation.rows.list.isNotEmpty() ||
@@ -211,6 +209,7 @@ fun HomeScreen(
     var hasShownInitialHomeContent by rememberSaveable { mutableStateOf(false) }
     // Once we've shown stable home content, never go back to loading gate.
     var homeStableGateReleased by rememberSaveable { mutableStateOf(false) }
+    val readyToBrowse = !homeStableGateReleased && uiState.hasBrowsableHomeContent(modernPresentation.rows.list)
     // Track that catalog loading has started at least once (isLoading went true→false).
     var catalogLoadingStarted by rememberSaveable { mutableStateOf(false) }
     var posterOptionsTarget by remember { mutableStateOf<HomePosterOptionsTarget?>(null) }
@@ -260,15 +259,16 @@ fun HomeScreen(
         hasHeroContent,
         initialCwResolved,
         modernPresentationReady,
-        gridHasVisibleTitles
+        readyToBrowse,
+        uiState.installedAddonsCount
     ) {
         // Track that addons are known (even if isLoading flipped too fast to catch).
         if (uiState.installedAddonsCount > 0) {
             catalogLoadingStarted = true
         }
-        // Wait until catalog loading has completed with content AND the CW
-        // pipeline has completed its first emission.
-        if (!homeStableGateReleased && (gridHasVisibleTitles ||
+        // Cached titles can accept input while other catalogs and watch history are loading.
+        // Retain the settled-state fallback for layouts without an actionable first row.
+        if (!homeStableGateReleased && (readyToBrowse ||
             (catalogLoadingStarted && !uiState.isLoading && initialCwResolved &&
                 modernPresentationReady && (hasCatalogContent || uiState.installedAddonsCount == 0)))
         ) {
@@ -277,7 +277,8 @@ fun HomeScreen(
         }
     }
 
-    LaunchedEffect(Unit) {
+    LaunchedEffect(homeStableGateReleased) {
+        if (homeStableGateReleased) return@LaunchedEffect
         // Safety timeout — if catalogs and CW haven't loaded within this
         // window, show whatever is available.  Covers edge cases like
         // clean cache (addons loading from remote sync) and users with

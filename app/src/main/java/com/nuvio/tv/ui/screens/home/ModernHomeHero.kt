@@ -12,6 +12,8 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -357,6 +359,7 @@ internal fun HeroTitleBlock(
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun HeroTitleContent(
     previewProvider: () -> HeroPreview?,
@@ -514,12 +517,15 @@ private fun HeroTitleContent(
         val showImdbInPrimaryWithHighlight = showImdbRatings && reserveImdbInPrimaryWithHighlight
         val showImdbInSecondary = showImdbRatings && reserveImdbInSecondary
 
-        Row(
+        // A full release date and rating can leave the genre just one letter on Split Home.
+        // Let the timing and rating move together instead of shrinking the title metadata.
+        FlowRow(
             modifier = Modifier
                 .fillMaxWidth()
                 .graphicsLayer { alpha = metaAlpha },
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(metaSpacing)
+            itemVerticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(NuvioTheme.spacing.lg),
+            verticalArrangement = Arrangement.spacedBy(NuvioTheme.spacing.xs)
         ) {
             val leadingMetaText = remember(preview.contentTypeText, preview.genres, context) {
                 buildList {
@@ -542,20 +548,12 @@ private fun HeroTitleContent(
                     text = leadingMetaText,
                     style = labelMedium,
                     color = NuvioTheme.colors.TextSecondary,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = if (hasTrailingMeta) {
-                        Modifier.weight(1f, fill = false)
-                    } else {
-                        Modifier
-                    }
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis
                 )
             }
 
             if (hasTrailingMeta) {
-                if (hasLeadingMeta) {
-                    HeroMetaDivider(metaScale)
-                }
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(metaSpacing)
@@ -576,7 +574,9 @@ private fun HeroTitleContent(
                             text = yearText,
                             style = labelMedium,
                             color = NuvioTheme.colors.TextSecondary,
-                            maxLines = 1
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f, fill = false)
                         )
                     }
                     if (reserveImdbInPrimaryWithHighlight) {
