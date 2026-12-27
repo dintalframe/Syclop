@@ -1,0 +1,34 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools">
+
+    <!-- The optimized local variant has its own package. Keep both launcher tiles identifiable. -->
+    <application
+        android:label="@string/preview_app_name"
+        tools:replace="android:label">
+        <activity
+            android:name=".launcher.AppIconDefault"
+            android:label="@string/preview_app_name"
+            tools:replace="android:label" />
+        <activity
+            android:name=".launcher.AppIconArcticBlue"
+            android:label="@string/preview_app_name"
+            tools:replace="android:label" />
+        <activity
+            android:name=".launcher.AppIconEmerald"
+            android:label="@string/preview_app_name"
+            tools:replace="android:label" />
+        <activity
+            android:name=".launcher.AppIconRoseGold"
+            android:label="@string/preview_app_name"
+            tools:replace="android:label" />
+        <activity
+            android:name=".launcher.AppIconCopper"
+            android:label="@string/preview_app_name"
+            tools:replace="android:label" />
+        <activity
+            android:name=".launcher.AppIconGraphite"
+            android:label="@string/preview_app_name"
+            tools:replace="android:label" />
+    </application>
+</manifest>
