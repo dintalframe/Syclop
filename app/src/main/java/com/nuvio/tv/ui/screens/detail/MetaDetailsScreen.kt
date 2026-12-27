@@ -2654,6 +2654,12 @@ private fun MetaDetailsContent(
                             posterCardCornerRadiusDp = posterCardCornerRadiusDp,
                             onEpisodeClick = episodeClick,
                             canPlayEpisode = canPlayEpisode,
+                            onSetupPlayback = onSetupPlayback?.takeIf { playbackAvailability.needsPlaybackSetup }?.let { openSetup ->
+                                { video ->
+                                    markEpisodeRestore(video.id)
+                                    openSetup()
+                                }
+                            },
                             onEpisodeManualPlayClick = episodeManualClick,
                             onEpisodeStartFromBeginningClick = { video ->
                                 if (canPlayEpisode(video)) markEpisodeRestore(video.id)

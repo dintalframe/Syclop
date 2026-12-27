@@ -391,6 +391,7 @@ fun EpisodesRow(
     posterCardCornerRadiusDp: Int = 12,
     onEpisodeClick: (Video) -> Unit,
     canPlayEpisode: (Video) -> Boolean = { true },
+    onSetupPlayback: ((Video) -> Unit)? = null,
     onEpisodeManualPlayClick: (Video) -> Unit = onEpisodeClick,
     onEpisodeStartFromBeginningClick: (Video) -> Unit = onEpisodeClick,
     onToggleEpisodeWatched: (Video) -> Unit,
@@ -415,8 +416,10 @@ fun EpisodesRow(
     windowResetKey: String? = null
 ) {
     val dedupedEpisodes = remember(episodes) { episodes.distinctBy { it.id } }
-    var optionsEpisode by remember { mutableStateOf<Video?>(null) }
+    var optionsEpisodeId by remember(selectedSeason) { mutableStateOf<String?>(null) }
+    val optionsEpisode = optionsEpisodeId?.let { id -> dedupedEpisodes.firstOrNull { it.id == id } }
     val isOverlayOpen = optionsEpisode != null
+    val setupAvailable = onSetupPlayback != null
     val cardMetrics = rememberEpisodeCardMetrics(posterCardCornerRadiusDp)
     val density = LocalDensity.current
     val rowPrefetchStrategy = remember { LazyListPrefetchStrategy(nestedPrefetchItemCount = 2) }
@@ -443,6 +446,7 @@ fun EpisodesRow(
     val episodeIds = remember(dedupedEpisodes) { dedupedEpisodes.mapTo(mutableSetOf()) { it.id } }
     LaunchedEffect(episodeIds, episodeFocusRequesters) {
         episodeFocusRequesters.keys.retainAll(episodeIds)
+        optionsEpisodeId?.let { if (it !in episodeIds) optionsEpisodeId = null }
     }
 
     LaunchedEffect(restoreFocusToken, restoreEpisodeId, dedupedEpisodes) {
@@ -541,8 +545,14 @@ fun EpisodesRow(
             val imdbRating = remember(seasonEp, episodeRatings) { seasonEp?.let { episodeRatings[it] } }
             val isMarkedWatched = remember(seasonEp, watchedEpisodes) { seasonEp?.let { watchedEpisodes.contains(it) } ?: false }
             val episodeFocusRequester = remember(episode.id) { episodeFocusRequesters.getOrPut(episode.id) { FocusRequester() } }
-            val episodeOnClick = remember(episode, onEpisodeClick) { { onEpisodeClick(episode) } }
-            val episodeOnLongPress = remember(episode.id) { { optionsEpisode = episode } }
+            val showEpisodeOptions = remember(episode.id) { { optionsEpisodeId = episode.id } }
+            val episodeOnClick = remember(episode, onEpisodeClick, canPlayEpisode, setupAvailable) {
+                {
+                    // Keep the viewer on this episode until they explicitly choose setup.
+                    if (setupAvailable && !canPlayEpisode(episode)) showEpisodeOptions()
+                    else onEpisodeClick(episode)
+                }
+            }
             val episodeOnFocused = remember(episode.id) { { onEpisodeFocused(episode.id) } }
             val isRestoreTarget = episode.id == restoreEpisodeId
             val episodeOnFocusRestored = remember(isRestoreTarget, onRestoreFocusHandled) {
@@ -557,7 +567,7 @@ fun EpisodesRow(
                 suppressMarquee = isOverlayOpen,
                 cardMetrics = cardMetrics,
                 onClick = episodeOnClick,
-                onLongPress = episodeOnLongPress,
+                onLongPress = showEpisodeOptions,
                 upFocusRequester = upFocusRequester,
                 downFocusRequester = downFocusRequester,
                 focusRequester = episodeFocusRequester,
@@ -581,6 +591,8 @@ fun EpisodesRow(
             firstEpisodeInSeason?.episode != null &&
             selectedEpisode.episode > firstEpisodeInSeason.episode
 
+        val playable = canPlayEpisode(selectedEpisode)
+        fun dismissOptions() { optionsEpisodeId = null }
         EpisodeOptionsOverlay(
             episode = selectedEpisode,
             imdbRating = selectedEpisode.season?.let { season ->
@@ -599,44 +611,50 @@ fun EpisodesRow(
                     }
                 }
             } ?: false,
-            onDismiss = { optionsEpisode = null },
+            onDismiss = ::dismissOptions,
             onNavigateEpisode = { step ->
-                adjacentEpisode(dedupedEpisodes, selectedEpisode, step)?.let { optionsEpisode = it }
+                adjacentEpisode(dedupedEpisodes, selectedEpisode, step)?.let { optionsEpisodeId = it.id }
             },
-            isPlayEnabled = canPlayEpisode(selectedEpisode),
+            isPlayEnabled = playable,
+            onSetupPlayback = onSetupPlayback?.let { setup ->
+                {
+                    dismissOptions()
+                    setup(selectedEpisode)
+                }
+            },
             onPlay = {
                 onEpisodeClick(selectedEpisode)
-                optionsEpisode = null
+                dismissOptions()
             },
             onStartFromBeginning = {
                 onEpisodeStartFromBeginningClick(selectedEpisode)
-                optionsEpisode = null
+                dismissOptions()
             },
             onOpenEpisodeComments = {
                 onOpenEpisodeComments(selectedEpisode)
-                optionsEpisode = null
+                dismissOptions()
             },
             showOpenEpisodeComments = showOpenEpisodeComments,
             onPlayManually = {
                 onEpisodeManualPlayClick(selectedEpisode)
-                optionsEpisode = null
+                dismissOptions()
             },
-            showPlayManually = showManualPlayOption && canPlayEpisode(selectedEpisode),
+            showPlayManually = showManualPlayOption && playable,
             onToggleWatched = {
                 onToggleEpisodeWatched(selectedEpisode)
-                optionsEpisode = null
+                dismissOptions()
             },
             onMarkSeasonWatched = {
                 onMarkSeasonWatched(selectedSeason)
-                optionsEpisode = null
+                dismissOptions()
             },
             onMarkSeasonUnwatched = {
                 onMarkSeasonUnwatched(selectedSeason)
-                optionsEpisode = null
+                dismissOptions()
             },
             onMarkPreviousEpisodesWatched = {
                 onMarkPreviousEpisodesWatched(selectedEpisode)
-                optionsEpisode = null
+                dismissOptions()
             }
         )
     }

@@ -24,6 +24,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.drawWithCache
@@ -46,6 +47,7 @@ import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalLayoutDirection
+import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
@@ -74,6 +76,7 @@ import com.nuvio.tv.ui.util.BlurTransformation
 import com.nuvio.tv.ui.util.contentTextDirection
 import com.nuvio.tv.ui.util.localizeEpisodeTitle
 import com.nuvio.tv.ui.util.toAbsoluteAlignment
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import java.util.Locale
 import com.nuvio.tv.ui.screens.ambient.AmbientDialogEffect
@@ -99,6 +102,7 @@ internal fun EpisodeOptionsOverlay(
     onDismiss: () -> Unit,
     onPlay: () -> Unit,
     isPlayEnabled: Boolean = true,
+    onSetupPlayback: (() -> Unit)? = null,
     onStartFromBeginning: () -> Unit = {},
     onOpenEpisodeComments: () -> Unit = {},
     showOpenEpisodeComments: Boolean = false,
@@ -219,17 +223,21 @@ internal fun EpisodeOptionsOverlay(
                 )
             )
         }
+        val setupAction = onSetupPlayback?.takeUnless { isCurrentlyPlaying || isPlayEnabled }
+        // Setup is the first enabled action when this menu opens from a blocked episode.
         add(
+            if (setupAction != null) 0 else size,
             EpisodeOverlayAction(
                 label = stringResource(
                     when {
                         isCurrentlyPlaying -> R.string.sources_playing
                         isPlayEnabled -> R.string.episodes_play
+                        setupAction != null -> R.string.hero_set_up_playback
                         else -> R.string.playback_unavailable
                     }
                 ),
-                enabled = isPlayEnabled && !isCurrentlyPlaying,
-                onClick = onPlay
+                enabled = setupAction != null || (isPlayEnabled && !isCurrentlyPlaying),
+                onClick = setupAction ?: onPlay
             )
         )
         if (showOpenEpisodeComments) {
@@ -263,15 +271,6 @@ internal fun EpisodeOptionsOverlay(
     val hasEnabledAction = actions.any { it.enabled }
     var descriptionFocused by remember { mutableStateOf(false) }
 
-    LaunchedEffect(episode.id) {
-        detailsScrollState.scrollTo(0)
-        if (descriptionFocused) return@LaunchedEffect
-        when {
-            hasEnabledAction -> primaryFocusRequester.requestFocus()
-            !isNoneStyle -> detailsFocusRequester.requestFocus()
-        }
-    }
-
     Dialog(
         onDismissRequest = onDismiss,
         properties = DialogProperties(
@@ -280,6 +279,17 @@ internal fun EpisodeOptionsOverlay(
         )
     ) {
         AmbientDialogEffect(onDismiss)
+        val windowInfo = LocalWindowInfo.current
+        LaunchedEffect(episode.id) {
+            detailsScrollState.scrollTo(0)
+            // The episode shelf can still own the remote when this dialog is composed.
+            snapshotFlow { windowInfo.isWindowFocused }.first { it }
+            if (descriptionFocused) return@LaunchedEffect
+            when {
+                hasEnabledAction -> primaryFocusRequester.requestFocusAfterFrames(frames = 0)
+                !isNoneStyle -> detailsFocusRequester.requestFocusAfterFrames(frames = 0)
+            }
+        }
         Box(
             modifier = Modifier
                 .fillMaxSize()

@@ -15,6 +15,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
@@ -27,6 +28,8 @@ import androidx.compose.ui.graphics.toPixelMap
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsFocused
 import androidx.compose.ui.test.captureToImage
+import androidx.compose.ui.test.hasText
+import androidx.compose.ui.test.isFocused
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onAllNodesWithTag
 import androidx.compose.ui.test.onNodeWithTag
@@ -36,6 +39,7 @@ import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
+import com.nuvio.tv.R
 import com.nuvio.tv.domain.model.ContentType
 import com.nuvio.tv.domain.model.Meta
 import com.nuvio.tv.domain.model.NextToWatch
@@ -189,6 +193,66 @@ class DetailsPresentationTvTest {
         capture("details-series-artwork-episodes")
         press(KeyEvent.KEYCODE_DPAD_UP)
         compose.onNodeWithText("Season 9").assertIsFocused()
+    }
+
+    @Test fun episodeSetupNeedsASecondSelectAndBackKeepsTheChosenCard() {
+        val videos = fixture(series = true).videos
+        val setup = instrumentation.targetContext.getString(R.string.hero_set_up_playback)
+        val setupRequests = mutableListOf<String>()
+        setContent {
+            EpisodesRow(videos,
+                onEpisodeClick = { error("No playable source") },
+                canPlayEpisode = { false },
+                onSetupPlayback = { setupRequests += it.id },
+                onToggleEpisodeWatched = { error("Setup must not mark an episode watched") },
+                upFocusRequester = remember { FocusRequester() })
+        }
+        val card = compose.onNodeWithText("Chapter 3")
+        fun assertSetupFocused() {
+            compose.waitUntil(timeoutMillis = 5_000) {
+                compose.onAllNodes(hasText(setup) and isFocused()).fetchSemanticsNodes().size == 1
+            }
+            compose.onNodeWithText(setup).assertIsDisplayed().assertIsFocused()
+        }
+        card.performSemanticsAction(SemanticsActions.RequestFocus)
+        press(KeyEvent.KEYCODE_DPAD_CENTER)
+        assertSetupFocused()
+        compose.runOnIdle { assertTrue(setupRequests.isEmpty()) }
+        press(KeyEvent.KEYCODE_BACK)
+        card.assertIsFocused()
+        press(KeyEvent.KEYCODE_DPAD_CENTER)
+        assertSetupFocused()
+        press(KeyEvent.KEYCODE_DPAD_CENTER)
+        compose.runOnIdle { assertEquals(listOf("fixture:1:3"), setupRequests) }
+        compose.onNodeWithText(setup).assertDoesNotExist()
+    }
+
+    @Test fun episodeSetupRespectsProfileChangesAndSkipsPlayableVideos() {
+        val videos = fixture(series = true).videos
+        val setup = instrumentation.targetContext.getString(R.string.hero_set_up_playback)
+        var mayConfigure by mutableStateOf(true)
+        val selections = mutableListOf<String>()
+        setContent {
+            EpisodesRow(videos,
+                onEpisodeClick = { selections += it.id },
+                canPlayEpisode = { it.episode == 2 },
+                onSetupPlayback = if (mayConfigure) ({ _: Video -> error("Unexpected setup request") }) else null,
+                onToggleEpisodeWatched = { error("Unexpected watched action") },
+                upFocusRequester = remember { FocusRequester() })
+        }
+        compose.onNodeWithText("Chapter 2").performSemanticsAction(SemanticsActions.RequestFocus)
+        press(KeyEvent.KEYCODE_DPAD_CENTER)
+        compose.onNodeWithText(setup).assertDoesNotExist()
+        compose.runOnIdle { assertEquals(listOf("fixture:1:2"), selections) }
+        press(KeyEvent.KEYCODE_DPAD_RIGHT)
+        compose.onNodeWithText("Chapter 3").assertIsFocused()
+        compose.runOnIdle { mayConfigure = false }
+        compose.waitForIdle()
+        compose.onNodeWithText("Chapter 3").assertIsFocused()
+        press(KeyEvent.KEYCODE_DPAD_CENTER)
+        compose.onNodeWithText(setup).assertDoesNotExist()
+        // The caller handles unavailable titles for profiles without source management.
+        compose.runOnIdle { assertEquals(listOf("fixture:1:2", "fixture:1:3"), selections) }
     }
 
     @Composable private fun hero(
