@@ -67,6 +67,8 @@ class UpdateOfferDetailsTvTest {
         val scroller = compose.onNode(hasScrollAction())
         scroller.assertIsFocused()
         val range = scroller.fetchSemanticsNode().config[SemanticsProperties.VerticalScrollAxisRange]
+        // The dialog can receive focus before its Markdown paragraphs have been laid out.
+        compose.waitUntil(timeoutMillis = 5_000) { range.maxValue() > range.value() }
         val before = range.value()
         assertTrue("Long notes must have more content below", range.maxValue() > before)
         press(KeyEvent.KEYCODE_DPAD_DOWN)
