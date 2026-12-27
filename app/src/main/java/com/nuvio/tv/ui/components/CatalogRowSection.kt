@@ -65,7 +65,6 @@ import androidx.tv.material3.MaterialTheme
 import androidx.tv.material3.Text
 import com.nuvio.tv.domain.model.CatalogRow
 import com.nuvio.tv.domain.model.stableKey
-import com.nuvio.tv.domain.model.stableItemKeys
 import com.nuvio.tv.domain.model.CardDepthSurface
 import com.nuvio.tv.domain.model.MetaPreview
 import com.nuvio.tv.domain.model.stableItemKey
@@ -355,6 +354,14 @@ fun CatalogRowSection(
             null
         }
 
+        val fallbackIndex = if (enableRowFocusRestorer) {
+            rememberVisibleRowFocusIndex(listState, catalogRow.items.size, lastFocusedItemIndex, restorerFocusedIndex)
+        } else null
+        val fallback = fallbackIndex?.let { index ->
+            if (index == entryFocusItemIndex && entryFocusRequester != null) entryFocusRequester
+            else itemFocusRequestersByKey.getOrPut(rowItemFocusKey(index, catalogRow.items[index])) { FocusRequester() }
+        } ?: FocusRequester.Default
+
         CompositionLocalProvider(LocalBringIntoViewSpec provides horizontalBringIntoViewSpec) {
         LazyRow(
             state = listState,
@@ -362,28 +369,7 @@ fun CatalogRowSection(
                 .fillMaxWidth()
                 .onFocusChanged { rowHasFocusRef.value = it.hasFocus }
                 .focusRequester(resolvedRowFocusRequester)
-                .focusRestorer {
-                    if (enableRowFocusRestorer) {
-                        val visibleIndices = listState.layoutInfo.visibleItemsInfo
-                            .map { it.index }
-                            .filter { it in catalogRow.items.indices }
-                        val preferredIndex = if (lastFocusedItemIndex.intValue >= 0) {
-                            lastFocusedItemIndex.intValue
-                        } else {
-                            restorerFocusedIndex
-                        }
-                        val idx = preferredIndex.takeIf { it in visibleIndices }
-                            ?: visibleIndices.firstOrNull()
-                        idx?.let { visibleIndex ->
-                            catalogRow.items.getOrNull(visibleIndex)?.let { item ->
-                                itemFocusRequestersByKey[rowItemFocusKey(visibleIndex, item)]
-                            }
-                        }
-                            ?: FocusRequester.Default
-                    } else {
-                        FocusRequester.Default
-                    }
-                }
+                .focusRestorer(fallback)
                 .focusGroup(),
             contentPadding = PaddingValues(start = NuvioTheme.spacing.xxxl, end = 200.dp),
             horizontalArrangement = Arrangement.spacedBy(NuvioTheme.spacing.lg)

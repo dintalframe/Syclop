@@ -300,6 +300,11 @@ fun LibraryScreen(
 
     val globalLandscape = com.nuvio.tv.ui.components.LocalLandscapePosterMode.current
 
+    val fallbackKey = if (viewMode == LibraryViewMode.Saved) {
+        val saved = lastFocusedPosterKey?.takeIf { lastFocusedPosterScope == savedPosterScope && it in posterFocusRequesters }
+        rememberVisibleSavedPosterKey(gridState, saved, firstVisibleCardKey)
+    } else null
+
     LazyVerticalGrid(
         columns = GridCells.Adaptive(
             minSize = if (globalLandscape) posterCardStyle.height else posterCardStyle.width
@@ -308,18 +313,7 @@ fun LibraryScreen(
         modifier = Modifier
             .fillMaxSize()
             .browseBackground()
-            .focusRestorer {
-                if (viewMode != LibraryViewMode.Saved) {
-                    FocusRequester.Default
-                } else {
-                    val lastKey = lastFocusedPosterKey.takeIf { lastFocusedPosterScope == savedPosterScope }
-                    val visible = gridState.layoutInfo.visibleItemsInfo
-                    sequenceOf(lastKey, firstVisibleCardKey).filterNotNull()
-                        .firstNotNullOfOrNull { key ->
-                            posterFocusRequesters[key]?.takeIf { visible.any { item -> item.key == key } }
-                        } ?: FocusRequester.Default
-                }
-            }
+            .focusRestorer(posterFocusRequesters[fallbackKey] ?: FocusRequester.Default)
             .onPreviewKeyEvent { event ->
                 val native = event.nativeKeyEvent
                 if (native.action == AndroidKeyEvent.ACTION_DOWN && native.repeatCount > 0) {

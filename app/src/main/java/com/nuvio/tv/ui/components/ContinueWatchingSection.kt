@@ -21,8 +21,6 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.derivedStateOf
-import androidx.compose.runtime.structuralEqualityPolicy
 import androidx.compose.runtime.MutableIntState
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -226,19 +224,7 @@ fun ContinueWatchingSection(
             }
         }
 
-        // The deprecated lambda overload invokes its fallback factory during composition.
-        // Observing layoutInfo there creates a compose/measure loop. Observe only the selected
-        // visible index, with explicit equality, so a fresh layout object alone cannot recompose.
-        val itemCount = items.size
-        val fallbackVisibleIndex by remember(listState, lastFocusedIndexState, itemCount) {
-            derivedStateOf(policy = structuralEqualityPolicy<Int?>()) {
-                val visibleIndices = listState.layoutInfo.visibleItemsInfo
-                    .map { it.index }
-                    .filter { it in 0 until itemCount }
-                lastFocusedIndexState.intValue.takeIf { it in visibleIndices }
-                    ?: visibleIndices.firstOrNull()
-            }
-        }
+        val fallbackVisibleIndex = rememberVisibleRowFocusIndex(listState, items.size, lastFocusedIndexState)
         val fallbackFocusRequester = fallbackVisibleIndex?.let { index ->
             focusRequesters.getOrPut(index) { FocusRequester() }
         } ?: FocusRequester.Default

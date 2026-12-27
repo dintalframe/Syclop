@@ -92,7 +92,8 @@ fun CollectionRowSection(
     val currentOnFolderFocused by rememberUpdatedState(onFolderFocused)
     val itemFocusRequesters = remember { mutableMapOf<String, FocusRequester>() }
     var lastRequestedFocusKey by remember { mutableStateOf<String?>(null) }
-    var lastFocusedItemIndex by remember { mutableIntStateOf(-1) }
+    val lastFocused = remember { mutableIntStateOf(-1) }
+    var lastFocusedItemIndex by lastFocused
 
     fun folderFocusKey(index: Int, folder: CollectionFolder): String {
         return "collection_${collection.id}_folder_${folder.id}"
@@ -177,23 +178,16 @@ fun CollectionRowSection(
             }
         }
 
+        val fallback = rememberVisibleRowFocusIndex(listState, collection.folders.size, lastFocused)?.let { index ->
+            itemFocusRequesters.getOrPut(folderFocusKey(index, collection.folders[index])) { FocusRequester() }
+        } ?: FocusRequester.Default
         CompositionLocalProvider(LocalBringIntoViewSpec provides horizontalBringIntoViewSpec) {
             LazyRow(
                 state = listState,
                 modifier = Modifier
                     .fillMaxWidth()
                     .focusRequester(rowFocusRequester)
-                    .focusRestorer {
-                        val visibleIndices = listState.layoutInfo.visibleItemsInfo.map { it.index }
-                        val restoreIdx = lastFocusedItemIndex.takeIf { it in visibleIndices }
-                            ?: visibleIndices.firstOrNull()
-                        restoreIdx?.let { index ->
-                            collection.folders.getOrNull(index)?.let { folder ->
-                                itemFocusRequesters[folderFocusKey(index, folder)]
-                            }
-                        }
-                            ?: FocusRequester.Default
-                    }
+                    .focusRestorer(fallback)
                     .focusGroup(),
                 contentPadding = PaddingValues(start = NuvioTheme.spacing.xxxl, end = 200.dp),
                 horizontalArrangement = Arrangement.spacedBy(NuvioTheme.spacing.lg)

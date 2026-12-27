@@ -1,10 +1,28 @@
 package com.nuvio.tv.ui.screens.library
 
 import androidx.compose.foundation.lazy.grid.LazyGridState
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.derivedStateOf
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.structuralEqualityPolicy
 import androidx.compose.ui.focus.FocusRequester
 import com.nuvio.tv.ui.screens.detail.requestFocusAfterFrames
 
 internal data class SavedLibraryPosterTarget(val key: String, val lazyIndex: Int)
+
+/** A new grid measurement only affects the restorer if its visible target changed. */
+@Composable
+internal fun rememberVisibleSavedPosterKey(grid: LazyGridState, saved: String?, first: String?): String? {
+    val key by remember(grid, saved, first) {
+        derivedStateOf(structuralEqualityPolicy<String?>()) {
+            val visible = grid.layoutInfo.visibleItemsInfo
+            saved?.takeIf { visible.any { item -> item.key == saved } }
+                ?: first?.takeIf { visible.any { item -> item.key == first } }
+        }
+    }
+    return key
+}
 
 internal fun savedLibraryPosterTarget(
     keys: List<String>,
