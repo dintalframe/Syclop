@@ -8,11 +8,12 @@ import com.nuvio.tv.data.local.DebridSettingsDataStore
 import com.nuvio.tv.domain.model.VerifiedSourceMediaFacts
 import javax.inject.Inject
 import javax.inject.Singleton
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
-import kotlinx.coroutines.coroutineScope
-import kotlinx.coroutines.launch
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.collect
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 internal data class SelectedSourceProbeResult(val tracks: VerifiedSourceMediaFacts?, val fileBytes: Long?)
 
@@ -21,13 +22,33 @@ internal data class SelectedSourceProbeResult(val tracks: VerifiedSourceMediaFac
 class SelectedSourceFactsService @Inject constructor(private val settings: DebridSettingsDataStore) {
     private val worker = SelectedSourceProbeWorker()
 
-    internal suspend fun inspect(url: String, expectedProfileId: Int, sourceSelection: StateFlow<Long>, sourceTicket: Long): SelectedSourceProbeResult? = coroutineScope {
+    internal suspend fun inspect(
+        url: String,
+        expectedProfileId: Int,
+        sourceSelection: StateFlow<Long>,
+        sourceTicket: Long
+    ): SelectedSourceProbeResult? {
+        // Bind the probe to the requesting viewer before dispatch. Even constructing
+        // the range reader can initialize an HTTP client and its TLS configuration.
         val selection = settings.activeProfileSelectionRevision
         val credentials = settings.activeCredentialRevision
-        fun current() = sourceSelection.value == sourceTicket && credentials >= 0L && settings.activeProfileId.value == expectedProfileId &&
-            settings.activeProfileSelectionRevision == selection && settings.activeCredentialRevision == credentials &&
-            ConnectedServicePlaybackGrants.registry.permits(url)
-        if (!current()) return@coroutineScope null
+        return inspectFile(url, sourceSelection) {
+            sourceSelection.value == sourceTicket && credentials >= 0L &&
+                settings.activeProfileId.value == expectedProfileId &&
+                settings.activeProfileSelectionRevision == selection &&
+                settings.activeCredentialRevision == credentials
+        }
+    }
+
+    private suspend fun inspectFile(
+        url: String,
+        sourceSelection: StateFlow<Long>,
+        ownsSelection: () -> Boolean
+    ): SelectedSourceProbeResult? = withContext(Dispatchers.IO) {
+        // Hash the URL once. Each read still checks the live grant and its expiration.
+        val permitted = ConnectedServicePlaybackGrants.registry.preparePermitCheck(url)
+        fun current() = ownsSelection() && permitted()
+        if (!current()) return@withContext null
         val reader = SelectedFileRangeReader(url, ::current)
         val task = async {
             worker.run(4_500L, reader::close) {

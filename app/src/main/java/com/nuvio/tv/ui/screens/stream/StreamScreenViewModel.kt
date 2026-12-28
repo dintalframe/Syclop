@@ -91,6 +91,7 @@ import javax.inject.Inject
 
 private const val TAG = "StreamScreenViewModel"
 private const val DIRECT_AUTOPLAY_HARD_TIMEOUT_MS = 60_000L
+private const val SELECTED_SOURCE_FACTS_TIMEOUT_MS = 4_500L
 
 @HiltViewModel
 class StreamScreenViewModel @Inject constructor(
@@ -147,7 +148,17 @@ class StreamScreenViewModel @Inject constructor(
     private val selectedSourceSelection = MutableStateFlow(0L)
     private var sourceResolutionJob: Job? = null
     private var sourceResolutionIsCurrent: (() -> Boolean)? = null
+    private var selectedSourceFactsJob: Job? = null
+    @Volatile private var selectedSourceFactsVersion = 0L
+    private var selectedSourceRankingPending = false
+    private fun cancelSelectedSourceFacts(invalidatePending: Boolean = true) {
+        if (invalidatePending) selectedSourceFactsVersion++
+        val previous = selectedSourceFactsJob
+        selectedSourceFactsJob = null
+        previous?.cancel()
+    }
     private fun newSelectedSourceTicket(): Long {
+        cancelSelectedSourceFacts()
         dismissSourceResolutionFailure()
         sourceResolutionJob?.cancel()
         sourceResolutionJob = null
@@ -163,6 +174,7 @@ class StreamScreenViewModel @Inject constructor(
         val selection = bitrateSettingsStore.activeProfileSelectionRevision
         val credentials = bitrateSettingsStore.activeCredentialRevision
         if (selection != bitrateMetadataSelectionRevision || credentials != bitrateMetadataCredentialRevision) {
+            cancelSelectedSourceFacts()
             dismissSourceResolutionFailure()
             bitrateJob?.cancel()
             nativeMetadataStreams.clear()
@@ -332,7 +344,10 @@ class StreamScreenViewModel @Inject constructor(
     init {
         viewModelScope.launch {
             bitrateSettingsStore.settings.collectLatest { settings ->
-                if (bitrateSettings != null && bitrateSettings != settings) dismissSourceResolutionFailure()
+                if (bitrateSettings != null && bitrateSettings != settings) {
+                    cancelSelectedSourceFacts()
+                    dismissSourceResolutionFailure()
+                }
                 if (sourceResolutionIsCurrent?.invoke() == false) cancelSourceRecovery()
                 if (bitrateSettingsStore.activeProfileId.value != playbackProfileId) {
                     syncBitrateMetadataScope(); return@collectLatest
@@ -403,6 +418,7 @@ class StreamScreenViewModel @Inject constructor(
             streamFilterFullList = filtered
             state.copy(allStreams = all, filteredStreams = filtered.sourceStreamPage(state.filteredStreams.size))
         }
+        selectedSourceRankingPending = false
     }
 
     private fun scheduleBitrateMetadata(force: Boolean = false) {
@@ -431,9 +447,11 @@ class StreamScreenViewModel @Inject constructor(
                 bitrateSettingsStore.activeCredentialRevision != credentialRevision) {
                 syncBitrateMetadataScope(); return@launch
             }
-            changed.forEach { (original, enriched) -> nativeMetadataStreams[original.stableKey(0)] = enriched }
-            while(nativeMetadataStreams.size > 128) nativeMetadataStreams.remove(nativeMetadataStreams.keys.first())
-            refreshBitrateRanking()
+            if (changed.isNotEmpty()) {
+                changed.forEach { (original, enriched) -> nativeMetadataStreams[original.stableKey(0)] = enriched }
+                while(nativeMetadataStreams.size > 128) nativeMetadataStreams.remove(nativeMetadataStreams.keys.first())
+                refreshBitrateRanking()
+            }
         }
     }
 
@@ -473,6 +491,7 @@ class StreamScreenViewModel @Inject constructor(
                 }
             }
             StreamScreenEvent.OnRefresh -> {
+                cancelSourceRecovery()
                 onEvent(StreamScreenEvent.OnAutoPlayConsumed)
                 dismissSourceResolutionFailure()
                 updateUiStateIfChanged {
@@ -497,6 +516,7 @@ class StreamScreenViewModel @Inject constructor(
             }
             StreamScreenEvent.OnBackPress -> { /* Handle in screen */ }
             StreamScreenEvent.OnResume -> {
+                if (selectedSourceRankingPending) refreshBitrateRanking()
                 scheduleBitrateMetadata(force = true)
                 hostInForeground.value = true
                 if (!externalPlaybackTracker.isTracking) {
@@ -522,6 +542,7 @@ class StreamScreenViewModel @Inject constructor(
     }
 
     fun cancelStreamsLoad() {
+        cancelSelectedSourceFacts()
         val previousScope = streamLoadScope
         streamLoadScope = null
         streamLoadJob = null
@@ -563,6 +584,7 @@ class StreamScreenViewModel @Inject constructor(
     }
 
     private fun loadStreams(forceRefresh: Boolean = false, retryFailedProviders: Boolean = false) {
+        cancelSelectedSourceFacts()
         streamRepository.setLocalPluginSearchPaused(false)
         updateUiStateIfChanged { it.copy(searchSettled = false) }
         val previousScope = streamLoadScope
@@ -1176,7 +1198,10 @@ class StreamScreenViewModel @Inject constructor(
             //   is found use it immediately; otherwise keep waiting until all
             //   addons finish or the hard timeout (60s) forces a fallback.
             val timeoutMs = playerSettings.streamAutoPlayTimeoutSeconds * 1_000L
-            if (!retryFailedProviders && PlayerSettings.isBoundedTimeout(playerSettings.streamAutoPlayTimeoutSeconds)) {
+            // A manual picker has no pending auto-selection. Holding its completed load
+            // open makes a quick return from playback reattach to the search and rank again.
+            if (!autoPlayHandledForSession && !retryFailedProviders &&
+                PlayerSettings.isBoundedTimeout(playerSettings.streamAutoPlayTimeoutSeconds)) {
                 delay(timeoutMs)
             }
             timeoutElapsed = true
@@ -1528,6 +1553,7 @@ class StreamScreenViewModel @Inject constructor(
         resolveSelectedStreamForPlayback(stream, recoverSources = false, saveLastLink = saveLastLink)
 
     fun cancelSourceRecovery(): Boolean {
+        cancelSelectedSourceFacts()
         if (sourceResolutionJob == null) return false
         newSelectedSourceTicket()
         autoPlayHandledForSession = true
@@ -1593,7 +1619,7 @@ class StreamScreenViewModel @Inject constructor(
                 lastAttemptedIdentity = identity
                 attemptedIdentities += identity
                 var failure: DirectDebridResolveResult? = null
-                val playback = resolveStreamForPlaybackAttempt(candidate, ticket, isCurrent) { failure = it }
+                val playback = resolveStreamForPlaybackAttempt(candidate, isCurrent) { failure = it }
                 AutomaticStreamAttempt(playback, failure)
             }
             coroutineContext.ensureActive()
@@ -1605,15 +1631,28 @@ class StreamScreenViewModel @Inject constructor(
                         sourceAttemptedStreamKeys = attemptedIdentities.toSet())
                 }
             }
-            val playback = outcome.playback ?: return@coroutineScope null
-            // Publish only the verified winning source, within this request's cancellation scope.
+            val selected = outcome.playback ?: return@coroutineScope null
+            val playback = selected.playback
+            val url = playback.url ?: return@coroutineScope null
+            val ownsSelected = { isCurrent() && selected.inspectionVersion == selectedSourceFactsVersion }
+            sourceResolutionIsCurrent = ownsSelected
+            // A queued edit can outlive an individual grant even if the account hasn't changed.
             if (saveLastLink) {
-                saveSelectedPlayback(playback, isCurrent)
-                if (!isCurrent()) return@coroutineScope null
-                persistBingeGroupForPlayback(playback, isCurrent)
+                val permitted = directDebridResolver.preparePlaybackPermitCheck(url)
+                val mayPersist = { ownsSelected() && permitted() }
+                saveSelectedPlayback(playback, mayPersist)
+                if (!ownsSelected()) return@coroutineScope null
+                if (mayPersist()) persistBingeGroupForPlayback(playback, mayPersist)
+                // Both writes can suspend. Revalidate the full media context before handoff.
+                if (!authorizeSelectedPlayback(url, ownsSelected)) return@coroutineScope null
             }
             coroutineContext.ensureActive()
-            if (isCurrent()) playback else null
+            if (!ownsSelected()) return@coroutineScope null
+            val expectedEntry = commitSelectedFile(selected, ownsSelected)
+            if (!ownsSelected()) return@coroutineScope null
+            StreamSidecarSubtitles.set(url, selected.source.subtitles)
+            scheduleSelectedSourceFacts(selected.source, url, expectedEntry, ticket, selection, credentials)
+            playback
         } finally {
             invalidations.cancel()
             if (selectedSourceSelection.value == ticket) {
@@ -1627,21 +1666,17 @@ class StreamScreenViewModel @Inject constructor(
         }
     }
 
-    private suspend fun resolveStreamForPlaybackAttempt(stream: Stream, selectedTicket: Long,
-        isCurrent: () -> Boolean, onResolutionFailure: (DirectDebridResolveResult) -> Unit): StreamPlaybackInfo? {
+    private suspend fun resolveStreamForPlaybackAttempt(stream: Stream,
+        isCurrent: () -> Boolean, onResolutionFailure: (DirectDebridResolveResult) -> Unit): SelectedPlayback? {
         if (stream.serverTarget != null || stream.youTubeIdToResolve() != null) {
             showDirectDebridPlaybackError(com.nuvio.tv.core.streams.SyclopPlaybackPolicy.BLOCKED_MESSAGE, false)
             return null
         }
-        stream.serverTarget?.let { target -> return prepareServerStream(stream, target) }
-        if (stream.youTubeIdToResolve() != null) {
-            return resolveYouTubeStreamForPlayback(stream)
-        }
         if (!directDebridResolver.shouldResolveToPlayableStream(stream)) {
             Log.d(TAG, "resolveStreamForPlayback: no debrid resolve needed, using direct URL")
             val direct = stream.getStreamUrl()
-            if (direct == null || !authorizePlaybackUrl(direct)) return null
-            return inspectSelectedSource(stream, getStreamForPlayback(stream), selectedTicket)
+            if (direct == null) return null
+            return prepareSelectedSource(stream, getStreamForPlayback(stream, registerSidecars = false), isCurrent)
         }
 
         Log.d(TAG, "resolveStreamForPlayback: starting debrid resolve for stream=${stream.name} addon=${stream.addonName}")
@@ -1661,7 +1696,7 @@ class StreamScreenViewModel @Inject constructor(
             )
         }
 
-        val basePlaybackInfo = getStreamForPlayback(stream)
+        val basePlaybackInfo = getStreamForPlayback(stream, registerSidecars = false)
         val result = directDebridResolver.resolve(stream, season, episode, nativeVideoId = videoId,
             nativeMediaType = contentType, onProviderAttempt = { providerId ->
             if (isCurrent()) updateUiStateIfChanged {
@@ -1686,9 +1721,7 @@ class StreamScreenViewModel @Inject constructor(
                     videoSize = result.videoSize
                 )
                 val resolvedSource = stream.copy(nativeResolvedProviderId = result.providerId)
-                val checked = inspectSelectedSource(resolvedSource, resolved, selectedTicket, freshNativeFile = true) ?: return null
-                StreamSidecarSubtitles.set(result.url, stream.subtitles)
-                checked
+                prepareSelectedSource(resolvedSource, resolved, isCurrent, freshNativeFile = true)
             }
             else -> {
                 onResolutionFailure(result)
@@ -1710,54 +1743,139 @@ class StreamScreenViewModel @Inject constructor(
             failure = result.recoveryFailure())
     }
 
-    private suspend fun inspectSelectedSource(stream: Stream, playback: StreamPlaybackInfo, selectedTicket: Long,
-        freshNativeFile: Boolean = false): StreamPlaybackInfo? {
+    private suspend fun authorizeSelectedPlayback(url: String, isCurrent: () -> Boolean): Boolean {
+        if (!isCurrent()) return false
+        val allowed = directDebridResolver.isPlaybackAuthorized(url, playbackProfileId, videoId, season, episode, contentType)
+        if (!isCurrent()) return false
+        if (!allowed) showDirectDebridPlaybackError(com.nuvio.tv.core.streams.SyclopPlaybackPolicy.BLOCKED_MESSAGE, false)
+        return allowed
+    }
+
+    private data class SelectedPlayback(
+        val source: Stream,
+        val playback: StreamPlaybackInfo,
+        val inspectionVersion: Long,
+        val freshNativeFile: Boolean
+    )
+
+    private suspend fun prepareSelectedSource(stream: Stream, playback: StreamPlaybackInfo, isCurrent: () -> Boolean,
+        freshNativeFile: Boolean = false): SelectedPlayback? {
         val url = playback.url ?: return null
-        if (selectedSourceSelection.value != selectedTicket || !syncBitrateMetadataScope() || !authorizePlaybackUrl(url)) return null
-        val selection = bitrateSettingsStore.activeProfileSelectionRevision
-        val credentials = bitrateSettingsStore.activeCredentialRevision
-        if (freshNativeFile) {
-            bitrateJob?.cancel()
-            bitrateRequestKey = null
-            val previous = nativeMetadataStreams[stream.stableKey(0)]?.nativeFileMetadata ?: stream.nativeFileMetadata
-            nativeMetadataStreams[stream.stableKey(0)] = stream.copy(nativeFileMetadata =
-                com.nuvio.tv.core.debrid.freshNativeResolvedFileMetadata(previous, playback.videoSize,
-                    stream.stableKey(0).substringBeforeLast('|')))
+        if (!isCurrent() || !syncBitrateMetadataScope() || !authorizeSelectedPlayback(url, isCurrent)) return null
+        return SelectedPlayback(stream, playback, selectedSourceFactsVersion, freshNativeFile)
+    }
+
+    /** Only the authorized winner can replace the displayed file and discard its predecessor's tracks. */
+    private fun commitSelectedFile(winner: SelectedPlayback, isCurrent: () -> Boolean): Stream? {
+        val stream = winner.source
+        val key = stream.stableKey(0)
+        val previous = nativeMetadataStreams[key]
+        if (!winner.freshNativeFile) return previous
+        bitrateJob?.cancel()
+        bitrateRequestKey = null
+        val selected = stream.copy(nativeFileMetadata = com.nuvio.tv.core.debrid.freshNativeResolvedFileMetadata(
+            previous?.nativeFileMetadata ?: stream.nativeFileMetadata, winner.playback.videoSize,
+            key.substringBeforeLast('|')))
+        nativeMetadataStreams[key] = selected
+        trimNativeMetadata(key)
+        publishSelectedSourceMetadata(key, selected) { isCurrent() && nativeMetadataStreams[key] === selected }
+        return selected
+    }
+
+    private fun trimNativeMetadata(selectedKey: String) {
+        while (nativeMetadataStreams.size > 128) {
+            val oldest = nativeMetadataStreams.keys.firstOrNull { it != selectedKey } ?: break
+            nativeMetadataStreams.remove(oldest)
         }
-        val previousOverlay = _uiState.value.showDirectAutoPlayOverlay
-        val previousMessage = _uiState.value.directAutoPlayMessage
-        updateUiStateIfChanged { it.copy(showDirectAutoPlayOverlay = true, directAutoPlayMessage = "Checking selected file…") }
-        val result = try {
-            selectedSourceFacts.inspect(url, playbackProfileId, selectedSourceSelection, selectedTicket)
-        } finally {
-            if (selectedSourceSelection.value == selectedTicket && bitrateSettingsStore.activeProfileId.value == playbackProfileId &&
-                bitrateSettingsStore.activeProfileSelectionRevision == selection && bitrateSettingsStore.activeCredentialRevision == credentials) updateUiStateIfChanged {
-                it.copy(showDirectAutoPlayOverlay = previousOverlay, directAutoPlayMessage = previousMessage)
+    }
+
+    /** Update the selected row in place. Sorting is coalesced until the picker resumes. */
+    private fun publishSelectedSourceMetadata(key: String, selected: Stream, isCurrent: () -> Boolean) {
+        fun update(rows: List<Stream>) = rows.map { row ->
+            if (row.stableKey(0) != key) row else row.copy(nativeFileMetadata = selected.nativeFileMetadata,
+                nativeResolvedProviderId = selected.nativeResolvedProviderId ?: row.nativeResolvedProviderId)
+        }
+        updateUiStateIfChanged { state ->
+            if (!isCurrent() || state.allStreams.none { it.stableKey(0) == key }) return@updateUiStateIfChanged state
+            val all = update(state.allStreams)
+            val filtered = update(state.filteredStreams)
+            if (!isCurrent()) return@updateUiStateIfChanged state
+            streamFilterFullList = update(streamFilterFullList)
+            selectedSourceRankingPending = true
+            state.copy(allStreams = all, filteredStreams = filtered)
+        }
+    }
+
+    private fun scheduleSelectedSourceFacts(stream: Stream, url: String, expectedEntry: Stream?,
+        ticket: Long, selection: Long, credentials: Long) {
+        cancelSelectedSourceFacts(invalidatePending = false)
+        val settings = bitrateSettings ?: return
+        val key = stream.stableKey(0)
+        val selected = expectedEntry ?: stream
+        val initialGrantRevision = com.nuvio.tv.core.streams.ConnectedServicePlaybackGrants.registry.invalidations.value
+        lateinit var job: Job
+        fun current() = job.isActive && selectedSourceFactsJob === job && selectedSourceSelection.value == ticket &&
+            credentials >= 0L && bitrateSettingsStore.activeProfileId.value == playbackProfileId &&
+            bitrateSettingsStore.activeProfileSelectionRevision == selection &&
+            bitrateSettingsStore.activeCredentialRevision == credentials && bitrateSettings == settings
+        job = viewModelScope.launch(start = CoroutineStart.LAZY) {
+            val invalidations = launch {
+                try {
+                    combine(bitrateSettingsStore.activeProfileId,
+                        com.nuvio.tv.core.streams.ConnectedServicePlaybackGrants.registry.invalidations) { _, revision -> revision
+                    }.collectLatest { revision ->
+                        if (!current() ||
+                            (revision != initialGrantRevision && !directDebridResolver.isPlaybackAuthorized(
+                                url, playbackProfileId, videoId, season, episode, contentType))) job.cancel()
+                    }
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (_: Exception) {
+                    job.cancel()
+                }
+            }
+            try {
+                withTimeoutOrNull(SELECTED_SOURCE_FACTS_TIMEOUT_MS) {
+                    if (!current()) return@withTimeoutOrNull
+                    val result = selectedSourceFacts.inspect(url, playbackProfileId, selectedSourceSelection, ticket)
+                        ?: return@withTimeoutOrNull
+                    ensureActive()
+                    if (!current() || !directDebridResolver.isPlaybackAuthorized(
+                            url, playbackProfileId, videoId, season, episode, contentType)) return@withTimeoutOrNull
+                    ensureActive()
+                    if (!current()) return@withTimeoutOrNull
+                    val previous = selected.nativeFileMetadata
+                    val tracks = result.tracks ?: previous?.verifiedTracks
+                    val duration = tracks?.durationMillis
+                    val metadata = (previous ?: com.nuvio.tv.domain.model.StreamFileMetadata()).copy(
+                        selectedFileBytes = result.fileBytes ?: previous?.selectedFileBytes,
+                        durationMillis = duration ?: previous?.durationMillis,
+                        durationOrigin = if (duration != null) com.nuvio.tv.domain.model.StreamDurationOrigin.NATIVE_CONTAINER else previous?.durationOrigin,
+                        sourceIdentity = key.substringBeforeLast('|'), verifiedTracks = tracks)
+                    val enriched = selected.copy(nativeFileMetadata = metadata)
+                    var published = false
+                    nativeMetadataStreams.compute(key) { _, existing ->
+                        if (existing !== expectedEntry || !current()) existing
+                        else enriched.also { published = true }
+                    }
+                    if (!published || !current()) return@withTimeoutOrNull
+                    bitrateJob?.cancel()
+                    bitrateRequestKey = null
+                    trimNativeMetadata(key)
+                    // Metadata-only publication never synchronizes scope or clears UI errors.
+                    publishSelectedSourceMetadata(key, enriched) { current() && nativeMetadataStreams[key] === enriched }
+                }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                // Optional selected-file facts cannot change playback or user-facing errors.
+            } finally {
+                invalidations.cancel()
+                if (selectedSourceFactsJob === job) selectedSourceFactsJob = null
             }
         }
-        if (selectedSourceSelection.value != selectedTicket || bitrateSettingsStore.activeProfileId.value != playbackProfileId ||
-            bitrateSettingsStore.activeProfileSelectionRevision != selection || bitrateSettingsStore.activeCredentialRevision != credentials ||
-            !authorizePlaybackUrl(url)) return null
-        if (result != null) {
-            bitrateJob?.cancel()
-            val previous = nativeMetadataStreams[stream.stableKey(0)]?.nativeFileMetadata ?: stream.nativeFileMetadata
-            val tracks = result.tracks ?: previous?.verifiedTracks
-            val measuredDuration = tracks?.durationMillis
-            val metadata = (previous ?: com.nuvio.tv.domain.model.StreamFileMetadata()).copy(
-                selectedFileBytes = result.fileBytes ?: previous?.selectedFileBytes,
-                durationMillis = measuredDuration ?: previous?.durationMillis,
-                durationOrigin = if(measuredDuration != null) com.nuvio.tv.domain.model.StreamDurationOrigin.NATIVE_CONTAINER else previous?.durationOrigin,
-                sourceIdentity = stream.stableKey(0).substringBeforeLast('|'), verifiedTracks = tracks)
-            nativeMetadataStreams[stream.stableKey(0)] = stream.copy(nativeFileMetadata = metadata)
-            while (nativeMetadataStreams.size > 128) {
-                val oldest = nativeMetadataStreams.keys.firstOrNull() ?: break
-                nativeMetadataStreams.remove(oldest)
-            }
-            bitrateRequestKey = null
-            refreshBitrateRanking()
-        }
-        if (freshNativeFile && result == null) refreshBitrateRanking()
-        return playback
+        selectedSourceFactsJob = job
+        job.start()
     }
 
     private suspend fun prepareServerStream(stream: Stream, target: ServerPlaybackTarget): StreamPlaybackInfo? {
@@ -1928,7 +2046,7 @@ class StreamScreenViewModel @Inject constructor(
     /**
      * Gets the selected stream for playback
      */
-    private fun getStreamForPlayback(stream: Stream): StreamPlaybackInfo {
+    private fun getStreamForPlayback(stream: Stream, registerSidecars: Boolean = true): StreamPlaybackInfo {
         cancelStreamsLoad()
         val playbackInfo = StreamPlaybackInfo(
             url = stream.getStreamUrl(),
@@ -1964,7 +2082,7 @@ class StreamScreenViewModel @Inject constructor(
             audioDelayMs = stream.behaviorHints?.audioDelayMs,
             audioDelayLanguage = stream.behaviorHints?.audioDelayLanguage
         )
-        StreamSidecarSubtitles.set(playbackUrlFor(playbackInfo), stream.subtitles)
+        if (registerSidecars) StreamSidecarSubtitles.set(playbackUrlFor(playbackInfo), stream.subtitles)
 
         return playbackInfo
     }
@@ -1988,6 +2106,7 @@ class StreamScreenViewModel @Inject constructor(
 
     override fun onCleared() {
         super.onCleared()
+        cancelSelectedSourceFacts()
         if (isTorrentStreamStarted) {
             torrentService.stopStream()
             isTorrentStreamStarted = false
