@@ -205,3 +205,11 @@ adb pull "$report" "$RESULT"
 ```
 
 Keep every attempt. Check the runner reports one passing test, `passed` is true, the app and media hashes match, and the audio, video and surface counters are positive. Compare only equivalent runs. The clock excludes picker navigation, optional file inspection, service response time and the physical screen. The two benchmarks use different clips and player configurations. Adding their times would give a misleading estimate of the viewer's wait.
+
+### Check repeated starts over two hours
+
+Repeat the controller command above with a new output path and add `-e owned_playback_soak 1` before the runner name. Keep the host awake. This mode uses its own image accounting, so exclude it from the startup timing comparison. Check `passed`, `grantRevoked` and `soak.passed` in the result.
+
+The [startup build](https://github.com/dintalframe/Syclop/commit/ba2bf3248007233666b062e99e18d4c298d64bea) passed the two-hour Android TV emulator run. It completed 120 seeks and 23 player recreations, closed all 177,345 acquired images and stopped serving media after grant revocation. The test recorded 116.1 minutes of healthy playback against a 114-minute minimum.
+
+The [resource checks](../app/src/androidTest/java/com/nuvio/tv/ui/screens/player/OwnedPlaybackSoakChecks.kt) compare the first and last five settled samples after warmup. Median proportional memory grew by 5,665 KiB, native heap by 527 KiB and open file descriptors by one. The median thread count was unchanged. All four measurements stayed within the predefined limits on this emulator.
