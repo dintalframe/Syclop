@@ -32,6 +32,16 @@ Premiumize and TorBox cache checks are bounded and account-scoped. Observations 
 
 The selected-source resolver has a 30-second total deadline and 12-second per-service deadline. It reports processing, not cached, expired authorization, rate limiting, timeout, wrong selection, network failure and unavailability separately. A wrong selected episode is terminal rather than a request to refresh the entire source search. Cancelling the last waiter cancels its shared operation; another active waiter keeps ownership. Account-scoped rate-limit cooldowns apply to repeated selections. Approved fallback remains limited to neutral hashes; a provider-bound URL is never rebound to another service.
 
+### Starting playback
+
+A response containing only streams that cannot use native availability checks goes straight to presentation. Syclop clears stale native availability claims and keeps provider-reported details separate. If even one stream needs a lookup, the batch follows the existing account-scoped check.
+
+For a new or cached link, the resolver reads all service credentials from one profile snapshot off the main thread. It verifies those values against the current settings and checks the account again before issuing the playback grant. Selection still requires the right file and episode. Queued preference writes recheck the exact link's permission before replacing a saved source.
+
+The source picker can hand off the winner while optional container details load in the background. Changing the selection, account or profile invalidates pending details. A failed inspection leaves playback alone. The picker updates the selected row and defers sorting until the viewer returns. An explicit manual choice also lets a completed search finish without waiting for the autoplay timer.
+
+A clean first ExoPlayer start skips the 120 ms rebuild delay. A replacement player keeps the delay, including when a previous player has already released its surface. A new controller also respects any time still outstanding after a recent decoder release.
+
 Available inspected video/audio fields override conflicting release-name claims in ranking and filters. Unsupported or unobserved details remain unknown, including an exact surround layout without a matching channel mask. TrueHD alone does not prove Atmos, and DTS-HD alone does not prove DTS-HD MA. Size divided by runtime is a container-average bitrate estimate, not a measured video bitrate. Provider estimates remain labelled separately from selected-file facts. Inspecting every result's tracks is not enabled.
 
 ## Immediate local progress and cross-device changes
