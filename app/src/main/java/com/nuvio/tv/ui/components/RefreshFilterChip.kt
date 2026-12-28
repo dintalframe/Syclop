@@ -106,7 +106,7 @@ fun RefreshFilterChip(
     ) {
         Icon(
             imageVector = Icons.Rounded.Refresh,
-            contentDescription = stringResource(R.string.cd_refresh),
+            contentDescription = stringResource(R.string.source_refresh_all),
             modifier = Modifier
                 .size(20.dp)
                 .graphicsLayer { rotationZ = rotationAnimatable.value },

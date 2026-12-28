@@ -46,6 +46,7 @@ import com.nuvio.tv.data.mediaserver.serverPlaybackMessageRes
 import com.nuvio.tv.domain.model.AddonStreams
 import com.nuvio.tv.domain.model.Meta
 import com.nuvio.tv.domain.model.Stream
+import com.nuvio.tv.domain.model.SourceConfigurationChangedException
 import com.nuvio.tv.domain.model.Video
 import com.nuvio.tv.domain.model.WatchProgress
 import com.nuvio.tv.domain.model.StreamDebridCacheState
@@ -56,6 +57,7 @@ import com.nuvio.tv.domain.repository.StreamRepository
 import com.nuvio.tv.domain.repository.WatchProgressRepository
 import com.nuvio.tv.ui.components.SourceChipItem
 import com.nuvio.tv.ui.components.SourceChipStatus
+import com.nuvio.tv.ui.components.sourceChipsForGroups
 import com.nuvio.tv.ui.screens.player.StreamSidecarSubtitles
 import com.nuvio.tv.ui.util.localizedGenreLabel
 import dagger.hilt.android.lifecycle.HiltViewModel
@@ -471,10 +473,12 @@ class StreamScreenViewModel @Inject constructor(
                 }
             }
             StreamScreenEvent.OnRefresh -> {
+                onEvent(StreamScreenEvent.OnAutoPlayConsumed)
                 dismissSourceResolutionFailure()
                 updateUiStateIfChanged {
                     it.copy(
                         isLoading = true,
+                        retrySessionUnavailable = false,
                         error = null,
                         selectedAddonFilter = null,
                         filteredStreams = emptyList()
@@ -483,8 +487,13 @@ class StreamScreenViewModel @Inject constructor(
                 loadStreams(forceRefresh = true)
             }
             StreamScreenEvent.OnRetry -> {
-                dismissSourceResolutionFailure()
-                loadStreams(forceRefresh = true)
+                val state = _uiState.value
+                val diagnostics = com.nuvio.tv.domain.model.SourceSearchDiagnostics.combine(state.addonStreams.mapNotNull { it.searchDiagnostics })
+                if (!state.isRetryingFailedProviders && !state.retrySessionUnavailable && state.searchSettled && diagnostics.complete && diagnostics.retryableProviderCount() > 0) {
+                    onEvent(StreamScreenEvent.OnAutoPlayConsumed)
+                    updateUiStateIfChanged { it.copy(isRetryingFailedProviders = true) }
+                    loadStreams(retryFailedProviders = true)
+                }
             }
             StreamScreenEvent.OnBackPress -> { /* Handle in screen */ }
             StreamScreenEvent.OnResume -> {
@@ -519,7 +528,7 @@ class StreamScreenViewModel @Inject constructor(
         previousScope?.cancel()
         streamBadgePresentationJob?.cancel()
         streamBadgePresentationRequestId += 1
-        updateUiStateIfChanged { it.copy(isLoading = false) }
+        updateUiStateIfChanged { it.copy(isLoading = false, isRetryingFailedProviders = false) }
     }
 
     private fun shouldUseDirectAutoPlayFlow(
@@ -547,14 +556,15 @@ class StreamScreenViewModel @Inject constructor(
             if (streamLoadScope === owner) {
                 streamLoadScope = null
                 streamLoadJob = null
-                updateUiStateIfChanged { it.copy(isLoading = false) }
+                updateUiStateIfChanged { it.copy(isLoading = false, isRetryingFailedProviders = false) }
             }
             owner.cancel()
         }
     }
 
-    private fun loadStreams(forceRefresh: Boolean = false) {
+    private fun loadStreams(forceRefresh: Boolean = false, retryFailedProviders: Boolean = false) {
         streamRepository.setLocalPluginSearchPaused(false)
+        updateUiStateIfChanged { it.copy(searchSettled = false) }
         val previousScope = streamLoadScope
         streamLoadScope = null
         streamLoadJob = null
@@ -589,16 +599,19 @@ class StreamScreenViewModel @Inject constructor(
             if (!ownsLoad()) return
             Log.w(TAG, "Source discovery interrupted error=${error.javaClass.simpleName}")
             val accountChanged = !sourceContextIsCurrent()
-            val retainRows = !accountChanged &&
+            val invalidated = accountChanged || error is SourceConfigurationChangedException
+            val retainRows = !invalidated &&
                 (searchSettings == null || bitrateSettings == searchSettings)
             // Release ownership before cancelling children, so an immediate resume can reattach.
             streamLoadScope = null
             streamLoadJob = null
-            streamLoadCompleted = false
+            streamLoadCompleted = invalidated && _uiState.value.addonStreams.isNotEmpty()
             streamBadgePresentationJob?.cancel()
             streamBadgePresentationRequestId += 1
             directAutoPlayFlowEnabledForSession = false
             if (!retainRows) {
+                cancelSourceRecovery()
+                dismissSourceResolutionFailure()
                 streamFilterFullList = emptyList()
                 streamBadgeWork.reset()
                 bitrateJob?.cancel()
@@ -609,6 +622,9 @@ class StreamScreenViewModel @Inject constructor(
             updateUiStateIfChanged { state ->
                 state.copy(
                     isLoading = false,
+                    isRetryingFailedProviders = false,
+                    searchSettled = true,
+                    retrySessionUnavailable = false,
                     autoPlayDecided = true,
                     error = context.getString(R.string.stream_error_fetch_failed),
                     isDirectAutoPlayFlow = false,
@@ -619,8 +635,8 @@ class StreamScreenViewModel @Inject constructor(
                     allStreams = if (retainRows) state.allStreams else emptyList(),
                     filteredStreams = if (retainRows) state.filteredStreams else emptyList(),
                     availableAddons = if (retainRows) state.availableAddons else emptyList(),
-                    sourceChips = if (accountChanged) emptyList() else state.sourceChips,
-                    selectedAddonFilter = if (accountChanged) null else state.selectedAddonFilter,
+                    sourceChips = if (retainRows) state.sourceChips else emptyList(),
+                    selectedAddonFilter = if (retainRows) state.selectedAddonFilter else null,
                     autoPlayStream = if (retainRows) state.autoPlayStream else null,
                     autoPlayPlaybackInfo = if (retainRows) state.autoPlayPlaybackInfo else null
                 )
@@ -629,8 +645,12 @@ class StreamScreenViewModel @Inject constructor(
             externalPlaybackTracker.releaseAutoNextOverlay(forceRelease = true)
         }
 
+        var retryPayloadReceived = false
         streamLoadJob = launchOwnedStreamsLoad(newScope, ::failSearch, onComplete = {
             requireCurrentLoad()
+            if (retryFailedProviders) updateUiStateIfChanged {
+                it.copy(retrySessionUnavailable = !retryPayloadReceived)
+            }
             streamLoadCompleted = true
         }) search@{
             streamLoadCompleted = false
@@ -640,7 +660,7 @@ class StreamScreenViewModel @Inject constructor(
             bitrateSettings = searchSettings
             val playerSettings = playerSettingsDataStore.playerSettings.first()
             requireCurrentLoad()
-            if (manualSelection) {
+            if (manualSelection || retryFailedProviders) {
                 directAutoPlayModeInitializedForSession = true
                 directAutoPlayFlowEnabledForSession = false
                 autoPlayHandledForSession = true
@@ -746,7 +766,8 @@ class StreamScreenViewModel @Inject constructor(
 
             updateUiStateIfChanged {
                 it.copy(
-                    isLoading = forceRefresh || it.allStreams.isEmpty(),
+                    isLoading = !retryFailedProviders && (forceRefresh || it.allStreams.isEmpty()),
+                    isRetryingFailedProviders = retryFailedProviders,
                     error = null,
                     showDirectAutoPlayOverlay = if (directFlowActive) true else it.showDirectAutoPlayOverlay
                 )
@@ -788,7 +809,7 @@ class StreamScreenViewModel @Inject constructor(
                 }
 
                 val allStreams = rankBitrateStreams(mergedAddonStreams.flatMap { it.streams })
-                val availableAddons = mergedAddonStreams.map { it.addonName }
+                val availableAddons = mergedAddonStreams.filter { it.streams.isNotEmpty() }.map { it.addonName }
 
                 // Early binge group match: if we have a persisted binge group, try to
                 // match it immediately on every emission without waiting for all addons.
@@ -884,10 +905,7 @@ class StreamScreenViewModel @Inject constructor(
                         allStreams = allStreams,
                         filteredStreams = paginatedStreams,
                         availableAddons = availableAddons,
-                        sourceChips = mergeSourceChipStatuses(
-                            existing = _uiState.value.sourceChips,
-                            succeededNames = mergedAddonStreams.filter { it.searchDiagnostics?.complete != false }.map { it.addonName }
-                        ),
+                        sourceChips = sourceChipsForGroups(_uiState.value.sourceChips, mergedAddonStreams),
                         // Preserve an already-resolved stream: the post-collect
                         // "isAllLoaded=true" pass re-runs the selector with
                         // shouldAutoSelect=false once a target is resolved, and
@@ -906,7 +924,7 @@ class StreamScreenViewModel @Inject constructor(
                 scheduleBitrateMetadata()
             }
 
-            if (shouldAttemptEmbeddedMetaStreamLookup()) {
+            if (!retryFailedProviders && shouldAttemptEmbeddedMetaStreamLookup()) {
                 getEmbeddedStreamsFromMeta()?.let { embeddedAddonStreams ->
                     Log.d(
                         TAG,
@@ -933,7 +951,7 @@ class StreamScreenViewModel @Inject constructor(
             } else {
                 _uiState.value.addonStreams.mapTo(linkedSetOf()) { it.addonName }
             }
-            updateSourceChipsForFetchStart(
+            if (!retryFailedProviders) updateSourceChipsForFetchStart(
                 installedAddons = installedAddons,
                 directDebridSourceNames = directDebridSourceNames,
                 serverSourceNames = serverSourceNames,
@@ -1001,16 +1019,17 @@ class StreamScreenViewModel @Inject constructor(
 
             var collectionStoppedByWatchdog = false
             val streamLoadInner = launch {
-                streamRepository.getStreamsFromAllAddons(
-                    type = contentType,
-                    videoId = videoId,
-                    season = season,
-                    episode = episode,
-                    forceRefresh = forceRefresh
-                ).collect { result ->
+                val discovery = if (retryFailedProviders) streamRepository.retryFailedProviders(
+                    type = contentType, videoId = videoId, season = season, episode = episode
+                ) else streamRepository.getStreamsFromAllAddons(
+                    type = contentType, videoId = videoId, season = season, episode = episode, forceRefresh = forceRefresh
+                )
+                discovery.collect { result ->
                     requireCurrentLoad()
                     when (result) {
                         is NetworkResult.Success -> {
+                            if (retryFailedProviders && result.data.isEmpty()) return@collect
+                            if (retryFailedProviders) retryPayloadReceived = true
                             lastSuccessData = result.data
                             applySuccess(result.data, isAllLoaded = false)
                             launchDirectDebridPreparationIfNeeded(result.data)
@@ -1034,7 +1053,7 @@ class StreamScreenViewModel @Inject constructor(
                                             s.isTorrent() && s.debridCacheStatus?.state == com.nuvio.tv.domain.model.StreamDebridCacheState.CHECKING
                                         }
                                     }
-                                    if (!hasCheckingTorrents) {
+                                    if (!hasCheckingTorrents && result.data.any { it.streams.isNotEmpty() }) {
                                         autoPlayHandledForSession = true
                                         directAutoPlayFlowEnabledForSession = false
                                         updateUiStateIfChanged {
@@ -1080,6 +1099,8 @@ class StreamScreenViewModel @Inject constructor(
                             }
                         }
                         is NetworkResult.Error -> {
+                            val expiredRetry = retryFailedProviders && result.code == NetworkResult.SOURCE_SEARCH_SESSION_EXPIRED_CODE
+                            if (expiredRetry) retryPayloadReceived = false
                             lastSuccessData = lastSuccessData?.takeIf { groups ->
                                 groups.any { it.streams.isNotEmpty() || it.hiddenByPreferencesCount > 0 }
                             }
@@ -1089,7 +1110,8 @@ class StreamScreenViewModel @Inject constructor(
                             updateUiStateIfChanged {
                                 it.copy(
                                     isLoading = false,
-                                    error = result.message,
+                                    error = if (expiredRetry) null else result.message,
+                                    retrySessionUnavailable = expiredRetry,
                                     isDirectAutoPlayFlow = false,
                                     showDirectAutoPlayOverlay = false,
                                     directAutoPlayMessage = null
@@ -1099,7 +1121,8 @@ class StreamScreenViewModel @Inject constructor(
                         NetworkResult.Loading -> {
                             updateUiStateIfChanged {
                                 it.copy(
-                                    isLoading = forceRefresh || it.allStreams.isEmpty(),
+                                    isLoading = !retryFailedProviders && (forceRefresh || it.allStreams.isEmpty()),
+                                    isRetryingFailedProviders = retryFailedProviders,
                                     showDirectAutoPlayOverlay = if (directAutoPlayFlowEnabledForSession) {
                                         true
                                     } else {
@@ -1109,6 +1132,11 @@ class StreamScreenViewModel @Inject constructor(
                             }
                         }
                     }
+                }
+                requireCurrentLoad()
+                updateUiStateIfChanged {
+                    it.copy(searchSettled = true, isRetryingFailedProviders = false,
+                        retrySessionUnavailable = if (retryFailedProviders) !retryPayloadReceived else it.retrySessionUnavailable)
                 }
                 // All addons finished — run auto-select if not yet triggered
                 if (!autoSelectTriggered) {
@@ -1148,7 +1176,7 @@ class StreamScreenViewModel @Inject constructor(
             //   is found use it immediately; otherwise keep waiting until all
             //   addons finish or the hard timeout (60s) forces a fallback.
             val timeoutMs = playerSettings.streamAutoPlayTimeoutSeconds * 1_000L
-            if (PlayerSettings.isBoundedTimeout(playerSettings.streamAutoPlayTimeoutSeconds)) {
+            if (!retryFailedProviders && PlayerSettings.isBoundedTimeout(playerSettings.streamAutoPlayTimeoutSeconds)) {
                 delay(timeoutMs)
             }
             timeoutElapsed = true
@@ -1167,7 +1195,7 @@ class StreamScreenViewModel @Inject constructor(
             // user sees the stream picker.
             // For unlimited: keep the overlay — we continue checking as more
             // addons respond until the hard timeout below.
-            if (directFlowActive && !resolvedAutoPlayTarget && lastSuccessData != null && !isUnlimitedTimeout) {
+            if (directFlowActive && !resolvedAutoPlayTarget && lastSuccessData?.any { it.streams.isNotEmpty() } == true && !isUnlimitedTimeout) {
                 // If torrents are still pending cache check, the next emission
                 // will carry the result — don't tear down yet.
                 val hasCheckingTorrents = lastSuccessData?.any { group ->
@@ -1335,37 +1363,10 @@ class StreamScreenViewModel @Inject constructor(
         }
     }
 
-    private fun mergeSourceChipStatuses(
-        existing: List<SourceChipItem>,
-        succeededNames: List<String>
-    ): List<SourceChipItem> {
-        if (succeededNames.isEmpty()) return existing
-        if (existing.isEmpty()) {
-            return succeededNames.distinct().map { name ->
-                SourceChipItem(name = name, status = SourceChipStatus.SUCCESS)
-            }
-        }
-
-        val successSet = succeededNames.toSet()
-        val updated = existing.map { chip ->
-            if (chip.name in successSet) chip.copy(status = SourceChipStatus.SUCCESS) else chip
-        }.toMutableList()
-
-        val knownNames = updated.map { it.name }.toSet()
-        succeededNames.forEach { name ->
-            if (name !in knownNames) {
-                updated += SourceChipItem(name = name, status = SourceChipStatus.SUCCESS)
-            }
-        }
-        return updated
-    }
-
     private fun markRemainingSourceChipsAsError() {
-        var markedAnyError = false
         updateUiStateIfChanged { state ->
             val hasPending = state.sourceChips.any { it.status == SourceChipStatus.LOADING }
             if (!hasPending) return@updateUiStateIfChanged state
-            markedAnyError = true
             state.copy(
                 sourceChips = state.sourceChips.map { chip ->
                     if (chip.status == SourceChipStatus.LOADING) {
@@ -1375,20 +1376,6 @@ class StreamScreenViewModel @Inject constructor(
                     }
                 }
             )
-        }
-        if (markedAnyError) {
-            scheduleErrorChipRemoval()
-        }
-    }
-
-    private fun scheduleErrorChipRemoval() {
-        sourceChipErrorDismissJob?.cancel()
-        sourceChipErrorDismissJob = viewModelScope.launch {
-            delay(1600L)
-            updateUiStateIfChanged { state ->
-                val remaining = state.sourceChips.filterNot { it.status == SourceChipStatus.ERROR }
-                if (remaining.size == state.sourceChips.size) state else state.copy(sourceChips = remaining)
-            }
         }
     }
 

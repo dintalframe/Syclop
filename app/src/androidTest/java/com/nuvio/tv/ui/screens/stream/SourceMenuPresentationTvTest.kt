@@ -269,7 +269,7 @@ class SourceMenuPresentationTvTest {
                     onReload = { reloads++ }, onAddonFilterSelected = {}, onStreamSelected = {})
             }
         }
-        val retry = instrumentation.targetContext.getString(R.string.stream_retry)
+        val retry = instrumentation.targetContext.getString(R.string.source_refresh_all)
         compose.onNodeWithText(retry).assertIsFocused()
         focus(instrumentation.targetContext.getString(R.string.sources_close))
         instrumentation.sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_DOWN)
@@ -288,7 +288,7 @@ class SourceMenuPresentationTvTest {
                     onAddonFilterSelected = {}, onEpisodeSelected = {}, onStreamSelected = {})
             }
         }
-        val retry = instrumentation.targetContext.getString(R.string.stream_retry)
+        val retry = instrumentation.targetContext.getString(R.string.source_refresh_all)
         compose.onNodeWithText(retry).assertIsDisplayed().assertIsFocused()
         focus(instrumentation.targetContext.getString(R.string.episodes_panel_back))
         instrumentation.sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_DOWN)

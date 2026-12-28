@@ -62,22 +62,22 @@ class ProgressiveSourcesTvTest {
         compose.onNodeWithText(instrumentation.targetContext.getString(R.string.stream_review_filters)).assertDoesNotExist()
     }
 
-    @Test fun completedEmptySearchFocusesRetryAndRemoteSelectStartsAFreshSearch() {
+    @Test fun completedEmptySearchFocusesRefreshAllAndRemoteSelectStartsAFreshSearch() {
         var retries = 0
         show(streams = { emptyList() }, onRetry = { retries++ })
-        val retry = instrumentation.targetContext.getString(R.string.stream_retry)
+        val retry = instrumentation.targetContext.getString(R.string.source_refresh_all)
         compose.onNodeWithText(retry).assertIsDisplayed().assertIsFocused()
         instrumentation.sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_CENTER)
         compose.runOnIdle { assertEquals(1, retries) }
     }
 
-    @Test fun terminalErrorFocusesRetryWithoutAFirstResult() {
+    @Test fun terminalErrorFocusesRefreshAllWithoutAFirstResult() {
         show(streams = { emptyList() }, error = "Synthetic terminal failure")
-        compose.onNodeWithText(instrumentation.targetContext.getString(R.string.stream_retry))
+        compose.onNodeWithText(instrumentation.targetContext.getString(R.string.source_refresh_all))
             .assertIsDisplayed().assertIsFocused()
     }
 
-    @Test fun interruptedSearchKeepsAvailableRowsPlayableAndOffersRetry() {
+    @Test fun interruptedSearchKeepsAvailableRowsPlayableAndOffersRefreshAll() {
         val source = source("Playable result", 'b')
         val chosen = mutableListOf<Stream>()
         var retries = 0
@@ -89,7 +89,7 @@ class ProgressiveSourcesTvTest {
         instrumentation.sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_CENTER)
         compose.runOnIdle { assertEquals(listOf(source), chosen) }
 
-        val retry = compose.onNodeWithText(instrumentation.targetContext.getString(R.string.stream_retry))
+        val retry = compose.onNodeWithText(instrumentation.targetContext.getString(R.string.source_refresh_all))
         instrumentation.sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_UP)
         retry.assertIsDisplayed().assertIsFocused()
         instrumentation.sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_CENTER)
@@ -100,13 +100,13 @@ class ProgressiveSourcesTvTest {
         show(streams = { emptyList() }, error = "Synthetic search failure", hiddenByPreferencesCount = { 3 })
 
         compose.onNodeWithText("Synthetic search failure").assertIsDisplayed()
-        compose.onNodeWithText(instrumentation.targetContext.getString(R.string.stream_retry)).assertIsDisplayed()
+        compose.onNodeWithText(instrumentation.targetContext.getString(R.string.source_refresh_all)).assertIsDisplayed()
         compose.onNodeWithText(instrumentation.targetContext.getString(R.string.stream_review_filters)).assertDoesNotExist()
     }
 
-    @Test fun terminalErrorWithIncompleteDiagnosticsOffersRemoteRetry() {
+    @Test fun terminalErrorWithIncompleteDiagnosticsOffersRemoteRefreshAll() {
         val diagnostic = SourceSearchDiagnostics(providers = 2, completed = 1, complete = false)
-        val retryLabel = instrumentation.targetContext.getString(R.string.stream_retry)
+        val retryLabel = instrumentation.targetContext.getString(R.string.source_refresh_all)
         var retries = 0
         show(streams = { emptyList() }, error = "Synthetic interrupted search",
             diagnostics = listOf(diagnostic), onRetry = { retries++ })
@@ -312,11 +312,11 @@ class ProgressiveSourcesTvTest {
         compose.onNodeWithText("First party source").assertIsFocused()
     }
 
-    @Test fun remoteRetryFocusesTheFirstRecoveredSource() {
+    @Test fun remoteRefreshFocusesTheFirstRecoveredSource() {
         val streams = mutableStateOf(emptyList<Stream>())
         val diagnostic = SourceSearchDiagnostics(providers = 1, failed = 1, complete = true,
             counts = mapOf(SourceSearchReason.TIMEOUT to 1))
-        val retryLabel = instrumentation.targetContext.getString(R.string.stream_retry)
+        val retryLabel = instrumentation.targetContext.getString(R.string.source_refresh_all)
         var retries = 0
         show(streams = { streams.value }, diagnostics = listOf(diagnostic), onRetry = { retries++ })
         compose.onNodeWithText(retryLabel)
@@ -329,7 +329,7 @@ class ProgressiveSourcesTvTest {
             streams.value = listOf(source("Recovered source", 'd'))
         }
 
-        compose.onNodeWithText(retryLabel).assertDoesNotExist()
+        compose.onNodeWithText(retryLabel).assertIsDisplayed()
         compose.onNodeWithText("Recovered source").assertIsFocused()
     }
 
@@ -381,7 +381,7 @@ class ProgressiveSourcesTvTest {
                 SourceSearchReason.RATE_LIMITED to 1, SourceSearchReason.TIMEOUT to 1))
         val detailsLabel = instrumentation.targetContext.getString(R.string.source_search_details)
         val hideDetailsLabel = instrumentation.targetContext.getString(R.string.source_hide_search_details)
-        val retryLabel = instrumentation.targetContext.getString(R.string.stream_retry)
+        val retryLabel = instrumentation.targetContext.getString(R.string.source_refresh_all)
         val noSourcesLabel = instrumentation.targetContext.getString(R.string.stream_no_streams)
         val findingLabel = instrumentation.targetContext.getString(R.string.stream_finding_source)
         val summary = "2/4 providers completed · 1 timed out · 1 rate limited · 12 season packs hidden"
@@ -452,7 +452,7 @@ class ProgressiveSourcesTvTest {
                         searchDiagnostics = diagnostics, streams = streams(), availableAddons = listOf("Synthetic sources"),
                         sourceChips = sourceChips(),
                         selectedAddonFilter = selectedAddonFilter(), showFileSizeBadges = false, showAddonLogo = false,
-                        badgePlacement = StreamBadgePlacement.BOTTOM, onAddonFilterSelected = onAddonFilterSelected, onRefresh = {},
+                        badgePlacement = StreamBadgePlacement.BOTTOM, onAddonFilterSelected = onAddonFilterSelected, onRefresh = onRetry,
                         sharedStream = sharedStream(), partySource = null, onSharedStreamSelected = {}, onStreamSelected = onSelected,
                         focusedStreamIndex = focusedStreamIndex(), selectedStreamKey = selectedStreamKey(),
                         shouldRestoreFocusedStream = restoring,

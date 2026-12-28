@@ -100,6 +100,7 @@ import com.nuvio.tv.ui.components.rememberSourceRowKeys
 import com.nuvio.tv.ui.components.rememberSourceRowRequester
 import com.nuvio.tv.ui.components.SourceChipItem
 import com.nuvio.tv.ui.components.SourceChipStatus
+import com.nuvio.tv.ui.components.SourceSearchRecoveryActions
 import com.nuvio.tv.ui.components.StreamBadgeChips
 import com.nuvio.tv.ui.screens.player.LoadingOverlay
 import com.nuvio.tv.ui.screens.player.AddonFilterChips
@@ -416,6 +417,10 @@ fun StreamScreen(
                         onReviewFilters()
                     },
                     searchDiagnostics = searchDiagnostics,
+                    retryDiagnostics = uiState.addonStreams.mapNotNull { it.searchDiagnostics },
+                    isRetryingFailedProviders = uiState.isRetryingFailedProviders,
+                    searchSettled = uiState.searchSettled,
+                    retrySessionUnavailable = uiState.retrySessionUnavailable,
                     hiddenByPreferencesCount = hiddenCount,
                     streams = uiState.filteredStreams,
                     availableAddons = uiState.availableAddons,
@@ -727,6 +732,10 @@ internal fun RightStreamSection(
     onExpandStreams: () -> Unit = {},
     hazeState: HazeState?,
     hiddenByPreferencesCount: Int = 0,
+    retryDiagnostics: List<com.nuvio.tv.domain.model.SourceSearchDiagnostics> = searchDiagnostics,
+    isRetryingFailedProviders: Boolean = false,
+    searchSettled: Boolean = true,
+    retrySessionUnavailable: Boolean = false,
     sourceResolutionFailure: DirectDebridFailure? = null,
     failedSourceIdentity: String? = null,
     attemptedSourceIdentities: Set<String> = emptySet(),
@@ -741,6 +750,10 @@ internal fun RightStreamSection(
     var enter by remember { mutableStateOf(false) }
     var firstStreamFocusRequestId by remember { mutableStateOf(0) }
     var requestedRecoveryStreamKey by remember { mutableStateOf<String?>(null) }
+    var browsedStreamKey by remember { mutableStateOf<String?>(null) }
+    val retryRestoreKeys = rememberSourceRowKeys(streams)
+    var retryActionPending by remember { mutableStateOf(false) }
+    var searchActionsHaveFocus by remember { mutableStateOf(false) }
     var userMovedFromFirstResult by remember { mutableStateOf(shouldRestoreFocusedStream) }
     var firstResultFocusAssigned by remember { mutableStateOf(shouldRestoreFocusedStream) }
     val scope = rememberCoroutineScope()
@@ -781,8 +794,11 @@ internal fun RightStreamSection(
     }
     val refreshFocusRequester = remember { FocusRequester() }
     val searchDetailsFocusRequester = remember { FocusRequester() }
-    val partialRetryFocusRequester = remember { FocusRequester() }
-    val showPartialRetry = error != null && hasVisibleSource && !isLoading && sourceResolutionFailure == null
+    val retryDiagnosticSummary = remember(retryDiagnostics) {
+        com.nuvio.tv.domain.model.SourceSearchDiagnostics.combine(retryDiagnostics)
+    }
+    val showPartialRetry = hasVisibleSource && !isLoading && sourceResolutionFailure == null &&
+        (error != null || retryDiagnosticSummary.hasSearchFailure || isRetryingFailedProviders || retrySessionUnavailable)
     val reviewFiltersFocusRequester = remember { FocusRequester() }
     val allFocusRequester = remember { FocusRequester() }
     val addonFocusRequesters = remember { mutableMapOf<String, FocusRequester>() }
@@ -850,7 +866,7 @@ internal fun RightStreamSection(
         focusJob = scope.coroutineLaunch {
             withFrameNanos { }
             runCatching {
-                if (showPartialRetry) partialRetryFocusRequester.requestFocus()
+                if (showPartialRetry) reviewFiltersFocusRequester.requestFocus()
                 else if (orderedAddonNames.isEmpty()) searchDetailsFocusRequester.requestFocus()
                 else chipFocusRequesters[index].requestFocus()
             }
@@ -877,9 +893,9 @@ internal fun RightStreamSection(
     }
     fun retrySearch() {
         focusJob?.cancel()
-        requestedRecoveryStreamKey = null
-        userMovedFromFirstResult = false
-        firstResultFocusAssigned = false
+        userMovedFromFirstResult = true
+        firstResultFocusAssigned = true
+        retryActionPending = true
         onRetry()
     }
 
@@ -1019,15 +1035,7 @@ internal fun RightStreamSection(
                         Text(stringResource(if (showSearchDetails) R.string.source_hide_search_details else R.string.source_search_details),
                             style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold))
                     }
-                    if (showPartialRetry) {
-                        Text(stringResource(R.string.source_search_interrupted), modifier = Modifier.weight(1f),
-                            style = MaterialTheme.typography.labelLarge, color = NuvioTheme.colors.TextSecondary,
-                            maxLines = 2, overflow = TextOverflow.Ellipsis)
-                        androidx.tv.material3.Button(onClick = ::retrySearch,
-                            modifier = Modifier.focusRequester(partialRetryFocusRequester)) {
-                            Text(stringResource(R.string.stream_retry))
-                        }
-                    }
+
                 }
                 if (showSearchDetails) {
                     Text(text = stringResource(R.string.syclop_debrid_playback_path),
@@ -1043,6 +1051,39 @@ internal fun RightStreamSection(
                     }
                 }
 
+                if ((!isLoading || isRetryingFailedProviders) &&
+                    (!isWaitingForSources || isRetryingFailedProviders || retryActionPending) && sourceResolutionFailure == null &&
+                    (showPartialRetry || showTerminalRecovery || isRetryingFailedProviders || retryActionPending)) {
+                    SourceSearchRecoveryActions(
+                        diagnostics = retryDiagnosticSummary,
+                        isRetrying = isRetryingFailedProviders,
+                        searchSettled = searchSettled,
+                        hasSources = hasVisibleSource,
+                        retrySessionUnavailable = retrySessionUnavailable,
+                        interrupted = error != null,
+                        primaryFocusRequester = reviewFiltersFocusRequester,
+                        onRetryFailedProviders = ::retrySearch,
+                        onRefreshAll = ::reloadRecoverySources,
+                        onOpenSettings = onOpenSettings,
+                        hiddenByPreferencesCount = if (showFilterRecovery) hiddenByPreferencesCount else 0,
+                        onReviewFilters = onReviewFilters,
+                        onRetryActionFinished = { restoreFocus ->
+                            retryActionPending = searchActionsHaveFocus && !restoreFocus
+                            val key = browsedStreamKey?.takeIf { it in retryRestoreKeys } ?: retryRestoreKeys.firstOrNull()
+                            if (restoreFocus && key != null) {
+                                requestedRecoveryStreamKey = key
+                                userMovedFromFirstResult = true
+                                firstResultFocusAssigned = true
+                                firstStreamFocusRequestId += 1
+                            }
+                        },
+                        modifier = Modifier.padding(bottom = NuvioTheme.spacing.sm).onFocusChanged {
+                            searchActionsHaveFocus = it.hasFocus
+                            if (!it.hasFocus && !isRetryingFailedProviders) retryActionPending = false
+                        }
+                    )
+                }
+
                 // Streams / loading / error / empty
                 Box(
                     modifier = Modifier
@@ -1051,23 +1092,15 @@ internal fun RightStreamSection(
                     contentAlignment = Alignment.Center
                 ) {
                     when {
+                        !hasVisibleSource && isRetryingFailedProviders -> Unit
                         !hasVisibleSource && (isLoading || isWaitingForSources) -> {
                             LoadingState()
                         }
                         sourceListError != null -> {
-                            ErrorState(
-                                message = sourceListError,
-                                focusRequester = reviewFiltersFocusRequester,
-                                onRetry = ::retrySearch
-                            )
+                            ErrorState(message = sourceListError)
                         }
                         sharedStream == null && streams.isEmpty() -> {
-                            EmptyState(
-                                hiddenByPreferencesCount = hiddenByPreferencesCount,
-                                onReviewFilters = onReviewFilters.takeIf { sourceResolutionFailure == null },
-                                reviewFiltersFocusRequester = reviewFiltersFocusRequester,
-                                onRetry = if (sourceResolutionFailure == null) ::retrySearch else null
-                            )
+                            EmptyState(hiddenByPreferencesCount = hiddenByPreferencesCount)
                         }
                         else -> {
                             StreamsList(
@@ -1097,7 +1130,8 @@ internal fun RightStreamSection(
                                 onUserNavigatedFromFirstResult = {
                                     userMovedFromFirstResult = true
                                 },
-                                onExpandStreams = onExpandStreams
+                                onExpandStreams = onExpandStreams,
+                                onStreamFocused = { browsedStreamKey = it }
                             )
                         }
                     }
@@ -1128,11 +1162,7 @@ private fun LoadingState() {
 
 @OptIn(ExperimentalTvMaterial3Api::class)
 @Composable
-private fun ErrorState(
-    message: String,
-    onRetry: () -> Unit,
-    focusRequester: FocusRequester
-) {
+private fun ErrorState(message: String) {
     Column(
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.Center,
@@ -1148,43 +1178,11 @@ private fun ErrorState(
             color = NuvioTheme.extendedColors.textSecondary,
             textAlign = TextAlign.Center
         )
-
-        Spacer(modifier = Modifier.height(NuvioTheme.spacing.xl))
-
-        var isFocused by remember { mutableStateOf(false) }
-        Card(
-            onClick = onRetry,
-            modifier = Modifier.focusRequester(focusRequester).onFocusChanged { isFocused = it.isFocused },
-            colors = CardDefaults.colors(
-                containerColor = NuvioTheme.colors.BackgroundCard,
-                focusedContainerColor = NuvioTheme.colors.Secondary
-            ),
-            border = CardDefaults.border(
-                focusedBorder = Border(
-                    border = NuvioTheme.focusRing.border(NuvioTheme.spacing.xxs),
-                    shape = RoundedCornerShape(NuvioTheme.radii.sm)
-                )
-            ),
-            shape = CardDefaults.shape(shape = RoundedCornerShape(NuvioTheme.radii.sm)),
-            scale = CardDefaults.scale(focusedScale = 1.02f)
-        ) {
-            Text(
-                text = stringResource(R.string.stream_retry),
-                style = MaterialTheme.typography.labelLarge,
-                color = if (isFocused) NuvioTheme.colors.OnSecondary else NuvioTheme.colors.TextPrimary,
-                modifier = Modifier.padding(horizontal = 20.dp, vertical = 10.dp)
-            )
-        }
     }
 }
 
 @Composable
-private fun EmptyState(
-    hiddenByPreferencesCount: Int = 0,
-    onReviewFilters: (() -> Unit)? = null,
-    reviewFiltersFocusRequester: FocusRequester,
-    onRetry: (() -> Unit)?
-) {
+private fun EmptyState(hiddenByPreferencesCount: Int = 0) {
     Column(
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.Center,
@@ -1208,23 +1206,6 @@ private fun EmptyState(
             color = NuvioTheme.extendedColors.textSecondary,
             textAlign = TextAlign.Center
         )
-        if (hiddenByPreferencesCount > 0 && onReviewFilters != null) {
-            Spacer(modifier = Modifier.height(NuvioTheme.spacing.lg))
-            androidx.tv.material3.Button(
-                onClick = onReviewFilters,
-                modifier = Modifier.focusRequester(reviewFiltersFocusRequester)
-            ) {
-                Text(stringResource(R.string.stream_review_filters))
-            }
-        } else if (onRetry != null) {
-            Spacer(modifier = Modifier.height(NuvioTheme.spacing.lg))
-            androidx.tv.material3.Button(
-                onClick = onRetry,
-                modifier = Modifier.focusRequester(reviewFiltersFocusRequester)
-            ) {
-                Text(stringResource(R.string.stream_retry))
-            }
-        }
     }
 }
 
@@ -1255,7 +1236,8 @@ private fun StreamsList(
     orderedAddonNames: List<String> = emptyList(),
     onRequestChipFocus: (Int) -> Unit = {},
     onUserNavigatedFromFirstResult: () -> Unit = {},
-    onExpandStreams: () -> Unit = {}
+    onExpandStreams: () -> Unit = {},
+    onStreamFocused: (String) -> Unit = {}
 ) {
     val isRtl = androidx.compose.ui.platform.LocalLayoutDirection.current == androidx.compose.ui.unit.LayoutDirection.Rtl
     val lastKeyRepeatDispatchRef = remember { java.util.concurrent.atomic.AtomicLong(0L) }
@@ -1432,6 +1414,7 @@ private fun StreamsList(
                     onFocusChanged = { focused ->
                         if (focused) {
                             focusedStreamKey = streamKeys.getOrNull(index)
+                            streamKeys.getOrNull(index)?.let(onStreamFocused)
                         }
                         if (index == 0) {
                             firstCardHasFocus = focused

@@ -1,5 +1,7 @@
 package com.nuvio.tv.ui.screens.player
 
+import com.nuvio.tv.data.local.DebridSettingsDataStore
+
 import com.nuvio.tv.core.debrid.DirectDebridFailure
 import com.nuvio.tv.core.debrid.DirectDebridFailureReason
 import com.nuvio.tv.core.debrid.DirectDebridPlayableResult
@@ -243,6 +245,13 @@ class PlayerSourceRecoveryTest {
     private fun TestScope.fixture(): Fixture {
         staticFiles.forEach { mockkStatic("com.nuvio.tv.ui.screens.player.${it}Kt") }
         val controller = mockk<PlayerRuntimeController>(relaxed = true)
+        val sourceOwner = mockk<DebridSettingsDataStore> {
+            every { activeProfileId } returns MutableStateFlow(1)
+            every { activeProfileSelectionRevision } returns 1L
+            every { activeCredentialRevision } returns 1L
+        }
+        every { controller.debridSettingsDataStore } returns sourceOwner
+        every { controller.profileId } returns 1
         val source = Stream("Selected source", null, null, null, null, "a".repeat(40), null,
             null, null, "Synthetic sources", null)
         val ui = MutableStateFlow(PlayerUiState(currentVideoId = "fixture:1:1", currentSeason = 1,

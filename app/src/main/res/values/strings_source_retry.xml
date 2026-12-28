@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="source_retry_failed_providers">Retry failed providers</string>
+    <string name="source_retrying_failed_providers">Retrying failed providers…</string>
+    <string name="source_refresh_all">Refresh all</string>
+    <string name="source_retry_keeps_results">You can still choose a source.</string>
+    <string name="source_provider_account_required">A provider needs account setup.</string>
+    <string name="source_provider_cooldown">A provider is limiting requests. Try again later.</string>
+    <string name="source_provider_unidentified">Refresh all to start a new search.</string>
+    <string name="source_provider_retry_wait">Try again later</string>
+    <string name="source_no_failed_providers">No failed providers</string>
+    <string name="source_retry_session_unavailable">This search expired. Refresh all to search again.</string>
+    <string name="source_retry_session_expired">Retry session expired</string>
+    <string name="source_retry_wait_for_search">Waiting for other providers. You can still choose a source.</string>
+    <string name="source_retry_finding_source">Looking for a source.</string>
+    <string name="source_retry_wait_without_sources">Waiting for the remaining providers.</string>
+    <string name="source_retry_waiting_providers">Waiting for providers</string>
+    <string name="source_providers_unavailable">Some providers could not be searched.</string>
+</resources>

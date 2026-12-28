@@ -117,7 +117,7 @@ class PlayerSourceRecoveryTvTest {
         instrumentation.sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_CENTER)
         compose.runOnIdle { assertEquals(listOf(first), selections) }
         instrumentation.sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_UP)
-        compose.onNodeWithText(label(R.string.stream_retry)).assertIsDisplayed().assertIsFocused()
+        compose.onNodeWithText(label(R.string.source_refresh_all)).assertIsDisplayed().assertIsFocused()
         instrumentation.sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_CENTER)
         compose.runOnIdle { assertEquals(1, retries) }
     }

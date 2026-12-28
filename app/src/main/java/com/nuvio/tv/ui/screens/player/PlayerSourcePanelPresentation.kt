@@ -51,6 +51,11 @@ internal class PlayerSourcePanelPresentation(
             sourceFilteredStreams = sourcePage,
             sourceAvailableAddons = (state.sourceAvailableAddons + sourceNames).distinct().filter { it in sourceNames },
             sourceChips = if (sourceOwned) state.sourceChips else emptyList(),
+            sourceSearchDiagnostics = if (sourceOwned) state.sourceSearchDiagnostics else emptyList(),
+            sourceHiddenByPreferencesCount = if (sourceOwned) state.sourceHiddenByPreferencesCount else 0,
+            sourceIsRetryingFailedProviders = sourceOwned && state.sourceIsRetryingFailedProviders,
+            sourceSearchSettled = sourceOwned && state.sourceSearchSettled,
+            sourceRetrySessionUnavailable = sourceOwned && state.sourceRetrySessionUnavailable,
             episodeAllStreams = episodes,
             episodeFilteredStreams = episodes.filterForAddon(state.episodeSelectedAddonFilter),
             episodeAvailableAddons = (state.episodeAvailableAddons + episodeNames).distinct().filter { it in episodeNames }
@@ -122,7 +127,9 @@ internal class PlayerSourcePanelPresentation(
     fun withoutCurrentSources(state: PlayerUiState): PlayerUiState {
         currentSources.clear()
         return state.copy(sourceAllStreams = emptyList(), sourceFilteredStreams = emptyList(),
-            sourceAvailableAddons = emptyList(), sourceChips = emptyList())
+            sourceAvailableAddons = emptyList(), sourceChips = emptyList(),
+            sourceSearchDiagnostics = emptyList(), sourceHiddenByPreferencesCount = 0,
+            sourceIsRetryingFailedProviders = false, sourceRetrySessionUnavailable = false, sourceSearchSettled = false)
     }
 
     private fun List<Stream>.filterForAddon(addon: String?): List<Stream> =
@@ -133,7 +140,11 @@ internal class PlayerSourcePanelPresentation(
             sourceAllStreams = emptyList(), sourceFilteredStreams = emptyList(),
             sourceAvailableAddons = emptyList(), sourceChips = emptyList(),
             episodeAllStreams = emptyList(), episodeFilteredStreams = emptyList(),
-            episodeAvailableAddons = emptyList(), episodeSourceChips = emptyList()
+            episodeAvailableAddons = emptyList(), episodeSourceChips = emptyList(),
+            sourceSearchDiagnostics = emptyList(), sourceHiddenByPreferencesCount = 0,
+            sourceIsRetryingFailedProviders = false, sourceRetrySessionUnavailable = false, sourceSearchSettled = false,
+            episodeSearchDiagnostics = emptyList(), episodeHiddenByPreferencesCount = 0,
+            episodeIsRetryingFailedProviders = false, episodeRetrySessionUnavailable = false, episodeSearchSettled = false
         )
     }
 }

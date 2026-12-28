@@ -18,7 +18,16 @@ import com.nuvio.tv.core.profile.ProfileManager
 import com.nuvio.tv.core.tmdb.TmdbService
 import com.nuvio.tv.data.local.DebridSettingsDataStore
 import com.nuvio.tv.data.local.StreamBadgeSettingsDataStore
+import com.nuvio.tv.data.mediaserver.ServerStreams
+import com.nuvio.tv.data.mediaserver.ServerRepository
+import com.nuvio.tv.data.mediaserver.MemoryServerPersistence
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
 import com.nuvio.tv.data.remote.api.AddonApi
+import com.nuvio.tv.data.remote.dto.BehaviorHintsDto
+import com.nuvio.tv.data.remote.dto.MetaDto
+import com.nuvio.tv.data.remote.dto.MetaResponseDto
+import com.nuvio.tv.data.remote.dto.VideoDto
 import com.nuvio.tv.data.remote.dto.StreamDto
 import com.nuvio.tv.data.remote.dto.StreamResponseDto
 import com.nuvio.tv.domain.model.Addon
@@ -36,6 +45,12 @@ import com.nuvio.tv.domain.model.PluginRepository
 import com.nuvio.tv.domain.model.RepositoryType
 import com.nuvio.tv.domain.model.ScraperInfo
 import com.nuvio.tv.domain.model.Stream
+import com.nuvio.tv.domain.model.SourceProviderOutcome
+import com.nuvio.tv.domain.model.SourceProviderStatus
+import com.nuvio.tv.domain.model.SourceSearchReason
+import com.nuvio.tv.domain.model.SourceConfigurationChangedException
+import java.io.IOException
+import okhttp3.ResponseBody.Companion.toResponseBody
 import com.nuvio.tv.domain.model.StreamDebridCacheState
 import com.nuvio.tv.domain.model.StreamDebridCacheStatus
 import com.nuvio.tv.domain.repository.AddonRepository
@@ -84,13 +99,15 @@ class StreamRepositoryPluginIsolationTest {
         every { h.addonRepository.getInstalledAddons() } returns flowOf(listOf(compatibleAddon(), expressAddon))
         val regularSearches = AtomicInteger()
         coEvery { h.api.getStreams(any()) } coAnswers {
-            if (regularSearches.incrementAndGet() == 1) throw IllegalStateException("Synthetic regular addon unavailable")
+            if (regularSearches.incrementAndGet() == 1) throw IOException("Synthetic regular addon unavailable")
             Response.success(StreamResponseDto(streams = listOf(
                 StreamDto(name = "Recovered regular source", url = "https://stream.example/recovered.m3u8"))))
         }
 
         val failed = h.repository.getStreamsFromAllAddons("movie", "tt1341338").toList().last()
-        assertEquals(NetworkResult.Error("Fast Addon: Synthetic regular addon unavailable"), failed)
+        val failureGroups = (failed as NetworkResult.Success).data
+        assertEquals(1, failureGroups.sumOf { it.searchDiagnostics?.retryableProviderCount() ?: 0 })
+        assertTrue(failureGroups.all { it.streams.isEmpty() })
         assertNull(h.repository.getCachedStreamsFromAllAddons("movie", "tt1341338"))
         assertEquals(1, regularSearches.get())
         assertEquals(1, expressSearches.get())
@@ -471,7 +488,7 @@ class StreamRepositoryPluginIsolationTest {
             h.repository.getStreamsFromAllAddons("movie", "tt1341338").collect { result ->
                 if (result is NetworkResult.Success) {
                     seen += result.data
-                    if (result.data.any { it.addonName == "Empty Express" }) emptyProgress.complete(result.data)
+                    if (result.data.any { it.addonName == "Empty Express" && it.searchDiagnostics?.completed == 1 }) emptyProgress.complete(result.data)
                     if (result.data.flatMap { it.streams }.any { it.debridCacheStatus?.state == StreamDebridCacheState.CACHED }) {
                         cached.complete(result.data)
                     }
@@ -577,7 +594,7 @@ class StreamRepositoryPluginIsolationTest {
             annotationRelease.complete(Unit)
             try { withTimeout(2_000) { observed.await() }; fail("Expected whole observed search cancellation") }
             catch (error: CancellationException) {
-                assertTrue(error.message.orEmpty().contains("connected service changed"))
+                assertTrue(error is SourceConfigurationChangedException)
             }
             assertTrue(providerRelease.isActive)
         } finally {
@@ -802,6 +819,8 @@ class StreamRepositoryPluginIsolationTest {
         val groups = success.data
         assertEquals(listOf("Fast Addon"), groups.map { it.addonName })
         assertEquals(listOf(ADDON_LOGO), groups.map { it.addonLogo })
+        assertEquals("568b32bf03991cf0ec6e8f5046d66f907a456c8e667d7e98f2ab535f6fda14bd", groups.single().sourceId)
+        assertEquals(groups.single().sourceId, groups.single().searchDiagnostics!!.providerOutcomes.single().providerId)
         assertTrue(groups.single().streams.all { it.addonName == "Fast Addon" })
         assertTrue(groups.single().streams.all { it.addonLogo == ADDON_LOGO })
         coVerify(exactly = 0) { harness.addonRepository.fetchAddon(any()) }
@@ -854,9 +873,375 @@ class StreamRepositoryPluginIsolationTest {
         assertTrue(groups.single { it.addonName == "Fast Addon" }.streams.all { it.pluginSourceName == null })
     }
 
+    @Test fun `selective retry preserves same-name successes and authoritative empty addons`() = runBlocking {
+        val h = newHarness(emptyList())
+        val addons = listOf("one", "two", "empty", "failed").map { key ->
+            compatibleAddon().copy(id = key, name = "Shared", displayName = "Shared", baseUrl = "https://$key.example")
+        }
+        every { h.addonRepository.getInstalledAddons() } returns flowOf(addons)
+        val counts = java.util.concurrent.ConcurrentHashMap<String, AtomicInteger>()
+        coEvery { h.api.getStreams(any()) } coAnswers {
+            val host = firstArg<String>().substringAfter("https://").substringBefore('/')
+            val count = counts.getOrPut(host) { AtomicInteger() }.incrementAndGet()
+            when {
+                host == "failed.example" && count == 1 -> Response.error(503, "temporary".toResponseBody())
+                host == "empty.example" -> Response.success(StreamResponseDto(streams = emptyList()))
+                else -> Response.success(StreamResponseDto(streams = listOf(StreamDto(name = host, url = "https://video.example/$host"))))
+            }
+        }
+        val first = h.completedStreams()
+        assertEquals(4, first.size)
+        assertEquals(4, first.map { it.sourceId }.toSet().size)
+        assertEquals(1, first.sumOf { it.searchDiagnostics?.retryableProviderCount() ?: 0 })
+        val retained = first.flatMap { it.streams }.associateBy { it.stableKey() }
+        val retried = (h.repository.retryFailedProviders("movie", "tt1341338").toList().last() as NetworkResult.Success).data
+        assertEquals(4, retried.size)
+        assertEquals(3, retried.flatMap { it.streams }.size)
+        retained.forEach { (key, stream) -> assertEquals(stream, retried.flatMap { it.streams }.single { it.stableKey() == key }) }
+        assertEquals(mapOf("one.example" to 1, "two.example" to 1, "empty.example" to 1, "failed.example" to 2),
+            counts.mapValues { it.value.get() })
+        assertEquals(0, retried.sumOf { it.searchDiagnostics?.retryableProviderCount() ?: 0 })
+        h.repository.retryFailedProviders("movie", "tt1341338").toList()
+        assertEquals(5, counts.values.sumOf { it.get() })
+        h.completedStreams(forceRefresh = true)
+        assertEquals(9, counts.values.sumOf { it.get() })
+        coVerify(exactly = 0) { h.api.getInlineStreamMeta(any()) }
+    }
+
+    @Test fun `all failed search retains explicit retry but normal reopen requests providers again`() = runBlocking {
+        val h = newHarness(emptyList())
+        val attempts = AtomicInteger()
+        coEvery { h.api.getStreams(any()) } coAnswers {
+            if (attempts.incrementAndGet() < 3) Response.error(503, "temporary".toResponseBody())
+            else Response.success(StreamResponseDto(streams = listOf(StreamDto(name = "Recovered", url = "https://video.example/recovered"))))
+        }
+        val first = h.completedStreams()
+        assertEquals(SourceProviderStatus.TEMPORARY_FAILURE, first.single().searchDiagnostics!!.providerOutcomes.single().status)
+        assertNull(h.repository.getCachedStreamsFromAllAddons("movie", "tt1341338"))
+        val repeated = (h.repository.retryFailedProviders("movie", "tt1341338").toList().last() as NetworkResult.Success).data
+        assertEquals(2, attempts.get())
+        assertEquals(1, repeated.single().searchDiagnostics!!.retryableProviderCount())
+        assertNull(h.repository.getCachedStreamsFromAllAddons("movie", "tt1341338"))
+        assertEquals("Recovered", h.completedStreams().single().streams.single().name)
+        assertEquals(3, attempts.get())
+    }
+
+    @Test fun `concurrent retry joins one provider operation and account failures are not retried`() = runBlocking {
+        val h = newHarness(emptyList())
+        val account = compatibleAddon().copy(id = "account", displayName = "Account", baseUrl = "https://account.example")
+        every { h.addonRepository.getInstalledAddons() } returns flowOf(listOf(compatibleAddon(), account))
+        val attempts = AtomicInteger()
+        val entered = CompletableDeferred<Unit>()
+        val release = CompletableDeferred<Unit>()
+        coEvery { h.api.getStreams(any()) } coAnswers {
+            if (firstArg<String>().contains("account.example")) Response.error(401, "account".toResponseBody())
+            else if (attempts.incrementAndGet() == 1) Response.error(503, "temporary".toResponseBody())
+            else {
+                entered.complete(Unit); release.await()
+                Response.success(StreamResponseDto(streams = listOf(StreamDto(name = "Recovered", url = "https://video.example/recovered"))))
+            }
+        }
+        h.completedStreams()
+        val a = async { h.repository.retryFailedProviders("movie", "tt1341338").toList() }
+        withTimeout(2_000) { entered.await() }
+        val b = async { h.repository.retryFailedProviders("movie", "tt1341338").toList() }
+        release.complete(Unit)
+        assertEquals((a.await().last() as NetworkResult.Success).data, (b.await().last() as NetworkResult.Success).data)
+        assertEquals(2, attempts.get())
+        coVerify(exactly = 1) { h.api.getStreams(match { it.contains("account.example") }) }
+    }
+
+    @Test fun `missing and changed-scope selective retries never fall back to full discovery`() = runBlocking {
+        val h = newHarness(emptyList())
+        val missing = h.repository.retryFailedProviders("movie", "tt1341338").toList().last() as NetworkResult.Error
+        assertEquals(NetworkResult.SOURCE_SEARCH_SESSION_EXPIRED_CODE, missing.code)
+        coVerify(exactly = 0) { h.api.getStreams(any()) }
+        coEvery { h.api.getStreams(any()) } returns Response.error(503, "temporary".toResponseBody())
+        h.completedStreams()
+        h.credentialRevision.incrementAndGet()
+        try { h.repository.retryFailedProviders("movie", "tt1341338").toList(); fail("Expected changed-source invalidation") }
+        catch (_: SourceConfigurationChangedException) { }
+        coVerify(exactly = 1) { h.api.getStreams(any()) }
+    }
+
+    @Test fun `addon replacement while retry is running rejects its late recovery`() = runBlocking {
+        val h = newHarness(emptyList())
+        val installed = MutableStateFlow(listOf(compatibleAddon()))
+        every { h.addonRepository.getInstalledAddons() } returns installed
+        val attempts = AtomicInteger()
+        val entered = CompletableDeferred<Unit>()
+        val release = CompletableDeferred<Unit>()
+        coEvery { h.api.getStreams(any()) } coAnswers {
+            if (attempts.incrementAndGet() == 1) Response.error(503, "temporary".toResponseBody())
+            else {
+                entered.complete(Unit); release.await()
+                Response.success(StreamResponseDto(streams = listOf(StreamDto(name = "Stale", url = "https://video.example/stale"))))
+            }
+        }
+        h.completedStreams()
+        val seen = mutableListOf<NetworkResult<List<AddonStreams>>>()
+        val retry = async {
+            try { h.repository.retryFailedProviders("movie", "tt1341338").toList(seen); null }
+            catch (error: CancellationException) { error }
+        }
+        withTimeout(2_000) { entered.await() }
+        installed.value = listOf(compatibleAddon().copy(baseUrl = "https://replacement.example"))
+        release.complete(Unit)
+        assertTrue(withTimeout(2_000) { retry.await() } is SourceConfigurationChangedException)
+        assertTrue(seen.filterIsInstance<NetworkResult.Success<List<AddonStreams>>>().flatMap { it.data }
+            .flatMap { it.streams }.none { it.name == "Stale" })
+        assertEquals(2, attempts.get())
+    }
+
+    @Test fun `completed empty addon cannot mark search complete while another addon remains pending`() = runBlocking {
+        val h = newHarness(emptyList())
+        val slow = compatibleAddon().copy(id = "slow", displayName = "Slow", baseUrl = "https://slow.example")
+        every { h.addonRepository.getInstalledAddons() } returns flowOf(listOf(compatibleAddon(), slow))
+        val release = CompletableDeferred<Unit>()
+        coEvery { h.api.getStreams(any()) } coAnswers {
+            if (firstArg<String>().contains("slow.example")) {
+                release.await()
+                Response.success(StreamResponseDto(streams = listOf(StreamDto(name = "Late", url = "https://video.example/late"))))
+            } else Response.success(StreamResponseDto(streams = emptyList()))
+        }
+        try {
+            val first = withTimeout(2_000) { h.repository.getStreamsFromAllAddons("movie", "tt1341338")
+                .first { it is NetworkResult.Success } } as NetworkResult.Success
+            assertEquals(2, first.data.size)
+            assertEquals(SourceProviderStatus.EMPTY, first.data.single { it.addonName == "Fast Addon" }.searchDiagnostics!!.providerOutcomes.single().status)
+            assertEquals(false, first.data.single { it.addonName == "Slow" }.searchDiagnostics?.complete)
+            assertEquals(SourceProviderStatus.RUNNING, first.data.single { it.addonName == "Slow" }.searchDiagnostics!!.providerOutcomes.single().status)
+        } finally { release.complete(Unit) }
+    }
+
+    @Test fun `failed inline fallback retries meta without repeating successful empty stream request`() = runBlocking {
+        val h = newHarness(emptyList())
+        val addon = compatibleAddon().copy(resources = compatibleAddon().resources + AddonResource("meta", listOf("movie"), listOf("tt")))
+        every { h.addonRepository.getInstalledAddons() } returns flowOf(listOf(addon))
+        coEvery { h.api.getStreams(any()) } returns Response.success(StreamResponseDto(streams = emptyList()))
+        val metaRequests = AtomicInteger()
+        coEvery { h.api.getInlineStreamMeta(any()) } coAnswers {
+            if (metaRequests.incrementAndGet() == 1) Response.error(503, "temporary".toResponseBody())
+            else Response.success(MetaResponseDto(MetaDto("tt1341338", "movie", "Fixture", videos = listOf(
+                VideoDto("tt1341338", streams = listOf(StreamDto(name = "Inline", url = "https://video.example/inline")))))))
+        }
+        val first = h.completedStreams()
+        assertEquals(1, first.single().searchDiagnostics!!.retryableProviderCount())
+        assertSettledOrdinaryOutcome(first, SourceProviderStatus.TEMPORARY_FAILURE)
+        assertEquals("b25457c5e04567315cbaaf209bfe229c8947981a75b1e32baac90c9d1b840ed7",
+            first.single().searchDiagnostics!!.providerOutcomes.single().providerId)
+        val recovered = (h.repository.retryFailedProviders("movie", "tt1341338").toList().last() as NetworkResult.Success).data
+        assertEquals("Inline", recovered.single().streams.single().name)
+        assertEquals("Fast Addon", recovered.single().streams.single().addonName)
+        assertEquals(ADDON_LOGO, recovered.single().streams.single().addonLogo)
+        assertSettledOrdinaryOutcome(recovered, SourceProviderStatus.SUCCEEDED)
+        coVerify(exactly = 1) { h.api.getStreams(any()) }
+        coVerify(exactly = 2) { h.api.getInlineStreamMeta(any()) }
+        assertSettledOrdinaryOutcome(h.completedStreams(forceRefresh = true), SourceProviderStatus.SUCCEEDED)
+        coVerify(exactly = 2) { h.api.getStreams(any()) }
+        coVerify(exactly = 3) { h.api.getInlineStreamMeta(any()) }
+    }
+
+    @Test fun `failed stream retry can settle empty inline outcome without retaining old failed identity`() = runBlocking {
+        val h = newHarness(emptyList())
+        val addon = compatibleAddon().copy(resources = compatibleAddon().resources + AddonResource("meta", listOf("movie"), listOf("tt")))
+        every { h.addonRepository.getInstalledAddons() } returns flowOf(listOf(addon))
+        val requests = AtomicInteger()
+        coEvery { h.api.getStreams(any()) } coAnswers {
+            if (requests.incrementAndGet() == 1) Response.error(503, "temporary".toResponseBody())
+            else Response.success(StreamResponseDto(streams = emptyList()))
+        }
+        coEvery { h.api.getInlineStreamMeta(any()) } returns Response.success(MetaResponseDto())
+        assertSettledOrdinaryOutcome(h.completedStreams(), SourceProviderStatus.TEMPORARY_FAILURE)
+        val recovered = (h.repository.retryFailedProviders("movie", "tt1341338").toList().last() as NetworkResult.Success).data
+        assertSettledOrdinaryOutcome(recovered, SourceProviderStatus.EMPTY)
+        assertEquals(0, recovered.single().searchDiagnostics!!.retryableProviderCount())
+        assertTrue(recovered.single().streams.isEmpty())
+        assertSettledOrdinaryOutcome(h.completedStreams(), SourceProviderStatus.EMPTY)
+        coVerify(exactly = 2) { h.api.getStreams(any()) }
+        coVerify(exactly = 1) { h.api.getInlineStreamMeta(any()) }
+        assertSettledOrdinaryOutcome(h.completedStreams(forceRefresh = true), SourceProviderStatus.EMPTY)
+        coVerify(exactly = 3) { h.api.getStreams(any()) }
+        coVerify(exactly = 2) { h.api.getInlineStreamMeta(any()) }
+    }
+
+    @Test fun `first ordinary snapshot preserves distinct files sharing one URL and display text`() = runBlocking {
+        val h = newHarness(emptyList())
+        val rows = listOf(
+            StreamDto(name = "File", url = "https://video.example/shared", fileIdx = 1, behaviorHints = BehaviorHintsDto(filename = "first.mkv")),
+            StreamDto(name = "File", url = "https://video.example/shared", fileIdx = 2, behaviorHints = BehaviorHintsDto(filename = "second.mkv")),
+            StreamDto(name = "File", url = "https://video.example/shared", fileIdx = 1, behaviorHints = BehaviorHintsDto(filename = "alternate.mkv")))
+        coEvery { h.api.getStreams(any()) } returns Response.success(StreamResponseDto(streams = rows))
+        val first = h.completedStreams().single().streams
+        assertEquals(listOf(1, 2, 1), first.map { it.fileIdx })
+        assertEquals(listOf("first.mkv", "second.mkv", "alternate.mkv"), first.map { it.behaviorHints?.filename })
+        val repeated = (h.repository.retryFailedProviders("movie", "tt1341338").toList().last() as NetworkResult.Success).data.single().streams
+        assertEquals(first, repeated)
+        coVerify(exactly = 1) { h.api.getStreams(any()) }
+    }
+
+    @Test fun `cold empty server configuration is loaded before first search scope and reused`() = runBlocking {
+        val servers = ServerRepository(MemoryServerPersistence(), emptyList(), CoroutineScope(Dispatchers.Unconfined))
+        assertEquals(0, servers.uiState.value.revision)
+        val source = ServerStreams(servers, mockk())
+        val h = newHarness(emptyList(), serverOverride = source)
+        val first = h.completedStreams()
+        assertEquals(1, servers.uiState.value.revision)
+        assertEquals(first, h.completedStreams())
+        assertEquals(first, h.repository.getCachedStreamsFromAllAddons("movie", "tt1341338"))
+        coVerify(exactly = 1) { h.api.getStreams(any()) }
+    }
+
+    @Test fun `Express selective recovery reuses completed session and keeps successful empty and file identities`() = runBlocking {
+        val express = mockk<ExpressAddonAdapter>()
+        every { express.isExpress(any()) } returns true
+        every { express.cachedConfigurationIdentity(any()) } returns "fixed"
+        val retained = syntheticStream("Retained", 'a').copy(fileIdx = 1)
+        val recovered = syntheticStream("Recovered", 'b')
+        val otherFile = retained.copy(fileIdx = 2)
+        val otherProof = retained.copy(nativeKitsuProofCacheKey = "verified-other-episode")
+        val outcomes = listOf(SourceProviderOutcome("healthy", SourceProviderStatus.SUCCEEDED),
+            SourceProviderOutcome("empty", SourceProviderStatus.EMPTY),
+            SourceProviderOutcome("failed", SourceProviderStatus.TEMPORARY_FAILURE,
+                counts = mapOf(SourceSearchReason.TIMEOUT to 1)))
+        every { express.searchProgressively(any(), any()) } returns flowOf(ExpressSearchUpdate(listOf(retained),
+            ExpressSearchReport(3, 2, 1, 0, 0, 1, false, reasons = mapOf(SourceSearchReason.TIMEOUT to 1),
+                complete = true, providerOutcomes = outcomes)))
+        val release = CompletableDeferred<Unit>()
+        every { express.retryProgressively(any(), any(), any()) } answers {
+            assertEquals(setOf("failed"), thirdArg<Set<String>>())
+            flow {
+                emit(ExpressSearchUpdate(emptyList(), ExpressSearchReport(1, 0, 0, 0, 0, 0, false,
+                    complete = false, providerOutcomes = listOf(SourceProviderOutcome("failed", SourceProviderStatus.RUNNING)))))
+                release.await()
+                emit(ExpressSearchUpdate(listOf(retained, recovered, recovered, otherFile, otherProof),
+                    ExpressSearchReport(1, 1, 0, 0, 0, 5, false, complete = true,
+                        providerOutcomes = listOf(SourceProviderOutcome("failed", SourceProviderStatus.SUCCEEDED)))))
+            }
+        }
+        val h = newHarness(emptyList(), express)
+        val first = h.completedStreams()
+        val original = first.single().streams.single()
+        try {
+            // Leaving this collector must leave the selected provider work owned by the session.
+            val running = h.repository.retryFailedProviders("movie", "tt1341338").first { result ->
+                result is NetworkResult.Success && result.data.single().searchDiagnostics!!.providerOutcomes.any {
+                    it.providerId == "failed" && it.status == SourceProviderStatus.RUNNING
+                }
+            } as NetworkResult.Success
+            assertEquals(listOf(original), running.data.single().streams)
+            assertEquals(outcomes.take(2), running.data.single().searchDiagnostics!!.providerOutcomes.take(2))
+            assertTrue(release.isActive)
+            val resumed = async(start = kotlinx.coroutines.CoroutineStart.UNDISPATCHED) {
+                h.repository.retryFailedProviders("movie", "tt1341338").toList()
+            }
+            release.complete(Unit)
+            val updates = withTimeout(2_000) { resumed.await() }
+            assertTrue(updates.none { it == NetworkResult.Loading })
+            val final = (updates.last() as NetworkResult.Success).data
+            val streams = final.single().streams
+            assertEquals(listOf("Retained", "Recovered", "Retained", "Retained"), streams.map { it.name })
+            assertEquals(listOf(1, null, 2, 1), streams.map { it.fileIdx })
+            assertEquals(original, streams.first())
+            assertEquals(original.stableKey(), streams.first().stableKey())
+            assertEquals(1, streams.count { it.nativeKitsuProofCacheKey == "verified-other-episode" })
+            val diagnostics = final.single().searchDiagnostics!!
+            assertTrue(diagnostics.complete)
+            assertEquals(3, diagnostics.providers)
+            assertEquals(3, diagnostics.completed)
+            assertEquals(0, diagnostics.failed)
+            assertEquals(4, diagnostics.sourceCount)
+            assertEquals(outcomes.take(2), diagnostics.providerOutcomes.take(2))
+            assertEquals(SourceProviderStatus.SUCCEEDED, diagnostics.providerOutcomes.single { it.providerId == "failed" }.status)
+            assertTrue(diagnostics.providerOutcomes.none { it.status == SourceProviderStatus.RUNNING })
+            assertEquals(0, diagnostics.retryableProviderCount())
+            assertEquals(0, diagnostics.counts[SourceSearchReason.TIMEOUT] ?: 0)
+            assertEquals(final, h.completedStreams())
+            assertEquals(final, h.repository.getCachedStreamsFromAllAddons("movie", "tt1341338"))
+            assertEquals(final, (h.repository.retryFailedProviders("movie", "tt1341338").toList().last() as NetworkResult.Success).data)
+            io.mockk.verify(exactly = 1) { express.searchProgressively(any(), any()) }
+            io.mockk.verify(exactly = 1) { express.retryProgressively(any(), any(), setOf("failed")) }
+            coVerify(exactly = 0) { h.api.getStreams(any()) }
+            coVerify(exactly = 0) { h.api.getInlineStreamMeta(any()) }
+        } finally { release.complete(Unit) }
+    }
+
+    @Test fun `Express retry rejects late recovery with typed invalidation after account or profile switch`() = runBlocking {
+        for (switchProfile in listOf(false, true)) {
+            val express = mockk<ExpressAddonAdapter>()
+            every { express.isExpress(any()) } returns true
+            every { express.cachedConfigurationIdentity(any()) } returns "fixed"
+            every { express.searchProgressively(any(), any()) } returns flowOf(ExpressSearchUpdate(listOf(syntheticStream("Retained", 'a')),
+                ExpressSearchReport(2, 1, 1, 0, 0, 1, false, complete = true, providerOutcomes = listOf(
+                    SourceProviderOutcome("healthy", SourceProviderStatus.SUCCEEDED),
+                    SourceProviderOutcome("failed", SourceProviderStatus.TEMPORARY_FAILURE)))))
+            val entered = CompletableDeferred<Unit>()
+            val release = CompletableDeferred<Unit>()
+            every { express.retryProgressively(any(), any(), any()) } answers {
+                assertEquals(setOf("failed"), thirdArg<Set<String>>())
+                flow {
+                    entered.complete(Unit)
+                    release.await()
+                    emit(ExpressSearchUpdate(listOf(syntheticStream("Obsolete recovery", 'b')),
+                        ExpressSearchReport(1, 1, 0, 0, 0, 1, false, complete = true,
+                            providerOutcomes = listOf(SourceProviderOutcome("failed", SourceProviderStatus.SUCCEEDED)))))
+                }
+            }
+            val h = newHarness(emptyList(), express)
+            h.completedStreams()
+            val seen = mutableListOf<NetworkResult<List<AddonStreams>>>()
+            val retry = async {
+                try { h.repository.retryFailedProviders("movie", "tt1341338").toList(seen); null }
+                catch (error: CancellationException) { error }
+            }
+            try {
+                withTimeout(2_000) { entered.await() }
+                if (switchProfile) h.profile.value = 2 else h.credentialRevision.incrementAndGet()
+                release.complete(Unit)
+                assertTrue(withTimeout(2_000) { retry.await() } is SourceConfigurationChangedException)
+                assertTrue(seen.filterIsInstance<NetworkResult.Success<List<AddonStreams>>>().flatMap { it.data }
+                    .flatMap { it.streams }.none { it.name == "Obsolete recovery" })
+                assertNull(h.repository.getCachedStreamsFromAllAddons("movie", "tt1341338"))
+                h.repository.retryFailedProviders("movie", "tt1341338").toList()
+                io.mockk.verify(exactly = 1) { express.searchProgressively(any(), any()) }
+                io.mockk.verify(exactly = 1) { express.retryProgressively(any(), any(), setOf("failed")) }
+            } finally { release.complete(Unit); retry.cancel() }
+        }
+    }
+
+    @Test fun `recovered ordinary batch deduplicates repeated rows while preserving file choices and order`() = runBlocking {
+        val h = newHarness(emptyList())
+        val first = StreamDto(name = "A", url = "https://video.example/shared", fileIdx = 1,
+            behaviorHints = BehaviorHintsDto(filename = "first.mkv"))
+        val second = first.copy(fileIdx = 2, behaviorHints = BehaviorHintsDto(filename = "second.mkv"))
+        val requests = AtomicInteger()
+        coEvery { h.api.getStreams(any()) } coAnswers {
+            if (requests.incrementAndGet() == 1) Response.error(503, "temporary".toResponseBody())
+            else Response.success(StreamResponseDto(streams = listOf(first, first, second)))
+        }
+        h.completedStreams()
+        val final = (h.repository.retryFailedProviders("movie", "tt1341338").toList().last() as NetworkResult.Success).data
+        assertEquals(listOf("A", "A"), final.single().streams.map { it.name })
+        assertEquals(listOf(1, 2), final.single().streams.map { it.fileIdx })
+        assertEquals(listOf("first.mkv", "second.mkv"), final.single().streams.map { it.behaviorHints?.filename })
+        assertEquals(2, final.single().searchDiagnostics!!.sourceCount)
+        assertSettledOrdinaryOutcome(final, SourceProviderStatus.SUCCEEDED)
+        assertEquals(final, h.completedStreams())
+        coVerify(exactly = 2) { h.api.getStreams(any()) }
+    }
+
+    private fun assertSettledOrdinaryOutcome(groups: List<AddonStreams>, status: SourceProviderStatus) {
+        val diagnostics = groups.single().searchDiagnostics!!
+        assertTrue(diagnostics.complete)
+        assertEquals(1, diagnostics.providers)
+        assertEquals(1, diagnostics.providerOutcomes.size)
+        assertEquals(status, diagnostics.providerOutcomes.single().status)
+        assertTrue(diagnostics.providerOutcomes.none { it.status == SourceProviderStatus.RUNNING })
+    }
+
     private fun newHarness(enabledScrapers: List<ScraperInfo>, express: ExpressAddonAdapter? = null,
         nativeAvailability: Boolean = false, realPresentation: Boolean = false,
-        context: Context = mockk(relaxed = true)): Harness {
+        context: Context = mockk(relaxed = true), serverOverride: ServerStreams? = null): Harness {
         val addon = compatibleAddon()
         val api = mockk<AddonApi>()
         coEvery { api.getStreams(any()) } returns Response.success(
@@ -926,7 +1311,7 @@ class StreamRepositoryPluginIsolationTest {
                 tmdbService = tmdbService,
                 debridStreamPresentation = presentation,
                 localDebridAvailabilityService = availability,
-                serverStreams = mockk {
+                serverStreams = serverOverride ?: mockk {
                     every { isNativeRequest(any()) } returns false
                     every { revision } returns 0
                     every { sources(any(), any(), any(), any(), any()) } returns emptyList()
@@ -940,7 +1325,8 @@ class StreamRepositoryPluginIsolationTest {
             availability = availability,
             presentation = presentation, backend = backend, now = now, credentialRevision = credentialRevision,
             debridSettingsDataStore = debridSettingsDataStore,
-            settings = settings
+            settings = settings,
+            profile = profile
         )
     }
 
@@ -1029,6 +1415,7 @@ class StreamRepositoryPluginIsolationTest {
         val now: AtomicLong,
         val credentialRevision: AtomicLong,
         val debridSettingsDataStore: DebridSettingsDataStore,
-        val settings: MutableStateFlow<DebridSettings>
+        val settings: MutableStateFlow<DebridSettings>,
+        val profile: MutableStateFlow<Int>
     )
 }

@@ -24,11 +24,13 @@ import com.nuvio.tv.data.local.StreamAutoPlaySource
 import com.nuvio.tv.data.local.toTrackPreference
 import com.nuvio.tv.domain.model.AddonStreams
 import com.nuvio.tv.domain.model.Stream
+import com.nuvio.tv.domain.model.SourceConfigurationChangedException
 import com.nuvio.tv.domain.model.StreamDebridCacheState
 import com.nuvio.tv.domain.model.Video
 import com.nuvio.tv.domain.model.enabledAddons
 import com.nuvio.tv.ui.components.SourceChipItem
 import com.nuvio.tv.ui.components.SourceChipStatus
+import com.nuvio.tv.ui.components.sourceChipsForGroups
 import com.nuvio.tv.ui.screens.stream.AutomaticStreamAttempt
 import com.nuvio.tv.ui.screens.stream.resolveAutomaticStreamFallback
 import kotlinx.coroutines.CancellationException
@@ -162,6 +164,31 @@ private fun Stream.isReadyForDebridPreparation(): Boolean =
     getStreamUrl().isNullOrBlank() &&
         (isDirectDebrid() || (needsLocalDebridResolve() && debridCacheStatus?.state == StreamDebridCacheState.CACHED))
 
+/** Revisit raw cached discovery after filter settings return; this never requests Refresh all. */
+internal fun PlayerRuntimeController.reviewSourceFilters() {
+    sourceFilterReviewPending = true
+    cancelNextEpisodeSourceSelection()
+    cancelStreamResolution()
+    sourceStreamsScope?.cancel()
+    sourceStreamsScope = null
+    sourceStreamsJob = null
+    episodeStreamsScope?.cancel()
+    episodeStreamsScope = null
+    episodeStreamsJob = null
+    _uiState.update { it.copy(isLoadingSourceStreams = false, isLoadingEpisodeStreams = false,
+        sourceIsRetryingFailedProviders = false, episodeIsRetryingFailedProviders = false) }
+}
+
+internal fun PlayerRuntimeController.resumeSourceFilterReview() {
+    if (!sourceFilterReviewPending) return
+    sourceFilterReviewPending = false
+    val state = _uiState.value
+    when {
+        state.showSourcesPanel -> loadSourceStreams(forceRefresh = false, reapplyFilters = true)
+        state.showEpisodesPanel && state.showEpisodeStreams -> reloadEpisodeStreams(reapplyFilters = true)
+    }
+}
+
 internal fun PlayerRuntimeController.showSourcesPanel() {
     cancelNextEpisodeSourceSelection()
     _uiState.update {
@@ -218,23 +245,25 @@ internal fun PlayerRuntimeController.currentSourceStreamsRequest(): SourceStream
 // A provider can stop during setup, after progress, or after publishing some rows. Only
 // settle the menu that owns this request. Closing it cancels the whole discovery scope.
 private fun CoroutineScope.launchPanelDiscovery(
-    onFinished: (interrupted: Boolean) -> Unit,
+    onFinished: (interrupted: Boolean, invalidated: Boolean) -> Unit,
     discover: suspend CoroutineScope.() -> Unit
 ): Job = launch {
     var interrupted = true
+    var invalidated = false
     try {
         discover()
         interrupted = false
     } catch (cancelled: CancellationException) {
+        invalidated = cancelled is SourceConfigurationChangedException
         throw cancelled
     } catch (failure: Exception) {
         Log.w("PlayerViewModel", "Source discovery stopped (${failure.javaClass.simpleName})")
     } finally {
-        if (this@launchPanelDiscovery.isActive) onFinished(interrupted)
+        if (this@launchPanelDiscovery.isActive) onFinished(interrupted, invalidated)
     }
 }
 
-internal fun PlayerRuntimeController.loadSourceStreams(forceRefresh: Boolean) {
+internal fun PlayerRuntimeController.loadSourceStreams(forceRefresh: Boolean, retryFailedProviders: Boolean = false, reapplyFilters: Boolean = false) {
     streamRepository.setLocalPluginSearchPaused(false)
     val request = currentSourceStreamsRequest() ?: return
     val nativeVideoId = currentVideoId
@@ -245,14 +274,18 @@ internal fun PlayerRuntimeController.loadSourceStreams(forceRefresh: Boolean) {
 
     val requestKey = buildSourceRequestKey(type = type, videoId = vid, season = seasonArg, episode = episodeArg)
     val state = _uiState.value
+    val diagnostics = com.nuvio.tv.domain.model.SourceSearchDiagnostics.combine(state.sourceSearchDiagnostics)
+    if (retryFailedProviders && (state.sourceIsRetryingFailedProviders || state.sourceRetrySessionUnavailable ||
+        !state.sourceSearchSettled || !diagnostics.complete || diagnostics.retryableProviderCount() == 0)) return
+    val origin = currentServiceOrigin()
     val hasCachedPayload = state.sourceAllStreams.isNotEmpty() || state.sourceStreamsError != null
 
     // Fully completed cache hit — nothing to do
-    if (!forceRefresh && requestKey == sourceStreamsCacheRequestKey && state.sourceAllStreams.isNotEmpty() && sourceStreamsFetchCompleted) {
+    if (!retryFailedProviders && !reapplyFilters && !forceRefresh && requestKey == sourceStreamsCacheRequestKey && state.sourceAllStreams.isNotEmpty() && sourceStreamsFetchCompleted) {
         return
     }
     // Already loading the same request — don't restart
-    if (!forceRefresh && state.isLoadingSourceStreams && requestKey == sourceStreamsCacheRequestKey) {
+    if (!retryFailedProviders && !reapplyFilters && !forceRefresh && state.isLoadingSourceStreams && requestKey == sourceStreamsCacheRequestKey) {
         return
     }
 
@@ -261,23 +294,54 @@ internal fun PlayerRuntimeController.loadSourceStreams(forceRefresh: Boolean) {
         cancelStreamResolution(StreamResolutionOwner.CURRENT_SOURCES)
         _uiState.update { it.copy(sourceResolutionFailure = null, sourceFailedStreamKey = null) }
     }
-    val isResume = !forceRefresh && !targetChanged && requestKey == sourceStreamsCacheRequestKey && hasCachedPayload && !sourceStreamsFetchCompleted
+    val isResume = !retryFailedProviders && !reapplyFilters && !forceRefresh && !targetChanged && requestKey == sourceStreamsCacheRequestKey && hasCachedPayload && !sourceStreamsFetchCompleted
     sourceStreamsScope?.cancel()
     sourceStreamsJob = null
     val newScope = CoroutineScope(scope.coroutineContext + kotlinx.coroutines.SupervisorJob(scope.coroutineContext[Job]))
     sourceStreamsScope = newScope
+    fun discardObsoleteSources() {
+        if (sourceStreamsScope !== newScope || _uiState.value.sourceStreamsRequestKey != requestKey) return
+        sourceBadgeJob?.cancel()
+        sourceBadgeWork.reset()
+        sourceFilterFullList = emptyList()
+        sourceStreamsFetchCompleted = false
+        cancelStreamResolution(StreamResolutionOwner.CURRENT_SOURCES)
+        _uiState.update { current ->
+            if (sourceStreamsScope !== newScope || current.sourceStreamsRequestKey != requestKey) current
+            else current.copy(isLoadingSourceStreams = false, sourceIsRetryingFailedProviders = false,
+                sourceSearchSettled = true, sourceRetrySessionUnavailable = false,
+                sourceStreamsRequestKey = null, sourceAllStreams = emptyList(), sourceFilteredStreams = emptyList(),
+                sourceAvailableAddons = emptyList(), sourceChips = emptyList(), sourceSearchDiagnostics = emptyList(),
+                sourceHiddenByPreferencesCount = 0, sourceSelectedAddonFilter = null,
+                sourceResolutionFailure = null, sourceFailedStreamKey = null,
+                sourceStreamsError = context.getString(com.nuvio.tv.R.string.source_search_interrupted))
+        }
+        sourceStreamsScope = null
+        sourceStreamsJob = null
+        newScope.cancel()
+    }
+    var retryPayloadReceived = false
+    if (retryFailedProviders) _uiState.update { it.copy(sourceIsRetryingFailedProviders = true) }
     sourceChipErrorDismissJob?.cancel()
-    sourceStreamsJob = newScope.launchPanelDiscovery(onFinished = { interrupted ->
+    sourceStreamsJob = newScope.launchPanelDiscovery(onFinished = finished@{ interrupted, invalidated ->
         if (sourceStreamsScope === newScope && _uiState.value.sourceStreamsRequestKey == requestKey) {
+            if (invalidated || !ownsServiceOrigin(origin)) {
+                discardObsoleteSources()
+                return@finished
+            }
             _uiState.update { state ->
+                if (sourceStreamsScope !== newScope || !ownsServiceOrigin(origin) || state.sourceStreamsRequestKey != requestKey) return@update state
                 state.copy(
-                    isLoadingSourceStreams = false,
+                    isLoadingSourceStreams = if (retryFailedProviders && streamResolutionOwner == StreamResolutionOwner.CURRENT_SOURCES) state.isLoadingSourceStreams else false,
+                    sourceIsRetryingFailedProviders = false,
+                    sourceSearchSettled = true,
+                    sourceRetrySessionUnavailable = if (retryFailedProviders) !retryPayloadReceived else state.sourceRetrySessionUnavailable,
                     sourceStreamsError = if (interrupted) context.getString(com.nuvio.tv.R.string.source_search_interrupted)
                         else state.sourceStreamsError
                 )
             }
             sourceStreamsFetchCompleted = !interrupted && _uiState.value.sourceStreamsError == null
-            markRemainingSourceChipsAsError(requestKey)
+            markRemainingSourceChipsAsError(requestKey, newScope)
         }
     }) {
         sourceStreamsFetchCompleted = false
@@ -288,7 +352,12 @@ internal fun PlayerRuntimeController.loadSourceStreams(forceRefresh: Boolean) {
         }
         _uiState.update {
             it.copy(
-                isLoadingSourceStreams = true,
+                isLoadingSourceStreams = if (retryFailedProviders && streamResolutionOwner == StreamResolutionOwner.CURRENT_SOURCES) it.isLoadingSourceStreams else !retryFailedProviders && !reapplyFilters,
+                sourceIsRetryingFailedProviders = retryFailedProviders,
+                sourceSearchSettled = false,
+                sourceRetrySessionUnavailable = false,
+                sourceSearchDiagnostics = if (forceRefresh || targetChanged) emptyList() else it.sourceSearchDiagnostics,
+                sourceHiddenByPreferencesCount = if (forceRefresh || targetChanged) 0 else it.sourceHiddenByPreferencesCount,
                 sourceStreamsError = null,
                 sourceStreamsRequestKey = requestKey,
                 sourceAllStreams = if (forceRefresh || targetChanged) emptyList() else it.sourceAllStreams,
@@ -306,26 +375,31 @@ internal fun PlayerRuntimeController.loadSourceStreams(forceRefresh: Boolean) {
         var debridPreparationLaunched = false
 
         // On resume, skip chip reset — keep existing chip statuses
-        if (!isResume) {
+        if (!isResume && !retryFailedProviders && !reapplyFilters) {
             updateSourceChipsForFetchStart(type, vid, installedAddons, requestKey)
         }
 
-        streamRepository.getStreamsFromAllAddons(
-            type = type,
-            videoId = vid,
-            season = seasonArg,
-            episode = episodeArg,
-            forceRefresh = forceRefresh
-        ).collect { result ->
+        val discovery = if (retryFailedProviders) streamRepository.retryFailedProviders(
+            type = type, videoId = vid, season = seasonArg, episode = episodeArg
+        ) else streamRepository.getStreamsFromAllAddons(
+            type = type, videoId = vid, season = seasonArg, episode = episodeArg, forceRefresh = forceRefresh
+        )
+        discovery.collect { result ->
             currentCoroutineContext().ensureActive()
-            if (_uiState.value.sourceStreamsRequestKey != requestKey) return@collect
+            if (sourceStreamsScope !== newScope || _uiState.value.sourceStreamsRequestKey != requestKey) return@collect
+            if (!ownsServiceOrigin(origin)) {
+                discardObsoleteSources()
+                return@collect
+            }
             when (result) {
                 is NetworkResult.Success -> {
+                    if (retryFailedProviders && result.data.isEmpty()) return@collect
+                    if (retryFailedProviders) retryPayloadReceived = true
                     val addonStreams = StreamAutoPlaySelector.orderAddonStreams(result.data, installedAddonOrder, preferredServerNames)
                     val allStreams = addonStreams.flatMap { it.streams }
-                    val availableAddons = addonStreams.map { it.addonName }
+                    val availableAddons = addonStreams.filter { it.streams.isNotEmpty() }.map { it.addonName }
                     _uiState.update {
-                        if (!newScope.isActive || it.sourceStreamsRequestKey != requestKey) return@update it
+                        if (!newScope.isActive || sourceStreamsScope !== newScope || !ownsServiceOrigin(origin) || it.sourceStreamsRequestKey != requestKey) return@update it
                         // On resume, merge fresh results with any previously cached streams
                         val mergedAllStreams = if (isResume && it.sourceAllStreams.isNotEmpty()) {
                             mergeSourceStreams(it.sourceAllStreams, allStreams)
@@ -347,14 +421,13 @@ internal fun PlayerRuntimeController.loadSourceStreams(forceRefresh: Boolean) {
                         sourceFilterFullList = filteredStreams
                         val paginatedStreams = filteredStreams.sourceStreamPage(it.sourceFilteredStreams.size)
                         it.copy(
-                            isLoadingSourceStreams = false,
+                            isLoadingSourceStreams = if (retryFailedProviders && streamResolutionOwner == StreamResolutionOwner.CURRENT_SOURCES) it.isLoadingSourceStreams else false,
                             sourceAllStreams = badgePreserved,
                             sourceFilteredStreams = paginatedStreams,
                             sourceAvailableAddons = mergedAvailableAddons,
-                            sourceChips = mergeSourceChipStatuses(
-                                existing = it.sourceChips,
-                                succeededNames = addonStreams.map { group -> group.addonName }
-                            ),
+                            sourceChips = sourceChipsForGroups(it.sourceChips, addonStreams),
+                            sourceSearchDiagnostics = addonStreams.mapNotNull { group -> group.searchDiagnostics },
+                            sourceHiddenByPreferencesCount = addonStreams.sumOf { group -> group.hiddenByPreferencesCount },
                             sourceStreamsError = null
                         )
                     }
@@ -370,19 +443,22 @@ internal fun PlayerRuntimeController.loadSourceStreams(forceRefresh: Boolean) {
                 }
 
                 is NetworkResult.Error -> {
+                    val expiredRetry = retryFailedProviders && result.code == NetworkResult.SOURCE_SEARCH_SESSION_EXPIRED_CODE
+                    if (expiredRetry) retryPayloadReceived = false
                     _uiState.update {
-                        if (!newScope.isActive || it.sourceStreamsRequestKey != requestKey) return@update it
+                        if (!newScope.isActive || sourceStreamsScope !== newScope || !ownsServiceOrigin(origin) || it.sourceStreamsRequestKey != requestKey) return@update it
                         it.copy(
-                            isLoadingSourceStreams = false,
-                            sourceStreamsError = result.message
+                            isLoadingSourceStreams = if (retryFailedProviders && streamResolutionOwner == StreamResolutionOwner.CURRENT_SOURCES) it.isLoadingSourceStreams else false,
+                            sourceStreamsError = if (expiredRetry) null else result.message,
+                            sourceRetrySessionUnavailable = expiredRetry
                         )
                     }
                 }
 
                 NetworkResult.Loading -> {
                     _uiState.update {
-                        if (!newScope.isActive || it.sourceStreamsRequestKey != requestKey) it
-                        else it.copy(isLoadingSourceStreams = true)
+                        if (!newScope.isActive || sourceStreamsScope !== newScope || !ownsServiceOrigin(origin) || it.sourceStreamsRequestKey != requestKey) it
+                        else if (retryFailedProviders || reapplyFilters) it else it.copy(isLoadingSourceStreams = true)
                     }
                 }
             }
@@ -473,7 +549,8 @@ internal fun PlayerRuntimeController.dismissSourcesPanel() {
     _uiState.update {
         it.copy(
             showSourcesPanel = false,
-            isLoadingSourceStreams = false
+            isLoadingSourceStreams = false,
+            sourceIsRetryingFailedProviders = false
         )
     }
     scheduleHideControls()
@@ -554,33 +631,10 @@ private suspend fun PlayerRuntimeController.updateSourceChipsForFetchStart(
     }
 }
 
-private fun PlayerRuntimeController.mergeSourceChipStatuses(
-    existing: List<SourceChipItem>,
-    succeededNames: List<String>
-): List<SourceChipItem> {
-    if (succeededNames.isEmpty()) return existing
-    if (existing.isEmpty()) {
-        return succeededNames.distinct().map { SourceChipItem(it, SourceChipStatus.SUCCESS) }
-    }
-
-    val successSet = succeededNames.toSet()
-    val updated = existing.map { chip ->
-        if (chip.name in successSet) chip.copy(status = SourceChipStatus.SUCCESS) else chip
-    }.toMutableList()
-
-    val known = updated.map { it.name }.toSet()
-    succeededNames.forEach { name ->
-        if (name !in known) updated += SourceChipItem(name, SourceChipStatus.SUCCESS)
-    }
-    return updated
-}
-
-private fun PlayerRuntimeController.markRemainingSourceChipsAsError(requestKey: String) {
-    var markedAnyError = false
+private fun PlayerRuntimeController.markRemainingSourceChipsAsError(requestKey: String, owner: CoroutineScope) {
     _uiState.update { state ->
-        if (state.sourceStreamsRequestKey != requestKey) return@update state
+        if (sourceStreamsScope !== owner || !owner.isActive || state.sourceStreamsRequestKey != requestKey) return@update state
         if (!state.sourceChips.any { it.status == SourceChipStatus.LOADING }) return@update state
-        markedAnyError = true
         state.copy(
             sourceChips = state.sourceChips.map { chip ->
                 if (chip.status == SourceChipStatus.LOADING) {
@@ -590,18 +644,6 @@ private fun PlayerRuntimeController.markRemainingSourceChipsAsError(requestKey: 
                 }
             }
         )
-    }
-    if (!markedAnyError) return
-
-    sourceChipErrorDismissJob?.cancel()
-    sourceChipErrorDismissJob = scope.launch {
-        delay(1600L)
-        _uiState.update { state ->
-            if (state.sourceStreamsRequestKey != requestKey) return@update state
-            state.copy(
-                sourceChips = state.sourceChips.filterNot { it.status == SourceChipStatus.ERROR }
-            )
-        }
     }
 }
 
@@ -652,10 +694,9 @@ private suspend fun PlayerRuntimeController.updateEpisodeSourceChipsForFetchStar
 }
 
 private fun PlayerRuntimeController.markRemainingEpisodeSourceChipsAsError(owner: CoroutineScope) {
-    var markedAnyError = false
     _uiState.update { state ->
+        if (episodeStreamsScope !== owner || !owner.isActive) return@update state
         if (!state.episodeSourceChips.any { it.status == SourceChipStatus.LOADING }) return@update state
-        markedAnyError = true
         state.copy(
             episodeSourceChips = state.episodeSourceChips.map { chip ->
                 if (chip.status == SourceChipStatus.LOADING) {
@@ -665,16 +706,6 @@ private fun PlayerRuntimeController.markRemainingEpisodeSourceChipsAsError(owner
                 }
             }
         )
-    }
-    if (!markedAnyError) return
-
-    owner.launch {
-        delay(1600L)
-        _uiState.update { state ->
-            state.copy(
-                episodeSourceChips = state.episodeSourceChips.filterNot { it.status == SourceChipStatus.ERROR }
-            )
-        }
     }
 }
 
@@ -1231,7 +1262,8 @@ internal fun PlayerRuntimeController.dismissEpisodesPanel() {
         it.copy(
             showEpisodesPanel = false,
             showEpisodeStreams = false,
-            isLoadingEpisodeStreams = false
+            isLoadingEpisodeStreams = false,
+            episodeIsRetryingFailedProviders = false
         )
     }
     scheduleHideControls()
@@ -1392,9 +1424,9 @@ internal fun PlayerRuntimeController.buildEpisodeRequestKey(type: String, video:
     return "$type|${video.id}|${video.season ?: -1}|${video.episode ?: -1}"
 }
 
-internal fun PlayerRuntimeController.loadStreamsForEpisode(video: Video, forceRefresh: Boolean) {
+internal fun PlayerRuntimeController.loadStreamsForEpisode(video: Video, forceRefresh: Boolean, retryFailedProviders: Boolean = false, reapplyFilters: Boolean = false) {
     cancelNextEpisodeSourceSelection()
-    cancelStreamResolution(StreamResolutionOwner.EPISODE_SOURCES)
+    if (!retryFailedProviders) cancelStreamResolution(StreamResolutionOwner.EPISODE_SOURCES)
     streamRepository.setLocalPluginSearchPaused(false)
     val type = contentType
     if (type.isNullOrBlank()) {
@@ -1404,6 +1436,10 @@ internal fun PlayerRuntimeController.loadStreamsForEpisode(video: Video, forceRe
 
     val requestKey = buildEpisodeRequestKey(type = type, video = video)
     val state = _uiState.value
+    val diagnostics = com.nuvio.tv.domain.model.SourceSearchDiagnostics.combine(state.episodeSearchDiagnostics)
+    if (retryFailedProviders && (state.episodeIsRetryingFailedProviders || state.episodeRetrySessionUnavailable ||
+        !state.episodeSearchSettled || !diagnostics.complete || diagnostics.retryableProviderCount() == 0)) return
+    val origin = currentServiceOrigin()
     if (forceRefresh || state.episodeStreamsForVideoId != video.id ||
         state.episodeStreamsSeason != video.season || state.episodeStreamsEpisode != video.episode) {
         _uiState.update {
@@ -1412,7 +1448,7 @@ internal fun PlayerRuntimeController.loadStreamsForEpisode(video: Video, forceRe
     }
     val hasCachedPayload = (state.episodeAllStreams.isNotEmpty() && state.episodeStreamsError == null) ||
         episodeStreamsJob?.isActive == true
-    if (!forceRefresh && requestKey == episodeStreamsCacheRequestKey && hasCachedPayload) {
+    if (!retryFailedProviders && !reapplyFilters && !forceRefresh && requestKey == episodeStreamsCacheRequestKey && hasCachedPayload) {
         _uiState.update {
             it.copy(
                 showEpisodeStreams = true,
@@ -1433,12 +1469,44 @@ internal fun PlayerRuntimeController.loadStreamsForEpisode(video: Video, forceRe
     episodeStreamsJob = null
     val newScope = CoroutineScope(scope.coroutineContext + kotlinx.coroutines.SupervisorJob(scope.coroutineContext[Job]))
     episodeStreamsScope = newScope
-    episodeStreamsJob = newScope.launchPanelDiscovery(onFinished = { interrupted ->
+    fun discardObsoleteEpisodeSources() {
+        if (episodeStreamsScope !== newScope || episodeStreamsCacheRequestKey != requestKey) return
+        episodeBadgeJob?.cancel()
+        cancelStreamResolution(StreamResolutionOwner.EPISODE_SOURCES)
+        _uiState.update { current ->
+            if (episodeStreamsScope !== newScope || episodeStreamsCacheRequestKey != requestKey) current
+            else current.copy(isLoadingEpisodeStreams = false, episodeIsRetryingFailedProviders = false,
+                episodeSearchSettled = true, episodeRetrySessionUnavailable = false,
+                episodeAllStreams = emptyList(), episodeFilteredStreams = emptyList(),
+                episodeAvailableAddons = emptyList(), episodeSourceChips = emptyList(), episodeSearchDiagnostics = emptyList(),
+                episodeHiddenByPreferencesCount = 0, episodeSelectedAddonFilter = null,
+                episodeResolutionFailure = null, episodeFailedStreamKey = null, episodeAttemptedSourceKeys = emptySet(),
+                episodeStreamsError = context.getString(com.nuvio.tv.R.string.source_search_interrupted))
+        }
+        episodeStreamsCacheRequestKey = null
+        episodeStreamsScope = null
+        episodeStreamsJob = null
+        newScope.cancel()
+    }
+    var retryPayloadReceived = false
+    if (retryFailedProviders) _uiState.update { it.copy(episodeIsRetryingFailedProviders = true) }
+    episodeStreamsJob = newScope.launchPanelDiscovery(onFinished = finished@{ interrupted, invalidated ->
         if (episodeStreamsScope === newScope && episodeStreamsCacheRequestKey == requestKey) {
+            if (invalidated || !ownsServiceOrigin(origin)) {
+                discardObsoleteEpisodeSources()
+                return@finished
+            }
             _uiState.update { state ->
-                if (streamResolutionOwner == StreamResolutionOwner.EPISODE_SOURCES) state
+                if (episodeStreamsScope !== newScope || !ownsServiceOrigin(origin) || episodeStreamsCacheRequestKey != requestKey) state
+                else if (streamResolutionOwner == StreamResolutionOwner.EPISODE_SOURCES) state.copy(
+                    episodeIsRetryingFailedProviders = false,
+                    episodeSearchSettled = true,
+                    episodeRetrySessionUnavailable = if (retryFailedProviders) !retryPayloadReceived else state.episodeRetrySessionUnavailable)
                 else state.copy(
                     isLoadingEpisodeStreams = false,
+                    episodeIsRetryingFailedProviders = false,
+                    episodeSearchSettled = true,
+                    episodeRetrySessionUnavailable = if (retryFailedProviders) !retryPayloadReceived else state.episodeRetrySessionUnavailable,
                     episodeStreamsError = if (interrupted) context.getString(com.nuvio.tv.R.string.source_search_interrupted)
                         else state.episodeStreamsError
                 )
@@ -1450,7 +1518,12 @@ internal fun PlayerRuntimeController.loadStreamsForEpisode(video: Video, forceRe
         _uiState.update {
             it.copy(
                 showEpisodeStreams = true,
-                isLoadingEpisodeStreams = true,
+                isLoadingEpisodeStreams = if (retryFailedProviders && streamResolutionOwner == StreamResolutionOwner.EPISODE_SOURCES) it.isLoadingEpisodeStreams else !retryFailedProviders && !reapplyFilters,
+                episodeIsRetryingFailedProviders = retryFailedProviders,
+                episodeSearchSettled = false,
+                episodeRetrySessionUnavailable = false,
+                episodeSearchDiagnostics = if (forceRefresh || targetChanged) emptyList() else it.episodeSearchDiagnostics,
+                episodeHiddenByPreferencesCount = if (forceRefresh || targetChanged) 0 else it.episodeHiddenByPreferencesCount,
                 episodeStreamsError = null,
                 episodeAllStreams = if (forceRefresh || targetChanged) emptyList() else it.episodeAllStreams,
                 episodeSelectedAddonFilter = if (forceRefresh || targetChanged) null else it.episodeSelectedAddonFilter,
@@ -1471,22 +1544,28 @@ internal fun PlayerRuntimeController.loadStreamsForEpisode(video: Video, forceRe
         var debridPreparationLaunched = false
 
         // Initialize episode source chips with LOADING status
-        updateEpisodeSourceChipsForFetchStart(type, video.id, installedAddons)
+        if (!retryFailedProviders && !reapplyFilters) updateEpisodeSourceChipsForFetchStart(type, video.id, installedAddons)
 
-        streamRepository.getStreamsFromAllAddons(
-            type = type,
-            videoId = video.id,
-            season = video.season,
-            episode = video.episode,
-            forceRefresh = forceRefresh
-        ).collect { result ->
+        val discovery = if (retryFailedProviders) streamRepository.retryFailedProviders(
+            type = type, videoId = video.id, season = video.season, episode = video.episode
+        ) else streamRepository.getStreamsFromAllAddons(
+            type = type, videoId = video.id, season = video.season, episode = video.episode, forceRefresh = forceRefresh
+        )
+        discovery.collect { result ->
             currentCoroutineContext().ensureActive()
             if (episodeStreamsScope !== newScope || episodeStreamsCacheRequestKey != requestKey) return@collect
+            if (!ownsServiceOrigin(origin)) {
+                discardObsoleteEpisodeSources()
+                return@collect
+            }
             when (result) {
                 is NetworkResult.Success -> {
+                    if (retryFailedProviders && result.data.isEmpty()) return@collect
+                    if (retryFailedProviders) retryPayloadReceived = true
                     val addonStreams = StreamAutoPlaySelector.orderAddonStreams(result.data, installedAddonOrder, preferredServerNames)
-                    val allStreams = addonStreams.flatMap { it.streams }
-                    val availableAddons = addonStreams.map { it.addonName }
+                    val freshStreams = addonStreams.flatMap { it.streams }
+                    val allStreams = freshStreams
+                    val availableAddons = addonStreams.filter { it.streams.isNotEmpty() }.map { it.addonName }
                     val currentFilter = _uiState.value.episodeSelectedAddonFilter
                     val filteredStreams = if (currentFilter == null) {
                         allStreams
@@ -1494,15 +1573,15 @@ internal fun PlayerRuntimeController.loadStreamsForEpisode(video: Video, forceRe
                         allStreams.filter { it.addonName == currentFilter }
                     }
                     _uiState.update {
+                        if (episodeStreamsScope !== newScope || !ownsServiceOrigin(origin) || episodeStreamsCacheRequestKey != requestKey) return@update it
                         it.copy(
-                            isLoadingEpisodeStreams = false,
+                            isLoadingEpisodeStreams = if (retryFailedProviders && streamResolutionOwner == StreamResolutionOwner.EPISODE_SOURCES) it.isLoadingEpisodeStreams else false,
                             episodeAllStreams = allStreams,
                             episodeFilteredStreams = filteredStreams,
                             episodeAvailableAddons = availableAddons,
-                            episodeSourceChips = mergeSourceChipStatuses(
-                                existing = it.episodeSourceChips,
-                                succeededNames = addonStreams.map { group -> group.addonName }
-                            ),
+                            episodeSourceChips = sourceChipsForGroups(it.episodeSourceChips, addonStreams),
+                            episodeSearchDiagnostics = addonStreams.mapNotNull { group -> group.searchDiagnostics },
+                            episodeHiddenByPreferencesCount = addonStreams.sumOf { group -> group.hiddenByPreferencesCount },
                             episodeStreamsError = null
                         )
                     }
@@ -1510,23 +1589,27 @@ internal fun PlayerRuntimeController.loadStreamsForEpisode(video: Video, forceRe
                         debridPreparationLaunched = preparePanelStreams(
                             newScope, allStreams, video.season, video.episode, installedAddonNames, video.id
                         ) { original, prepared ->
-                            if (episodeStreamsCacheRequestKey == requestKey) replacePreparedEpisodeStream(original, prepared)
+                            if (episodeStreamsScope === newScope && ownsServiceOrigin(origin) && episodeStreamsCacheRequestKey == requestKey) replacePreparedEpisodeStream(original, prepared)
                         }
                     }
                     scheduleEpisodeBadgeApplication()
                 }
 
                 is NetworkResult.Error -> {
+                    val expiredRetry = retryFailedProviders && result.code == NetworkResult.SOURCE_SEARCH_SESSION_EXPIRED_CODE
+                    if (expiredRetry) retryPayloadReceived = false
                     _uiState.update {
+                        if (episodeStreamsScope !== newScope || !ownsServiceOrigin(origin) || episodeStreamsCacheRequestKey != requestKey) return@update it
                         it.copy(
-                            isLoadingEpisodeStreams = false,
-                            episodeStreamsError = result.message
+                            isLoadingEpisodeStreams = if (retryFailedProviders && streamResolutionOwner == StreamResolutionOwner.EPISODE_SOURCES) it.isLoadingEpisodeStreams else false,
+                            episodeStreamsError = if (expiredRetry) null else result.message,
+                            episodeRetrySessionUnavailable = expiredRetry
                         )
                     }
                 }
 
                 NetworkResult.Loading -> {
-                    _uiState.update { it.copy(isLoadingEpisodeStreams = true) }
+                    _uiState.update { if (episodeStreamsScope !== newScope || !ownsServiceOrigin(origin) || retryFailedProviders || reapplyFilters) it else it.copy(isLoadingEpisodeStreams = true) }
                 }
             }
         }
@@ -1581,7 +1664,7 @@ private fun List<Stream>.filterByAddon(addonName: String?): List<Stream> =
         filter { it.addonName == addonName }
     }
 
-internal fun PlayerRuntimeController.reloadEpisodeStreams() {
+internal fun PlayerRuntimeController.reloadEpisodeStreams(retryFailedProviders: Boolean = false, reapplyFilters: Boolean = false) {
     val state = _uiState.value
     val targetVideoId = state.episodeStreamsForVideoId
     val targetVideo = sequenceOf(
@@ -1596,7 +1679,7 @@ internal fun PlayerRuntimeController.reloadEpisodeStreams() {
     ).firstOrNull { it != null }
 
     if (targetVideo != null) {
-        loadStreamsForEpisode(video = targetVideo, forceRefresh = true)
+        loadStreamsForEpisode(video = targetVideo, forceRefresh = !retryFailedProviders && !reapplyFilters, retryFailedProviders = retryFailedProviders, reapplyFilters = reapplyFilters)
     }
 }
 

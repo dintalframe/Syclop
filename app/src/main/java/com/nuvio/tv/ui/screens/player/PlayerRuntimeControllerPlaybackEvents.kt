@@ -1918,6 +1918,9 @@ fun PlayerRuntimeController.onEvent(event: PlayerEvent) {
         PlayerEvent.OnReloadEpisodeStreams -> {
             reloadEpisodeStreams()
         }
+        PlayerEvent.OnRetryFailedEpisodeProviders -> {
+            reloadEpisodeStreams(retryFailedProviders = true)
+        }
         is PlayerEvent.OnEpisodeAddonFilterSelected -> {
             filterEpisodeStreamsByAddon(event.addonName)
         }
@@ -1938,6 +1941,9 @@ fun PlayerRuntimeController.onEvent(event: PlayerEvent) {
         }
         PlayerEvent.OnReloadSourceStreams -> {
             loadSourceStreams(forceRefresh = true)
+        }
+        PlayerEvent.OnRetryFailedSourceProviders -> {
+            loadSourceStreams(forceRefresh = false, retryFailedProviders = true)
         }
         is PlayerEvent.OnSourceAddonFilterSelected -> {
             filterSourceStreamsByAddon(event.addonName)

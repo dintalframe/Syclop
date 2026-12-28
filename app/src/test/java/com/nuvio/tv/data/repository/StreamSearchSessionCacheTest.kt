@@ -4,6 +4,9 @@ import com.nuvio.tv.core.network.NetworkResult
 import com.nuvio.tv.domain.model.AddonStreams
 import com.nuvio.tv.domain.model.SourceSearchDiagnostics
 import com.nuvio.tv.domain.model.SourceSearchReason
+import com.nuvio.tv.domain.model.SourceConfigurationChangedException
+import com.nuvio.tv.domain.model.SourceProviderOutcome
+import com.nuvio.tv.domain.model.SourceProviderStatus
 import com.nuvio.tv.domain.model.Stream
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CancellationException
@@ -197,6 +200,91 @@ class StreamSearchSessionCacheTest {
         finishReplacement.complete(Unit)
         assertEquals(fresh, replacement.await().last())
         assertEquals(fresh.data, cache.peek(key))
+    }
+
+    @Test fun `repeated failed retries cannot extend original candidate lifetime`() = runTest {
+        var now = 0L
+        val cache = StreamSearchSessionCache(scope = backgroundScope, nowMs = { now }, completedTtlMs = 100L)
+        val groups = listOf(AddonStreams("Retained", null, listOf(source()),
+            SourceSearchDiagnostics(providers = 2, completed = 1, failed = 1, sourceCount = 1, complete = true,
+                providerOutcomes = listOf(SourceProviderOutcome("failed", SourceProviderStatus.TEMPORARY_FAILURE)))))
+        cache.observe(key, false) { flowOf(NetworkResult.Success(groups)) }.toList()
+        var retries = 0
+        suspend fun retry() = cache.retry(key, canRetry = { true }) { previous ->
+            retries++; flowOf(NetworkResult.Success(previous))
+        }.toList().last()
+        now = 50L
+        assertEquals(NetworkResult.Success(groups), retry())
+        now = 99L
+        assertEquals(NetworkResult.Success(groups), retry())
+        now = 100L
+        assertEquals(NetworkResult.SOURCE_SEARCH_SESSION_EXPIRED_CODE, (retry() as NetworkResult.Error).code)
+        assertEquals(2, retries)
+        assertNull(cache.peek(key))
+    }
+
+    @Test fun `mixed identified and unidentified failures stay explicit and cannot become reusable empty success`() = runTest {
+        val cache = StreamSearchSessionCache(scope = backgroundScope, nowMs = { 0L })
+        val clean = AddonStreams("Empty", null, emptyList(), SourceSearchDiagnostics(providers = 1, completed = 1, complete = true,
+            providerOutcomes = listOf(SourceProviderOutcome("empty", SourceProviderStatus.EMPTY))))
+        val unidentified = AddonStreams("Unknown", null, emptyList(), SourceSearchDiagnostics(providers = 1, failed = 1,
+            complete = true, counts = mapOf(SourceSearchReason.REQUEST_FAILED to 1)))
+        val identified = AddonStreams("Retryable", null, emptyList(), SourceSearchDiagnostics(providers = 1, failed = 1,
+            complete = true, counts = mapOf(SourceSearchReason.TIMEOUT to 1),
+            providerOutcomes = listOf(SourceProviderOutcome("failed", SourceProviderStatus.TEMPORARY_FAILURE))))
+        val groups = listOf(clean, unidentified, identified)
+        cache.observe(key, false) { flowOf(NetworkResult.Success(groups)) }.toList()
+        assertNull(cache.peek(key))
+        val retry = cache.retry(key, canRetry = { true }) { previous ->
+            assertEquals(groups, previous)
+            flowOf(NetworkResult.Success(previous.map { if (it == identified) clean.copy(addonName = "Recovered empty") else it }))
+        }.toList().last() as NetworkResult.Success
+        assertTrue(retry.data.single { it.addonName == "Unknown" }.searchDiagnostics!!.hasUnidentifiedFailure)
+        assertNull(cache.peek(key))
+        var searches = 0
+        cache.observe(key, false) { searches++; flowOf(NetworkResult.Success(listOf(clean))) }.toList()
+        assertEquals(1, searches)
+    }
+
+    @Test fun `producer configuration invalidation reaches observer and cannot retain obsolete rows`() = runTest {
+        val cache = StreamSearchSessionCache(scope = backgroundScope, nowMs = { 0L })
+        var invalidated = false
+        try {
+            cache.observe(key, false) { flow {
+                emit(NetworkResult.Success(listOf(AddonStreams("Obsolete", null, listOf(source())))))
+                throw SourceConfigurationChangedException()
+            } }.toList()
+        } catch (_: SourceConfigurationChangedException) { invalidated = true }
+        assertTrue(invalidated)
+        assertNull(cache.peek(key))
+    }
+
+    @Test fun `new configuration invalidates live observers and explicit retry with typed signal`() = runTest {
+        val cache = StreamSearchSessionCache(scope = backgroundScope, nowMs = { 0L })
+        val hold = CompletableDeferred<Unit>()
+        val original = async {
+            try {
+                cache.observe(key, false) { flow {
+                    emit(NetworkResult.Success(listOf(AddonStreams("Original", null, listOf(source())))))
+                    hold.await()
+                } }.toList()
+                null
+            } catch (error: CancellationException) { error }
+        }
+        runCurrent()
+        val replacement = listOf(AddonStreams("Replacement", null, listOf(source())))
+        cache.observe(key.copy(sourceConfiguration = "changed"), false) { flowOf(NetworkResult.Success(replacement)) }.toList()
+        assertTrue(original.await() is SourceConfigurationChangedException)
+        var retries = 0
+        var invalidated = false
+        try {
+            cache.retry(key.copy(sourceConfiguration = "changed-again"), canRetry = { true }) {
+                retries++; flowOf(NetworkResult.Success(it))
+            }.toList()
+        } catch (_: SourceConfigurationChangedException) { invalidated = true }
+        assertTrue(invalidated)
+        assertEquals(0, retries)
+        hold.complete(Unit)
     }
 
     private val key = StreamSearchRequestKey(1, "movie", "fixture", null, null, "fixture")

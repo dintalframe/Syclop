@@ -154,6 +154,11 @@ data class PlayerUiState(
     val watchedEpisodeKeys: Set<Pair<Int, Int>> = emptySet(),
     val showEpisodeStreams: Boolean = false,
     val isLoadingEpisodeStreams: Boolean = false,
+    val episodeIsRetryingFailedProviders: Boolean = false,
+    val episodeSearchSettled: Boolean = true,
+    val episodeRetrySessionUnavailable: Boolean = false,
+    val episodeSearchDiagnostics: List<com.nuvio.tv.domain.model.SourceSearchDiagnostics> = emptyList(),
+    val episodeHiddenByPreferencesCount: Int = 0,
     val episodeStreamsError: String? = null,
     val episodeResolutionFailure: DirectDebridFailure? = null,
     val episodeFailedStreamKey: String? = null,
@@ -173,6 +178,11 @@ data class PlayerUiState(
     // Stream sources side panel (for switching streams during playback)
     val showSourcesPanel: Boolean = false,
     val isLoadingSourceStreams: Boolean = false,
+    val sourceIsRetryingFailedProviders: Boolean = false,
+    val sourceSearchSettled: Boolean = true,
+    val sourceRetrySessionUnavailable: Boolean = false,
+    val sourceSearchDiagnostics: List<com.nuvio.tv.domain.model.SourceSearchDiagnostics> = emptyList(),
+    val sourceHiddenByPreferencesCount: Int = 0,
     val sourceStreamsError: String? = null,
     val sourceResolutionFailure: DirectDebridFailure? = null,
     val sourceFailedStreamKey: String? = null,
@@ -366,6 +376,7 @@ sealed class PlayerEvent {
     data class OnEpisodeSeasonSelected(val season: Int) : PlayerEvent()
     data class OnEpisodeSelected(val video: Video) : PlayerEvent()
     data object OnReloadEpisodeStreams : PlayerEvent()
+    data object OnRetryFailedEpisodeProviders : PlayerEvent()
     data class OnEpisodeAddonFilterSelected(val addonName: String?) : PlayerEvent()
     data class OnEpisodeStreamSelected(val stream: Stream) : PlayerEvent()
     data object OnShowSourcesPanel : PlayerEvent()
@@ -373,6 +384,7 @@ sealed class PlayerEvent {
     data object OnShowPartyPanel : PlayerEvent()
     data object OnDismissPartyPanel : PlayerEvent()
     data object OnReloadSourceStreams : PlayerEvent()
+    data object OnRetryFailedSourceProviders : PlayerEvent()
     data class OnSourceAddonFilterSelected(val addonName: String?) : PlayerEvent()
     data class OnSourceStreamSelected(val stream: Stream) : PlayerEvent()
     data object OnDismissTransientOverlay : PlayerEvent()

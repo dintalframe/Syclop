@@ -8,6 +8,9 @@ import com.nuvio.tv.ui.components.SourceChipStatus
 
 data class StreamScreenUiState(
     val isLoading: Boolean = true,
+    val isRetryingFailedProviders: Boolean = false,
+    val searchSettled: Boolean = false,
+    val retrySessionUnavailable: Boolean = false,
     val isDirectAutoPlayFlow: Boolean = false,
     val showDirectAutoPlayOverlay: Boolean = false,
     val autoPlayDecided: Boolean = false,

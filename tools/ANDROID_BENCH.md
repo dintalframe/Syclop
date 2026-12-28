@@ -1,5 +1,7 @@
 # Android TV emulator bench
 
+To measure provider retries, time to a selectable result, link resolution and the first video frame, follow the [source discovery benchmark](SOURCE_DISCOVERY.md).
+
 The bench builds development APKs and tests a local Android TV emulator. It requires Python 3, an existing Android SDK with command-line tools/latest, and the Java/build prerequisites used by `build-syclop.sh`. It never connects to a LAN address or targets the Shield. Real-device, decoder, HDR, HDMI/audio and remote-control acceptance remain separate checks.
 
 Run commands from the `media-client` checkout. Global options must appear before the subcommand.

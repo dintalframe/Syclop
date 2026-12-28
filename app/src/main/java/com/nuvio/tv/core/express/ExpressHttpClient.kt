@@ -3,9 +3,9 @@ package com.nuvio.tv.core.express
 import java.io.ByteArrayOutputStream
 import java.io.IOException
 import java.io.InterruptedIOException
-import java.text.SimpleDateFormat
-import java.util.Locale
-import java.util.TimeZone
+import com.nuvio.tv.core.network.OriginCooldown
+import java.net.ProtocolException
+import javax.net.ssl.SSLException
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 import javax.inject.Inject
@@ -24,7 +24,8 @@ import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 
 open class ExpressException(message: String) : IOException(message)
-enum class ExpressHttpFailure { REQUEST_FAILED, TIMEOUT, RATE_LIMITED }
+internal class ExpressRedirectLimitExceeded : ExpressException("Provider returned too many redirects.")
+enum class ExpressHttpFailure { REQUEST_FAILED, TIMEOUT, RATE_LIMITED, ACCOUNT_ERROR, PERMANENT_FAILURE }
 class ExpressHttpException(
     val failure: ExpressHttpFailure,
     val retryAfterMillis: Long? = null
@@ -32,6 +33,8 @@ class ExpressHttpException(
     ExpressHttpFailure.REQUEST_FAILED -> "Provider network request failed."
     ExpressHttpFailure.TIMEOUT -> "Provider request timed out."
     ExpressHttpFailure.RATE_LIMITED -> "Provider is rate limited; its retry period has not elapsed."
+    ExpressHttpFailure.ACCOUNT_ERROR -> "Provider account authorization is required."
+    ExpressHttpFailure.PERMANENT_FAILURE -> "Provider request is unavailable."
 })
 data class ExpressDocument(val url: String, val text: String)
 
@@ -40,11 +43,12 @@ data class ExpressDocument(val url: String, val text: String)
 class ExpressHttpClient internal constructor(
     client: OkHttpClient,
     private val allowHttpForTests: Boolean = false,
-    private val clock: () -> Long = System::currentTimeMillis
+    private val clock: () -> Long = System::currentTimeMillis,
+    private val originCooldown: OriginCooldown = OriginCooldown(clock)
 ) {
-    @Inject constructor() : this(OkHttpClient.Builder()
+    @Inject constructor(originCooldown: OriginCooldown = OriginCooldown()) : this(OkHttpClient.Builder()
         .connectTimeout(5, TimeUnit.SECONDS).readTimeout(8, TimeUnit.SECONDS)
-        .callTimeout(12, TimeUnit.SECONDS).followRedirects(false).followSslRedirects(false).build())
+        .callTimeout(12, TimeUnit.SECONDS).followRedirects(false).followSslRedirects(false).build(), originCooldown = originCooldown)
 
     // Redirects must pass through validated destinations, origin limits and the search budget,
     // including when an internally supplied client has OkHttp's automatic redirects enabled.
@@ -53,7 +57,6 @@ class ExpressHttpClient internal constructor(
     private val permits = Semaphore(3)
     // A busy host cannot occupy all global HTTP slots. Cooldowns also apply across searches.
     private val hostPermits = ConcurrentHashMap<String, Semaphore>()
-    private val cooldowns = ConcurrentHashMap<String, Long>()
 
     fun validatedUrl(value: String): HttpUrl {
         val url = value.toHttpUrlOrNull() ?: throw ExpressException("Enter a valid HTTPS provider URL.")
@@ -73,10 +76,10 @@ class ExpressHttpClient internal constructor(
             if (redirectIndex > 0) beforeRedirect?.invoke(target)
             val host = target.originKey()
             val result = hostPermits.getOrPut(host) { Semaphore(2) }.withPermit {
-                checkCooldown(host)
+                checkCooldown(target)
                 permits.withPermit {
                     // Another request may have received Retry-After while this one waited.
-                    checkCooldown(host)
+                    checkCooldown(target)
                     fetch(target, maxBytes)
                 }
             }
@@ -84,11 +87,11 @@ class ExpressHttpClient internal constructor(
             target = validatedUrl(target.resolve(result.redirect)?.toString()
                 ?: throw ExpressException("Provider returned an invalid redirect."))
         }
-        throw ExpressException("Provider returned too many redirects.")
+        throw ExpressRedirectLimitExceeded()
     }
 
-    private fun checkCooldown(origin: String) {
-        val remaining = (cooldowns[origin] ?: 0L) - clock()
+    private fun checkCooldown(url: HttpUrl) {
+        val remaining = originCooldown.remainingMs(url)
         if (remaining > 0L) throw ExpressHttpException(ExpressHttpFailure.RATE_LIMITED, remaining)
     }
 
@@ -103,23 +106,30 @@ class ExpressHttpClient internal constructor(
         call.enqueue(object : Callback {
             override fun onFailure(call: Call, e: IOException) {
                 if (continuation.isActive) continuation.resumeWithException(ExpressHttpException(
-                    if (e is InterruptedIOException) ExpressHttpFailure.TIMEOUT else ExpressHttpFailure.REQUEST_FAILED))
+                    when (e) {
+                        is InterruptedIOException -> ExpressHttpFailure.TIMEOUT
+                        is SSLException, is ProtocolException -> ExpressHttpFailure.PERMANENT_FAILURE
+                        else -> ExpressHttpFailure.REQUEST_FAILED
+                    }))
             }
             override fun onResponse(call: Call, response: Response) {
                 try {
                     response.use {
-                        if (response.code == 429 || wikidata && response.code == 503 && response.header("Retry-After") != null) {
-                            val wait = retryAfterMillis(response.header("Retry-After"), clock())
-                            val until = clock().let { now -> if (Long.MAX_VALUE - now < wait) Long.MAX_VALUE else now + wait }
-                            cooldowns.merge(url.originKey(), until, ::maxOf)
-                            throw ExpressHttpException(ExpressHttpFailure.RATE_LIMITED, wait)
+                        if (response.code == 429 || response.code == 503 && response.header("Retry-After") != null) {
+                            originCooldown.record(url, response.header("Retry-After"))
+                            throw ExpressHttpException(ExpressHttpFailure.RATE_LIMITED, originCooldown.remainingMs(url))
                         }
                         if (response.code in 300..399) {
                             val location = response.header("Location") ?: throw ExpressException("Provider redirect has no destination.")
                             if (continuation.isActive) continuation.resume(Fetch(redirect = location))
                             return
                         }
-                        if (!response.isSuccessful) throw ExpressException("Provider returned HTTP ${response.code}.")
+                        if (!response.isSuccessful) throw ExpressHttpException(when (response.code) {
+                            401, 403 -> ExpressHttpFailure.ACCOUNT_ERROR
+                            408 -> ExpressHttpFailure.TIMEOUT
+                            425, 500, 502, 503, 504 -> ExpressHttpFailure.REQUEST_FAILED
+                            else -> ExpressHttpFailure.PERMANENT_FAILURE
+                        })
                         val body = response.body ?: throw ExpressException("Provider returned an empty response.")
                         if (body.contentLength() > maxBytes) throw ExpressException("Provider response exceeds the size limit.")
                         val output = ByteArrayOutputStream()
@@ -134,8 +144,13 @@ class ExpressHttpClient internal constructor(
                         if (continuation.isActive) continuation.resume(Fetch(text = output.toString("UTF-8")))
                     }
                 } catch (error: Exception) {
-                    if (continuation.isActive) continuation.resumeWithException(
-                        error as? ExpressException ?: ExpressException("Provider response could not be read safely."))
+                    if (continuation.isActive) continuation.resumeWithException(when (error) {
+                        is ExpressException -> error // Declarative parser and response safety failures stay permanent.
+                        is InterruptedIOException -> ExpressHttpException(ExpressHttpFailure.TIMEOUT)
+                        is SSLException, is ProtocolException -> ExpressHttpException(ExpressHttpFailure.PERMANENT_FAILURE)
+                        is IOException -> ExpressHttpException(ExpressHttpFailure.REQUEST_FAILED)
+                        else -> ExpressException("Provider response could not be read safely.")
+                    })
                 }
             }
         })
@@ -143,15 +158,5 @@ class ExpressHttpClient internal constructor(
 
     private fun HttpUrl.originKey(): String = "$scheme://$host:$port"
 
-    internal fun retryAfterMillis(value: String?, now: Long): Long {
-        value?.trim()?.toLongOrNull()?.takeIf { it >= 0L }?.let {
-            return if (it > Long.MAX_VALUE / 1_000L) Long.MAX_VALUE else it * 1_000L
-        }
-        val date = value?.let { runCatching {
-            SimpleDateFormat("EEE, dd MMM yyyy HH:mm:ss zzz", Locale.US).apply {
-                timeZone = TimeZone.getTimeZone("GMT"); isLenient = false
-            }.parse(it)?.time
-        }.getOrNull() }
-        return date?.let { (it - now).coerceAtLeast(0L) } ?: 60_000L
-    }
+    internal fun retryAfterMillis(value: String?, now: Long): Long = OriginCooldown.retryAfterMillis(value, now)
 }

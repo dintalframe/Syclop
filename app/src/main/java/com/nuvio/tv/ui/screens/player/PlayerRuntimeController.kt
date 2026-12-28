@@ -495,6 +495,7 @@ class PlayerRuntimeController internal constructor(
     internal val sourceStreamsCacheRequestKey: String?
         get() = _uiState.value.sourceStreamsRequestKey
     internal var sourceStreamsFetchCompleted: Boolean = false
+    internal var sourceFilterReviewPending: Boolean = false
     internal var hostActivityRef: WeakReference<Activity>? = null
     internal var initialPlaybackStarted: Boolean = false
     internal var lastPlaybackDiagnosticsForReport: LastPlaybackDiagnostics =

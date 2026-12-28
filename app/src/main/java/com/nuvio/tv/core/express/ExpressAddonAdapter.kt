@@ -17,7 +17,9 @@ import com.nuvio.tv.domain.model.ContentType
 import com.nuvio.tv.domain.model.Stream
 import com.nuvio.tv.domain.model.SourceSearchDiagnostics
 import com.nuvio.tv.domain.model.SourceSearchReason
-import java.security.MessageDigest
+import com.nuvio.tv.domain.model.SourceProviderOutcome
+import com.nuvio.tv.domain.model.SourceConfigurationChangedException
+import com.nuvio.tv.domain.model.SourceProviderStatus
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicInteger
 import javax.inject.Inject
@@ -35,6 +37,7 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.last
 import java.util.ArrayDeque
 import okhttp3.HttpUrl
+import okio.ByteString.Companion.encodeUtf8
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import org.jsoup.Jsoup
 
@@ -42,9 +45,10 @@ data class ExpressSearchReport(
     val providers: Int, val completed: Int, val failed: Int, val unsupported: Int,
     val missingMetadata: Int, val sourceCount: Int, val timedOut: Boolean,
     val reasons: Map<SourceSearchReason, Int> = emptyMap(),
-    val complete: Boolean = true
+    val complete: Boolean = true,
+    val providerOutcomes: List<SourceProviderOutcome> = emptyList()
 ) {
-    fun diagnostics() = SourceSearchDiagnostics(providers, completed, failed, sourceCount, complete, reasons)
+    fun diagnostics() = SourceSearchDiagnostics(providers, completed, failed, sourceCount, complete, reasons, providerOutcomes)
     fun summary(): String = "Express sources: " + diagnostics().summary() +
         if (timedOut) "; search time limit reached" else ""
 }
@@ -70,13 +74,20 @@ class ExpressAddonAdapter internal constructor(
     @Inject constructor(http: ExpressHttpClient, metadata: ExpressMetadataResolver, snapshots: AndroidExpressConfigurationStore) : this(http, metadata, System::currentTimeMillis, snapshots)
 
     private data class Package(val name: String, val version: String, val providers: List<Pair<String, JsonObject>>)
-    private data class Configuration(val addon: Addon, val packages: List<Package>, val loadedAt: Long)
+    private data class Configuration(val addon: Addon, val packages: List<Package>, val loadedAt: Long, val identity: String)
     private val configurations = ConcurrentHashMap<String, Configuration>()
+    private data class ConfigurationRevision(val identity: String, val revision: Long)
+    private val configurationRevisions = ConcurrentHashMap<String, ConfigurationRevision>()
     private val configurationMutex = Mutex()
     private val reports = ConcurrentHashMap<String, ExpressSearchReport>()
 
     fun isExpress(addon: Addon): Boolean = addon.id.startsWith(ID_PREFIX)
     fun lastReport(addon: Addon): ExpressSearchReport? = reports[addon.id]
+
+    /** First load is revision zero; only replacing known definitions invalidates active searches. */
+    fun cachedConfigurationIdentity(addon: Addon): String =
+        (configurationRevisions[addon.baseUrl]?.revision ?: 0L).toString()
+
 
     suspend fun discover(enteredUrl: String, forceRefresh: Boolean = false): NetworkResult<Addon> = try {
         NetworkResult.Success(configuration(enteredUrl, forceRefresh).addon)
@@ -94,7 +105,15 @@ class ExpressAddonAdapter internal constructor(
      * Request-local immutable snapshots. The caller owns cancellation; no singleton mutable report
      * is used to associate a result with a title, profile or source configuration.
      */
-    fun searchProgressively(addon: Addon, request: ExpressMediaRequest): Flow<ExpressSearchUpdate> = channelFlow {
+    fun searchProgressively(addon: Addon, request: ExpressMediaRequest): Flow<ExpressSearchUpdate> =
+        searchSelectedProviders(addon, request, null)
+
+    /** Tokens are matched against the exact current configured package and definition. */
+    fun retryProgressively(addon: Addon, request: ExpressMediaRequest,
+        providerIds: Set<String>): Flow<ExpressSearchUpdate> = searchSelectedProviders(addon, request, providerIds)
+
+    private fun searchSelectedProviders(addon: Addon, request: ExpressMediaRequest,
+        providerIds: Set<String>?): Flow<ExpressSearchUpdate> = channelFlow {
         var stage = "configuration"
         val counts = ConcurrentHashMap<SourceSearchReason, AtomicInteger>()
         fun count(reason: SourceSearchReason, amount: Int = 1) {
@@ -105,6 +124,19 @@ class ExpressAddonAdapter internal constructor(
             // A configuration replacement cannot mutate this in-flight search snapshot.
             val config = configuration(addon.baseUrl)
             providerCount = config.packages.sumOf { it.providers.size }
+            val all = config.packages.flatMapIndexed { packageIndex, pkg ->
+                pkg.providers.map { (id, definition) ->
+                    Triple(fingerprint("${addon.id}\n${addon.baseUrl}\n$packageIndex\n${pkg.name}\n${pkg.version}\n$id\n$definition"), id, definition)
+                }
+            }.filter { providerIds == null || it.first in providerIds }
+            providerCount = all.size
+            if (providerIds != null && all.isEmpty()) {
+                send(ExpressSearchUpdate(emptyList(), ExpressSearchReport(providerIds.size, 0, 0, 0, 0, 0, false,
+                    complete = true, providerOutcomes = providerIds.sorted().map {
+                        SourceProviderOutcome(it, SourceProviderStatus.PERMANENT_FAILURE)
+                    })))
+                return@channelFlow
+            }
             stage = "metadata"
             val media = metadata.resolve(request)
             val episodeRequest = EpisodeSourcePolicy.isEpisodeRequest(media.type, media.catalogEpisode)
@@ -114,32 +146,35 @@ class ExpressAddonAdapter internal constructor(
                 request.videoId.startsWith("kitsu:") && !it.catalogOnly
             }?.cacheKey
             stage = "provider search"
-            val all = config.packages.flatMap { it.providers }
-            providerCount = all.size
             val unsupported = AtomicInteger()
             val missing = AtomicInteger()
             val completed = AtomicInteger()
             val failed = AtomicInteger()
             val streams = LinkedHashMap<String, Stream>()
             val resultMutex = Mutex()
+            val outcomes = ConcurrentHashMap<String, SourceProviderOutcome>()
             fun report(complete: Boolean = false, timedOut: Boolean = false) = ExpressSearchReport(
                 all.size, completed.get(), failed.get(), unsupported.get(), missing.get(), streams.size,
                 timedOut, SourceSearchReason.entries.mapNotNull { reason ->
                     counts[reason]?.get()?.takeIf { it > 0 }?.let { reason to it }
-                }.toMap(), complete)
+                }.toMap(), complete, outcomes.values.sortedBy { it.providerId })
+            fun requireCurrentConfiguration() {
+                if (configurationRevisions[config.addon.baseUrl]?.identity != config.identity) throw SourceConfigurationChangedException()
+            }
             suspend fun publish() = resultMutex.withLock {
+                requireCurrentConfiguration()
                 send(ExpressSearchUpdate(streams.values.toList(), report()))
             }
-            suspend fun admit(row: ExpressRow, providerName: String): Boolean {
+            suspend fun admit(row: ExpressRow, providerName: String, reason: (SourceSearchReason) -> Unit): Boolean {
                 val stream = row.toStream(providerName)
-                if (stream == null) { count(SourceSearchReason.INVALID_HASH); return false }
+                if (stream == null) { reason(SourceSearchReason.INVALID_HASH); return false }
                 val broadcast = media.turkishBroadcastEpisode?.takeIf { proof ->
                     listOfNotNull(row.filename, row.title).any(proof::matchesBroadcastLabel)
                 }
                 return resultMutex.withLock {
                     val key = listOf(stream.infoHash, stream.fileIdx, stream.behaviorHints?.filename, broadcast?.cacheKey)
                         .joinToString("|")
-                    if (streams.containsKey(key)) { count(SourceSearchReason.DUPLICATE); false }
+                    if (streams.containsKey(key)) { reason(SourceSearchReason.DUPLICATE); false }
                     else if (streams.size < MAX_RESULTS) {
                         streams[key] = stream.copy(nativeKitsuProofCacheKey = kitsuProofKey,
                             nativeTurkishBroadcastEpisode = broadcast)
@@ -149,7 +184,11 @@ class ExpressAddonAdapter internal constructor(
             }
             data class Task(val url: String, val row: ExpressRow? = null)
             fun HttpUrl.origin() = "$scheme://$host:$port"
-            class Provider(val id: String, val definition: JsonObject, urls: List<String>) {
+            class Provider(val token: String, val id: String, val definition: JsonObject, urls: List<String>) {
+                val reasons = mutableMapOf<SourceSearchReason, Int>()
+                var failure: SourceProviderStatus? = null
+                var retryAt: Long? = null
+                var admitted = false
                 val origin = http.validatedUrl(urls.first()).origin()
                 val queries = ArrayDeque(urls.map { Task(it) })
                 val subpages = ArrayDeque<Task>()
@@ -159,29 +198,47 @@ class ExpressAddonAdapter internal constructor(
                 fun next(): Task? = subpages.peekFirst() ?: queries.peekFirst()
                 fun removeNext(): Task = if (subpages.isNotEmpty()) subpages.removeFirst() else queries.removeFirst()
             }
-            val providers = all.mapNotNull { (id, definition) ->
+            val providers = all.mapNotNull { (token, id, definition) ->
+                outcomes[token] = SourceProviderOutcome(token, SourceProviderStatus.RUNNING)
                 try {
                     if (!ExpressParser.supported(definition)) {
-                        unsupported.incrementAndGet(); count(SourceSearchReason.UNSUPPORTED); null
+                        unsupported.incrementAndGet(); count(SourceSearchReason.UNSUPPORTED)
+                        outcomes[token] = SourceProviderOutcome(token, SourceProviderStatus.PERMANENT_FAILURE,
+                            counts = mapOf(SourceSearchReason.UNSUPPORTED to 1)); null
                     } else {
                         val urls = providerQueries(definition, media)
                         if (urls.isEmpty()) {
-                            missing.incrementAndGet(); count(SourceSearchReason.MISSING_COORDINATES); null
-                        } else Provider(id, definition, urls)
+                            missing.incrementAndGet(); count(SourceSearchReason.MISSING_COORDINATES)
+                            outcomes[token] = SourceProviderOutcome(token, SourceProviderStatus.PERMANENT_FAILURE,
+                                counts = mapOf(SourceSearchReason.MISSING_COORDINATES to 1)); null
+                        } else Provider(token, id, definition, urls)
                     }
                 } catch (error: Exception) {
                     if (error is CancellationException) throw error
-                    failed.incrementAndGet(); count(SourceSearchReason.REQUEST_FAILED); null
+                    failed.incrementAndGet(); count(SourceSearchReason.REQUEST_FAILED)
+                    outcomes[token] = SourceProviderOutcome(token, SourceProviderStatus.PERMANENT_FAILURE,
+                        counts = mapOf(SourceSearchReason.REQUEST_FAILED to 1)); null
                 }
+            }
+            fun countProviderReason(provider: Provider, reason: SourceSearchReason) {
+                count(reason)
+                provider.reasons[reason] = provider.reasons.getOrDefault(reason, 0) + 1
             }
             var requests = 0
             val hostRequests = mutableMapOf<String, Int>()
             val budgetLock = Any()
             val budgetVersion = MutableStateFlow(0)
-            fun finish(provider: Provider) = synchronized(budgetLock) {
+            fun finish(provider: Provider, countCompletion: Boolean = true) = synchronized(budgetLock) {
                 if (!provider.finalized && provider.next() == null) {
                     provider.finalized = true
-                    if (provider.succeeded) completed.incrementAndGet() else failed.incrementAndGet()
+                    val status = if (provider.admitted && (provider.failure == null ||
+                            provider.failure == SourceProviderStatus.TEMPORARY_FAILURE || provider.failure == SourceProviderStatus.RATE_LIMITED))
+                        SourceProviderStatus.SUCCEEDED else provider.failure ?: SourceProviderStatus.EMPTY
+                    outcomes[provider.token] = SourceProviderOutcome(provider.token, status,
+                        provider.retryAt, provider.reasons.toMap())
+                    if (countCompletion) {
+                        if (provider.succeeded) completed.incrementAndGet() else failed.incrementAndGet()
+                    }
                     budgetVersion.value++
                 }
             }
@@ -211,7 +268,8 @@ class ExpressAddonAdapter internal constructor(
             suspend fun schedule(provider: Provider): Task? {
                 val task = provider.next() ?: return null
                 if (reserve(provider, http.validatedUrl(task.url))) return provider.removeNext()
-                count(SourceSearchReason.REQUEST_BUDGET)
+                countProviderReason(provider, SourceSearchReason.REQUEST_BUDGET)
+                provider.failure = SourceProviderStatus.PERMANENT_FAILURE
                 provider.queries.clear(); provider.subpages.clear(); finish(provider)
                 return null
             }
@@ -224,24 +282,25 @@ class ExpressAddonAdapter internal constructor(
                         val magnets = Jsoup.parse(document.text).select("a[href]")
                             .map { it.attr("href") }.filter { it.startsWith("magnet:", true) }
                             .distinctBy { it.substringAfter("urn:btih:", "").substringBefore('&').lowercase() }
-                        if (magnets.size == 1) admit(task.row.copy(url = magnets.single()), provider.definition.string("name") ?: provider.id)
-                        else count(SourceSearchReason.INVALID_HASH)
+                        if (magnets.size == 1) admit(task.row.copy(url = magnets.single()), provider.definition.string("name") ?: provider.id,
+                            { countProviderReason(provider, it) }).also { if (it) provider.admitted = true }
+                        else countProviderReason(provider, SourceSearchReason.INVALID_HASH)
                     } else {
                         val rows = try { ExpressParser.parse(provider.definition, document.text) }
                         catch (error: Exception) {
                             if (error is CancellationException) throw error
-                            count(SourceSearchReason.PARSER_ERROR)
+                            countProviderReason(provider, SourceSearchReason.PARSER_ERROR)
                             throw ExpressParserFailure()
                         }
                         var admittedRows = 0
                         for (row in rows) {
                             if (!media.acceptsNativeAnimeRow(row) || !media.acceptsMovieReleaseTitles(row) ||
                                 !media.acceptsInternationalYearHints(row)) {
-                                count(SourceSearchReason.TITLE_MISMATCH); continue
+                                countProviderReason(provider, SourceSearchReason.TITLE_MISMATCH); continue
                             }
                             if (episodeRequest && EpisodeSourcePolicy.hasReportedPackText(row.title, row.filename,
                                     turkishBroadcastEpisode = media.turkishBroadcastEpisode)) {
-                                count(SourceSearchReason.SEASON_PACK_HIDDEN); continue
+                                countProviderReason(provider, SourceSearchReason.SEASON_PACK_HIDDEN); continue
                             }
                             if (admittedRows >= MAX_ROWS) break
                             if (row.hash == null && row.url?.startsWith("magnet:", true) != true &&
@@ -249,10 +308,11 @@ class ExpressAddonAdapter internal constructor(
                                 val link = row.url?.let { document.url.toHttpUrl().resolve(it) }
                                 val validated = try { link?.let { http.validatedUrl(it.toString()) } }
                                     catch (_: ExpressException) { null }
-                                if (validated == null) { count(SourceSearchReason.INVALID_HASH); continue }
+                                if (validated == null) { countProviderReason(provider, SourceSearchReason.INVALID_HASH); continue }
                                 provider.subpages.addLast(Task(validated.toString(), row))
                                 admittedRows++
-                            } else if (admit(row, provider.definition.string("name") ?: provider.id) ||
+                            } else if (admit(row, provider.definition.string("name") ?: provider.id,
+                            { countProviderReason(provider, it) }).also { if (it) provider.admitted = true } ||
                                 resultMutex.withLock { streams.size >= MAX_RESULTS }) {
                                 // Keep the row cap once full so later detail links cannot add requests.
                                 admittedRows++
@@ -264,18 +324,40 @@ class ExpressAddonAdapter internal constructor(
                     if (error is CancellationException) throw error
                     when {
                         error is ExpressBudgetExceeded -> {
-                            count(SourceSearchReason.REQUEST_BUDGET)
+                            provider.failure = SourceProviderStatus.PERMANENT_FAILURE
+                            countProviderReason(provider, SourceSearchReason.REQUEST_BUDGET)
                             provider.queries.clear(); provider.subpages.clear()
                         }
-                        error is ExpressParserFailure -> Unit // Already counted at the parser boundary.
+                        error is ExpressParserFailure -> { provider.failure = SourceProviderStatus.PERMANENT_FAILURE }
+                        error is ExpressRedirectLimitExceeded -> {
+                            countProviderReason(provider, SourceSearchReason.REQUEST_FAILED)
+                            provider.failure = SourceProviderStatus.PERMANENT_FAILURE
+                            // Other aliases still share the same strict physical-request budget.
+                        }
                         error is ExpressHttpException && error.failure == ExpressHttpFailure.RATE_LIMITED -> {
-                            count(SourceSearchReason.RATE_LIMITED)
+                            countProviderReason(provider, SourceSearchReason.RATE_LIMITED)
+                            provider.failure = SourceProviderStatus.RATE_LIMITED
+                            provider.retryAt = error.retryAfterMillis?.let { wait ->
+                                val now = clock(); if (Long.MAX_VALUE - now < wait) Long.MAX_VALUE else now + wait
+                            }
                             // The host cooldown persists in HTTP; don't repeatedly spend
                             // this search's budget on aliases known to be blocked.
                             provider.queries.clear(); provider.subpages.clear()
                         }
-                        error is ExpressHttpException && error.failure == ExpressHttpFailure.TIMEOUT -> count(SourceSearchReason.TIMEOUT)
-                        else -> count(SourceSearchReason.REQUEST_FAILED)
+                        error is ExpressHttpException && error.failure == ExpressHttpFailure.TIMEOUT -> {
+                            countProviderReason(provider, SourceSearchReason.TIMEOUT)
+                            if (provider.failure != SourceProviderStatus.RATE_LIMITED) provider.failure = SourceProviderStatus.TEMPORARY_FAILURE
+                        }
+                        error is ExpressHttpException && error.failure == ExpressHttpFailure.REQUEST_FAILED -> {
+                            countProviderReason(provider, SourceSearchReason.REQUEST_FAILED)
+                            if (provider.failure != SourceProviderStatus.RATE_LIMITED) provider.failure = SourceProviderStatus.TEMPORARY_FAILURE
+                        }
+                        else -> {
+                            countProviderReason(provider, SourceSearchReason.REQUEST_FAILED)
+                            provider.failure = if (error is ExpressHttpException && error.failure == ExpressHttpFailure.ACCOUNT_ERROR)
+                                SourceProviderStatus.ACCOUNT_ERROR else SourceProviderStatus.PERMANENT_FAILURE
+                            provider.queries.clear(); provider.subpages.clear()
+                        }
                     }
                 }
                 finish(provider)
@@ -307,8 +389,13 @@ class ExpressAddonAdapter internal constructor(
                 workers.awaitAll()
                 true
             } ?: false
-            if (!finished) count(SourceSearchReason.TIMEOUT, providers.count { !it.finalized }.coerceAtLeast(1))
+            if (!finished) providers.filter { !it.finalized }.forEach { provider ->
+                countProviderReason(provider, SourceSearchReason.TIMEOUT)
+                provider.failure = SourceProviderStatus.TEMPORARY_FAILURE
+                provider.queries.clear(); provider.subpages.clear(); finish(provider, countCompletion = false)
+            }
             resultMutex.withLock {
+                requireCurrentConfiguration()
                 val finalReport = report(complete = true, timedOut = !finished)
                 reports[addon.id] = finalReport // Compatibility diagnostics only, never consumed by the repository.
                 val error = if (streams.isEmpty() && finalReport.diagnostics().hasProviderSearchIssue) {
@@ -348,7 +435,7 @@ class ExpressAddonAdapter internal constructor(
                 configurations[url]?.let { return@withLock it }
                 val saved = snapshots?.read(url)
                 if (saved != null) runCatching { buildConfiguration(url, restorePackages(saved)) }.getOrNull()?.let { config ->
-                    configurations[url] = config
+                    publishConfiguration(url, config)
                     return@withLock config
                 }
             }
@@ -357,9 +444,20 @@ class ExpressAddonAdapter internal constructor(
             // Validation/persistence complete before replacement; a failed refresh keeps last good.
             snapshots?.write(url, snapshot(packages))
             if (configurations.size >= 30) configurations.clear()
-            configurations[url] = config
+            publishConfiguration(url, config)
             config
         }
+    }
+
+    private fun publishConfiguration(url: String, config: Configuration) {
+        configurationRevisions.compute(url) { _, previous ->
+            ConfigurationRevision(config.identity, when {
+                previous == null -> 0L
+                previous.identity == config.identity -> previous.revision
+                else -> previous.revision + 1L
+            })
+        }
+        configurations[url] = config
     }
 
     private fun buildConfiguration(url: String, packages: List<Package>): Configuration {
@@ -377,7 +475,7 @@ class ExpressAddonAdapter internal constructor(
             logo = null, baseUrl = url, catalogs = emptyList(),
             types = listOf(ContentType.MOVIE, ContentType.SERIES, ContentType.UNKNOWN), rawTypes = types,
             resources = listOf(AddonResource("stream", types, null)))
-        return Configuration(addon, packages, clock())
+        return Configuration(addon, packages, clock(), fingerprint(snapshot(packages)))
     }
 
     private fun validateProviderConfiguration(provider: JsonObject) {
@@ -530,8 +628,7 @@ class ExpressAddonAdapter internal constructor(
         }.distinct().take(if (media.anime) 6 else MAX_REQUESTS_PER_PROVIDER)
     }
 
-    private fun fingerprint(value: String): String = MessageDigest.getInstance("SHA-256").digest(value.toByteArray())
-        .joinToString("") { "%02x".format(it.toInt() and 255) }.take(24)
+    private fun fingerprint(value: String): String = value.encodeUtf8().sha256().hex().take(24)
 
     companion object {
         const val ID_PREFIX = "syclop.express:"

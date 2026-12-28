@@ -921,6 +921,7 @@ private fun PlaybackNavHost(
 
             PlayerScreen(
                 onOpenSourceSettings = { navController.navigate(Screen.SourceSettings.route) { launchSingleTop = true } },
+                onReviewSourceFilters = { navController.navigate(Screen.StreamFilterSettings.route) { launchSingleTop = true } },
                 onBackPress = { currentVideoId, currentSeason, currentEpisode, autoPlayEnabled, playbackCompleted ->
                     val args = backStackEntry.arguments
                     val initialSeason = args?.getString("season")?.toIntOrNull()

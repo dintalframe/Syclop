@@ -143,12 +143,21 @@ class OwnedPlaybackControllerAndroidTest {
             "1" -> true
             else -> error("Soak requires explicit owned_playback_soak=1.")
         }
-        require(listOf(nextMode, readFaultMode, failedSourceSwitchMode, soakMode).count { it } <= 1) { "Owned modes are separate qualifications." }
+        val providerRetryMode = when (arguments.getString("owned_playback_provider_retry")) {
+            null -> false
+            "1" -> true
+            else -> error("Provider retry requires explicit owned_playback_provider_retry=1.")
+        }
+        require(listOf(nextMode, readFaultMode, failedSourceSwitchMode, soakMode, providerRetryMode).count { it } <= 1) { "Owned modes are separate qualifications." }
         val episodeMode = nextMode || failedSourceSwitchMode
         if (soakMode) require(actualHash == NEXT_SOURCE_SHA256) { "Soak requires the exact owned 130s media." }
         if (readFaultMode || failedSourceSwitchMode) {
             require(actualHash == NEXT_SOURCE_SHA256) { "Read fault requires the exact owned 130s source media." }
             report.put(if (failedSourceSwitchMode) "failedSourceSwitchMode" else "readFaultMode", true)
+        }
+        if (providerRetryMode) {
+            require(actualHash == NEXT_SOURCE_SHA256) { "Provider retry requires the exact owned 130s media." }
+            report.put("providerRetryMode", true)
         }
         val nextBytes = if (nextMode) {
             require(actualHash == NEXT_SOURCE_SHA256) { "Next requires the exact owned source media." }
@@ -275,8 +284,19 @@ class OwnedPlaybackControllerAndroidTest {
                     assertEquals(1, api.calls.get())
                     assertTrue(ConnectedServicePlaybackGrants.registry.permits(URL))
                     assertFalse(runBlocking { resolver.isPlaybackAuthorized(URL, profile + 1) })
+                    val sourceRetryRepository = if (providerRetryMode) {
+                        val playable = runBlocking { withTimeout(10_000L) {
+                            resolver.resolveToPlayableStream(ownedStream(), null, null, allowFallback = false,
+                                nativeVideoId = CONTENT_ID, nativeMediaType = "movie")
+                        } }
+                        check(playable is DirectDebridPlayableResult.Success && playable.stream.getStreamUrl() == URL)
+                        assertEquals("Current row reuses the already granted native result.", 1, api.calls.get())
+                        OwnedSourceRetryRepository(CONTENT_ID, playable.stream,
+                            ownedStream(INPUT_URL_B).copy(name = "Owned recovered source", addonName = "Owned retry fixture"))
+                    } else null
                     controller = onMain { createController(template, resolver, mediaFactory, progress, profile,
-                        if (soakMode) CoroutineScope(requireNotNull(controllerChild) + Dispatchers.Main.immediate) else scope, catalog) }
+                        if (soakMode) CoroutineScope(requireNotNull(controllerChild) + Dispatchers.Main.immediate) else scope,
+                        catalog, sourceRetryRepository) }
                     var target = requireNotNull(controller)
                     scenario.onActivity { target.attachHostActivity(it) }
                     onMain {
@@ -346,7 +366,12 @@ class OwnedPlaybackControllerAndroidTest {
                             selectedFormat(player, C.TRACK_TYPE_TEXT)?.language in setOf("en", "eng") &&
                             cueText(player) == ENGLISH_CUE_AT_45_SECONDS
                     }
-                    if (soakMode) {
+                    if (providerRetryMode) {
+                        val providerRetryPhase = JSONObject().put("passed", false)
+                        report.put("providerRetryPhase", providerRetryPhase)
+                        OwnedSourceRetryPlaybackChecks.run(target, requireNotNull(sourceRetryRepository), profiles, profile,
+                            images, api.calls, source.sourceBOpens, providerRetryPhase)
+                    } else if (soakMode) {
                         val session = OwnedSoakSession(target, requireNotNull(controllerChild), progress)
                         runOwnedSoak(session, template, resolver, mediaFactory, profiles, profile, store, scenario,
                             job, reader, outputThread, requireNotNull(soakImages), images, requireNotNull(soakReport),
@@ -674,10 +699,7 @@ class OwnedPlaybackControllerAndroidTest {
             target.onEvent(PlayerEvent.OnSourceStreamSelected(playableB))
             phase.put("afterDispatchHandoff", retryHandoffSnapshot(target, outgoing))
         }
-        await(target, "source B creates a replacement Exo") {
-            target.exoPlayer != null && target.exoPlayer !== outgoing
-        }
-        val replacement = onMain { requireNotNull(target.exoPlayer) }
+        var observedReplacement: androidx.media3.exoplayer.ExoPlayer? = null
         val observedText = mutableListOf<String>()
         val observedTextSelections = mutableListOf<Boolean>()
         var renderedReplacementFrame = false
@@ -693,19 +715,28 @@ class OwnedPlaybackControllerAndroidTest {
                 observations.put(playbackSnapshot(target, URL_B).put("event", "cues").put("cueEventText", text))
             }
         }
-        onMain { replacement.addListener(listener) }
         try {
-            onMain {
-                phase.put("initialNewPlayer", playbackSnapshot(target, URL_B))
-                assertTrue(outgoing.isReleased)
-                assertEquals(URL_B, target.getCurrentStreamUrl())
-                assertTrue("Initial source B position must preserve the session.", kotlin.math.abs(replacement.currentPosition - position) <= 2_000L)
-                assertFalse("Source change must initially preserve pause intent.", replacement.playWhenReady)
-                observedTextSelections += replacement.currentTracks.isTypeSelected(C.TRACK_TYPE_TEXT)
-                observedText += cueText(replacement)
-                replacement.volume = 0f
-                replacement.setVideoSurface(reader.surface)
+            await(target, "source B creates a replacement Exo") {
+                val replacement = target.exoPlayer
+                if (replacement == null || replacement === outgoing) false
+                else {
+                    // Bind in the same Main turn that first observes the new player. Extra
+                    // round trips let a paused decoder start on its placeholder surface.
+                    observedReplacement = replacement
+                    replacement.addListener(listener)
+                    phase.put("initialNewPlayer", playbackSnapshot(target, URL_B))
+                    assertTrue(outgoing.isReleased)
+                    assertEquals(URL_B, target.getCurrentStreamUrl())
+                    assertTrue("Initial source B position must preserve the session.", kotlin.math.abs(replacement.currentPosition - position) <= 2_000L)
+                    assertFalse("Source change must initially preserve pause intent.", replacement.playWhenReady)
+                    observedTextSelections += replacement.currentTracks.isTypeSelected(C.TRACK_TYPE_TEXT)
+                    observedText += cueText(replacement)
+                    replacement.volume = 0f
+                    replacement.setVideoSurface(reader.surface)
+                    true
+                }
             }
+            val replacement = requireNotNull(observedReplacement)
             await(target, "source B restores actual position, Turkish input and Off") {
                 replacement.videoDecoderCounters?.ensureUpdated()
                 target.exoPlayer === replacement && replacement.playbackState == Player.STATE_READY &&
@@ -755,8 +786,28 @@ class OwnedPlaybackControllerAndroidTest {
                 assertNull(target.firstWatchCapture)
                 phase.put("passed", true)
             }
+        } catch (failure: Throwable) {
+            runCatching {
+                onMain {
+                    val replacement = observedReplacement
+                    replacement?.videoDecoderCounters?.ensureUpdated()
+                    val renderedBuffers = replacement?.videoDecoderCounters?.renderedOutputBufferCount ?: 0
+                    phase.put("lastFrameConditions", JSONObject()
+                        .put("replacementObserved", replacement != null)
+                        .put("replacementStillCurrent", replacement != null && target.exoPlayer === replacement)
+                        .put("newPlayerRenderedFrame", renderedReplacementFrame)
+                        .put("controllerHasRenderedFirstFrame", target.hasRenderedFirstFrame)
+                        .put("videoRenderedBuffers", renderedBuffers)
+                        .put("hasRenderedBuffer", renderedBuffers > 0)
+                        .put("surfaceImagesBefore", imagesBefore)
+                        .put("surfaceImagesNow", images.get())
+                        .put("newSurfaceImage", images.get() > imagesBefore)
+                        .put("playback", playbackSnapshot(target, URL_B)))
+                }
+            }.onFailure(failure::addSuppressed)
+            throw failure
         } finally {
-            onMain { replacement.removeListener(listener) }
+            onMain { observedReplacement?.removeListener(listener) }
         }
     }
 
@@ -1583,7 +1634,7 @@ class OwnedPlaybackControllerAndroidTest {
 
     private fun createController(template: PlayerRuntimeController, resolver: DirectDebridResolver,
         factory: PlayerMediaSourceFactory, progress: OwnedProgress, profile: Int, scope: CoroutineScope,
-        catalog: OwnedNextPlaybackCatalog? = null): PlayerRuntimeController = PlayerRuntimeController(
+        catalog: OwnedNextPlaybackCatalog? = null, sourceRetry: OwnedSourceRetryRepository? = null): PlayerRuntimeController = PlayerRuntimeController(
         context = template.context,
         watchProgressRepository = progress,
         progressWriteAuthority = PlayerProgressWriteAuthority(),
@@ -1592,7 +1643,7 @@ class OwnedPlaybackControllerAndroidTest {
                 flowOf(NetworkResult.Error("Owned fixture has no external metadata."))
             override fun getCachedMeta(type: String, id: String): Meta? = null
         },
-        streamRepository = catalog?.streams ?: template.streamRepository,
+        streamRepository = sourceRetry ?: catalog?.streams ?: template.streamRepository,
         addonRepository = template.addonRepository,
         pluginManager = template.pluginManager,
         subtitleRepository = object : SubtitleRepository {

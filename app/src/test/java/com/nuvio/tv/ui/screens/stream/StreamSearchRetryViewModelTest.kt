@@ -34,6 +34,10 @@ import com.nuvio.tv.domain.model.DebridStreamPreferences
 import com.nuvio.tv.domain.model.DebridStreamVisualTag
 import com.nuvio.tv.domain.model.SourceSearchDiagnostics
 import com.nuvio.tv.domain.model.SourceSearchReason
+import com.nuvio.tv.domain.model.SourceProviderOutcome
+import com.nuvio.tv.domain.model.SourceProviderStatus
+import com.nuvio.tv.domain.model.SourceConfigurationChangedException
+import com.nuvio.tv.data.local.StreamAutoPlayMode
 import com.nuvio.tv.domain.model.Stream
 import com.nuvio.tv.domain.model.StreamBadge
 import com.nuvio.tv.domain.model.StreamBehaviorHints
@@ -272,7 +276,7 @@ class StreamSearchRetryViewModelTest {
             assertEquals("Unable to fetch sources", failed.error)
             assertEquals(0, searches)
 
-            fixture.vm.onEvent(StreamScreenEvent.OnRetry)
+            fixture.vm.onEvent(StreamScreenEvent.OnRefresh)
             runCurrent()
             assertEquals(1, searches)
             assertEquals(2, settingsReads)
@@ -458,7 +462,7 @@ class StreamSearchRetryViewModelTest {
         } finally { fixture.close() }
     }
 
-    @Test fun `unexpected source failure keeps usable rows and exposes an error that retry replaces`() = runTest {
+    @Test fun `unexpected source failure keeps usable rows until an explicit full refresh`() = runTest {
         val failFirstSearch = CompletableDeferred<Unit>()
         val admitted = source()
         val recovered = admitted.copy(name = "Recovered after failure")
@@ -483,7 +487,7 @@ class StreamSearchRetryViewModelTest {
             assertEquals(listOf(admitted), fixture.vm.uiState.value.filteredStreams)
             assertEquals("Unable to fetch sources", fixture.vm.uiState.value.error)
             assertNull(fixture.vm.uiState.value.autoPlayStream)
-            fixture.vm.onEvent(StreamScreenEvent.OnRetry)
+            fixture.vm.onEvent(StreamScreenEvent.OnRefresh)
             runCurrent()
             assertEquals(2, searches)
             assertNull(fixture.vm.uiState.value.error)
@@ -648,7 +652,7 @@ class StreamSearchRetryViewModelTest {
         }
     }
 
-    @Test fun `explicit retry replaces a cached provider failure with a fresh successful search`() = runTest {
+    @Test fun `unidentified cached provider failure requires explicit full refresh`() = runTest {
         val cache = StreamSearchSessionCache(scope = backgroundScope, nowMs = { 0L })
         var searches = 0
         val source = source()
@@ -664,8 +668,11 @@ class StreamSearchRetryViewModelTest {
             runCurrent()
             assertTrue(fixture.vm.uiState.value.allStreams.isEmpty())
             assertTrue(fixture.vm.uiState.value.addonStreams.single().searchDiagnostics!!.hasProviderSearchIssue)
-
             fixture.vm.onEvent(StreamScreenEvent.OnRetry)
+            runCurrent()
+            assertEquals("An unidentified provider must never silently perform a full retry", 1, searches)
+
+            fixture.vm.onEvent(StreamScreenEvent.OnRefresh)
             runCurrent()
 
             assertEquals(listOf(source), fixture.vm.uiState.value.filteredStreams)
@@ -793,6 +800,283 @@ class StreamSearchRetryViewModelTest {
             assertFalse(state.showDirectAutoPlayOverlay)
         } finally { fixture.close() }
     }
+
+    @Test fun `selective retry retains expanded rows filter and consumed autoplay without another full search`() = runTest {
+        val finishRetry = CompletableDeferred<Unit>()
+        val rows = (0 until 250).map { index -> source().copy(name = "Source $index", url = "https://fixture.invalid/$index.mkv") }
+        val recovered = source().copy(name = "Recovered provider source", url = "https://fixture.invalid/recovered.mkv")
+        var searches = 0
+        var retries = 0
+        val initial = AddonStreams("Fixture", null, rows, retryDiagnostics(SourceProviderStatus.TEMPORARY_FAILURE))
+        val repository = mockk<StreamRepository>(relaxed = true) {
+            every { getStreamsFromAllAddons(any(), any(), any(), any(), any()) } answers {
+                searches++
+                flowOf(NetworkResult.Success(listOf(initial)))
+            }
+            every { retryFailedProviders(any(), any(), any(), any()) } answers {
+                retries++
+                flow {
+                    emit(NetworkResult.Success(listOf(initial.copy(searchDiagnostics = retryDiagnostics(SourceProviderStatus.RUNNING)))))
+                    finishRetry.await()
+                    emit(NetworkResult.Success(listOf(initial.copy(streams = rows + recovered,
+                        searchDiagnostics = retryDiagnostics(SourceProviderStatus.SUCCEEDED)))))
+                }
+            }
+        }
+        val fixture = Fixture(repository,
+            playerSettingsFlow = flowOf(PlayerSettings(streamAutoPlayMode = StreamAutoPlayMode.FIRST_STREAM, streamAutoPlayTimeoutSeconds = 0)),
+            arguments = mapOf("profileId" to "1", "videoId" to "fixture", "contentType" to "movie",
+                "title" to "Fixture", "manualSelection" to "false"))
+        try {
+            runCurrent()
+            fixture.vm.onEvent(StreamScreenEvent.OnAutoPlayConsumed)
+            fixture.vm.onEvent(StreamScreenEvent.OnAddonFilterSelected("Fixture"))
+            fixture.vm.expandFilteredStreamsIfNeeded()
+            assertEquals(rows.take(200), fixture.vm.uiState.value.filteredStreams)
+            fixture.vm.onEvent(StreamScreenEvent.OnRetry)
+            fixture.vm.onEvent(StreamScreenEvent.OnRetry)
+            runCurrent()
+            assertEquals(1, retries)
+            assertEquals(1, searches)
+            assertTrue(fixture.vm.uiState.value.isRetryingFailedProviders)
+            assertFalse(fixture.vm.uiState.value.isLoading)
+            assertEquals("Fixture", fixture.vm.uiState.value.selectedAddonFilter)
+            assertEquals(rows.take(200), fixture.vm.uiState.value.filteredStreams)
+            finishRetry.complete(Unit)
+            runCurrent()
+            val state = fixture.vm.uiState.value
+            assertEquals(rows + recovered, state.allStreams)
+            assertEquals(rows.take(200), state.filteredStreams)
+            assertEquals("Fixture", state.selectedAddonFilter)
+            assertFalse(state.isRetryingFailedProviders)
+            assertNull(state.autoPlayStream)
+            assertNull(state.autoPlayPlaybackInfo)
+            assertFalse(state.showDirectAutoPlayOverlay)
+        } finally { finishRetry.complete(Unit); fixture.close() }
+    }
+
+    @Test fun `expired selective retry keeps rows and requires explicit refresh all`() = runTest {
+        var searches = 0
+        var retries = 0
+        val row = source()
+        val repository = mockk<StreamRepository>(relaxed = true) {
+            every { getStreamsFromAllAddons(any(), any(), any(), any(), any()) } answers {
+                searches++
+                flowOf(NetworkResult.Success(listOf(AddonStreams("Fixture", null, listOf(row),
+                    retryDiagnostics(if (searches == 1) SourceProviderStatus.TEMPORARY_FAILURE else SourceProviderStatus.SUCCEEDED)))))
+            }
+            every { retryFailedProviders(any(), any(), any(), any()) } answers {
+                retries++
+                flowOf(NetworkResult.Error("expired fixture", NetworkResult.SOURCE_SEARCH_SESSION_EXPIRED_CODE))
+            }
+        }
+        val fixture = Fixture(repository)
+        try {
+            runCurrent()
+            fixture.vm.onEvent(StreamScreenEvent.OnAddonFilterSelected("Fixture"))
+            fixture.vm.onEvent(StreamScreenEvent.OnRetry)
+            runCurrent()
+            val state = fixture.vm.uiState.value
+            assertTrue(state.retrySessionUnavailable)
+            assertFalse(state.isRetryingFailedProviders)
+            assertEquals(listOf(row), state.filteredStreams)
+            assertEquals("Fixture", state.selectedAddonFilter)
+            assertNull(state.error)
+            fixture.vm.onEvent(StreamScreenEvent.OnRetry)
+            runCurrent()
+            assertEquals(1, retries)
+            assertEquals(1, searches)
+            fixture.vm.onEvent(StreamScreenEvent.OnRefresh)
+            runCurrent()
+            assertEquals(2, searches)
+            assertFalse(fixture.vm.uiState.value.retrySessionUnavailable)
+            assertNull(fixture.vm.uiState.value.autoPlayStream)
+        } finally { fixture.close() }
+    }
+
+    @Test fun `interim failed or empty provider progress cannot consume initial instant autoplay`() = runTest {
+        for (status in listOf(SourceProviderStatus.TEMPORARY_FAILURE, SourceProviderStatus.EMPTY)) {
+            val finish = CompletableDeferred<Unit>()
+            val row = source()
+            val repository = mockk<StreamRepository>(relaxed = true) {
+                every { getStreamsFromAllAddons(any(), any(), any(), any(), any()) } returns flow {
+                    emit(NetworkResult.Success(listOf(
+                        AddonStreams("Finished provider", null, emptyList(), retryDiagnostics(status)),
+                        AddonStreams("Fixture", null, emptyList(), retryDiagnostics(SourceProviderStatus.RUNNING)))))
+                    finish.await()
+                    emit(NetworkResult.Success(listOf(AddonStreams("Fixture", null, listOf(row), retryDiagnostics(SourceProviderStatus.SUCCEEDED)))))
+                }
+            }
+            val fixture = Fixture(repository,
+                playerSettingsFlow = flowOf(PlayerSettings(streamAutoPlayMode = StreamAutoPlayMode.FIRST_STREAM, streamAutoPlayTimeoutSeconds = 0)),
+                arguments = mapOf("profileId" to "1", "videoId" to "fixture", "contentType" to "movie",
+                    "title" to "Fixture", "manualSelection" to "false"))
+            try {
+                runCurrent()
+                assertNull(fixture.vm.uiState.value.autoPlayStream)
+                assertTrue("Pending providers keep initial discovery active", fixture.vm.uiState.value.showDirectAutoPlayOverlay)
+                finish.complete(Unit)
+                runCurrent()
+                assertEquals("A later valid provider still participates in initial autoplay", row, fixture.vm.uiState.value.autoPlayStream)
+            } finally { finish.complete(Unit); fixture.close() }
+        }
+    }
+
+    @Test fun `a fast failed provider cannot retry until the slower discovery collector settles`() = runTest {
+        val finishSlowProvider = CompletableDeferred<Unit>()
+        val initial = AddonStreams("Fixture", null, listOf(source()), retryDiagnostics(SourceProviderStatus.TEMPORARY_FAILURE))
+        val slow = AddonStreams("Slow", null, listOf(source().copy(addonName = "Slow", url = "https://fixture.invalid/slow.mp4")),
+            retryDiagnostics(SourceProviderStatus.SUCCEEDED))
+        var retries = 0
+        val repository = mockk<StreamRepository>(relaxed = true) {
+            every { getStreamsFromAllAddons(any(), any(), any(), any(), any()) } returns flow {
+                // A plugin can still be pending even when the published group's own report is complete.
+                emit(NetworkResult.Success(listOf(initial)))
+                finishSlowProvider.await()
+                emit(NetworkResult.Success(listOf(initial, slow)))
+            }
+            every { retryFailedProviders(any(), any(), any(), any()) } answers {
+                retries++
+                flowOf(NetworkResult.Success(listOf(initial.copy(searchDiagnostics = retryDiagnostics(SourceProviderStatus.SUCCEEDED)), slow)))
+            }
+        }
+        val fixture = Fixture(repository)
+        try {
+            runCurrent()
+            assertFalse(fixture.vm.uiState.value.searchSettled)
+            assertEquals(listOf(source()), fixture.vm.uiState.value.filteredStreams)
+            fixture.vm.onEvent(StreamScreenEvent.OnRetry)
+            runCurrent()
+            assertEquals(0, retries)
+            finishSlowProvider.complete(Unit)
+            runCurrent()
+            assertTrue(fixture.vm.uiState.value.searchSettled)
+            fixture.vm.onEvent(StreamScreenEvent.OnRetry)
+            runCurrent()
+            assertEquals(1, retries)
+            assertEquals(2, fixture.vm.uiState.value.filteredStreams.size)
+        } finally { finishSlowProvider.complete(Unit); fixture.close() }
+    }
+
+    @Test fun `fast selective retry bypasses the bounded thirty second autoplay wait`() = runTest {
+        val initial = AddonStreams("Fixture", null, listOf(source()), retryDiagnostics(SourceProviderStatus.TEMPORARY_FAILURE))
+        val recovered = source().copy(name = "Fast recovered source", url = "https://fixture.invalid/fast.mp4")
+        val repository = mockk<StreamRepository>(relaxed = true) {
+            every { getStreamsFromAllAddons(any(), any(), any(), any(), any()) } returns flowOf(NetworkResult.Success(listOf(initial)))
+            every { retryFailedProviders(any(), any(), any(), any()) } returns flowOf(NetworkResult.Success(listOf(
+                initial.copy(streams = listOf(source(), recovered), searchDiagnostics = retryDiagnostics(SourceProviderStatus.SUCCEEDED)))))
+        }
+        val fixture = Fixture(repository, playerSettingsFlow = flowOf(PlayerSettings(
+            streamAutoPlayMode = StreamAutoPlayMode.FIRST_STREAM, streamAutoPlayTimeoutSeconds = 30)))
+        try {
+            runCurrent()
+            val before = testScheduler.currentTime
+            fixture.vm.onEvent(StreamScreenEvent.OnRetry)
+            runCurrent()
+            assertEquals("A manual retry must settle without advancing the autoplay timer", before, testScheduler.currentTime)
+            assertFalse(fixture.vm.uiState.value.isRetryingFailedProviders)
+            assertTrue(fixture.vm.uiState.value.searchSettled)
+            assertEquals(listOf(source(), recovered), fixture.vm.uiState.value.filteredStreams)
+            assertNull(fixture.vm.uiState.value.autoPlayStream)
+            assertFalse(fixture.vm.uiState.value.showDirectAutoPlayOverlay)
+        } finally { fixture.close() }
+    }
+
+    @Test fun `provider retry progress settles while separate background source preparation remains pending`() = runTest {
+        val preparation = CompletableDeferred<Unit>()
+        val candidate = source().copy(url = null, infoHash = "a".repeat(40),
+            debridCacheStatus = StreamDebridCacheStatus("torbox", "TorBox", StreamDebridCacheState.CACHED))
+        val initial = AddonStreams("Fixture", null, listOf(candidate), retryDiagnostics(SourceProviderStatus.TEMPORARY_FAILURE))
+        var preparations = 0
+        val preparer = mockk<DirectDebridStreamPreparer>(relaxed = true) {
+            coEvery { prepare(any(), any(), any(), any(), any(), any(), any()) } coAnswers {
+                preparations++
+                preparation.await()
+            }
+        }
+        val repository = mockk<StreamRepository>(relaxed = true) {
+            every { getStreamsFromAllAddons(any(), any(), any(), any(), any()) } returns flowOf(NetworkResult.Success(listOf(initial)))
+            every { retryFailedProviders(any(), any(), any(), any()) } returns flowOf(NetworkResult.Success(listOf(
+                initial.copy(searchDiagnostics = retryDiagnostics(SourceProviderStatus.SUCCEEDED)))))
+        }
+        val fixture = Fixture(repository, preparer = preparer,
+            playerSettingsFlow = flowOf(PlayerSettings(streamAutoPlayTimeoutSeconds = 30)))
+        try {
+            runCurrent()
+            fixture.vm.onEvent(StreamScreenEvent.OnRetry)
+            runCurrent()
+            assertEquals(2, preparations)
+            assertFalse("Provider progress does not wait for independent source preparation", fixture.vm.uiState.value.isRetryingFailedProviders)
+            assertTrue(fixture.vm.uiState.value.searchSettled)
+            assertFalse(preparation.isCompleted)
+            assertEquals(listOf(candidate), fixture.vm.uiState.value.filteredStreams)
+        } finally { preparation.complete(Unit); fixture.close() }
+    }
+
+    @Test fun `credential rotation and provider removal during title retry clear obsolete rows and explicit refresh recovers`() = runTest {
+        for (providerRemoved in listOf(false, true)) {
+            val finishRetry = CompletableDeferred<Unit>()
+            val credentials = AtomicLong(1L)
+            val initial = AddonStreams("Fixture", null, listOf(source()), retryDiagnostics(SourceProviderStatus.TEMPORARY_FAILURE))
+            val obsolete = source().copy(name = "Obsolete provider target", badges = listOf(StreamBadge("Obsolete provider badge")))
+            val restored = source().copy(name = "Current refreshed source", url = "https://fixture.invalid/current.mp4")
+            var searches = 0
+            val repository = mockk<StreamRepository>(relaxed = true) {
+                every { getStreamsFromAllAddons(any(), any(), any(), any(), any()) } answers {
+                    searches++
+                    flowOf(NetworkResult.Success(listOf(if (searches == 1) initial else initial.copy(streams = listOf(restored),
+                        searchDiagnostics = retryDiagnostics(SourceProviderStatus.SUCCEEDED)))))
+                }
+                every { retryFailedProviders(any(), any(), any(), any()) } returns flow {
+                    emit(NetworkResult.Success(listOf(initial.copy(searchDiagnostics = retryDiagnostics(SourceProviderStatus.RUNNING)))))
+                    finishRetry.await()
+                    if (providerRemoved) throw SourceConfigurationChangedException()
+                    emit(NetworkResult.Success(listOf(initial.copy(streams = listOf(obsolete),
+                        searchDiagnostics = retryDiagnostics(SourceProviderStatus.SUCCEEDED)))))
+                }
+            }
+            val fixture = Fixture(repository, credentialRevision = credentials)
+            try {
+                runCurrent()
+                fixture.vm.onEvent(StreamScreenEvent.OnRetry)
+                runCurrent()
+                assertTrue(fixture.vm.uiState.value.isRetryingFailedProviders)
+                assertEquals(listOf(source()), fixture.vm.uiState.value.filteredStreams)
+                if (!providerRemoved) credentials.incrementAndGet()
+                finishRetry.complete(Unit)
+                runCurrent()
+                val cleared = fixture.vm.uiState.value
+                assertTrue(cleared.allStreams.isEmpty())
+                assertTrue(cleared.filteredStreams.isEmpty())
+                assertTrue(cleared.addonStreams.isEmpty())
+                assertTrue(cleared.sourceChips.isEmpty())
+                assertTrue(cleared.availableAddons.isEmpty())
+                assertFalse(cleared.isRetryingFailedProviders)
+                assertFalse(cleared.isLoading)
+                assertFalse(cleared.retrySessionUnavailable)
+                assertNull(cleared.sourceResolutionFailure)
+                assertNull(cleared.sourceFailedStreamKey)
+                assertNull(cleared.autoPlayStream)
+                assertNull(cleared.autoPlayPlaybackInfo)
+                assertFalse(cleared.showDirectAutoPlayOverlay)
+                fixture.vm.onEvent(StreamScreenEvent.OnResume)
+                runCurrent()
+                assertEquals("Ownership loss requires a deliberate new search", 1, searches)
+                fixture.vm.onEvent(StreamScreenEvent.OnRefresh)
+                runCurrent()
+                assertEquals(2, searches)
+                assertEquals(listOf(restored), fixture.vm.uiState.value.filteredStreams)
+                assertNull(fixture.vm.uiState.value.autoPlayStream)
+                assertNull(fixture.vm.uiState.value.autoPlayPlaybackInfo)
+            } finally { finishRetry.complete(Unit); fixture.close() }
+        }
+    }
+
+    private fun retryDiagnostics(status: SourceProviderStatus) = SourceSearchDiagnostics(
+        providers = 1, completed = if (status == SourceProviderStatus.RUNNING) 0 else 1,
+        failed = if (status == SourceProviderStatus.TEMPORARY_FAILURE) 1 else 0,
+        complete = status != SourceProviderStatus.RUNNING,
+        providerOutcomes = listOf(SourceProviderOutcome("fixture-provider", status)))
 
     private fun repository(cache: StreamSearchSessionCache, results: () -> List<AddonStreams>): StreamRepository =
         mockk(relaxed = true) {

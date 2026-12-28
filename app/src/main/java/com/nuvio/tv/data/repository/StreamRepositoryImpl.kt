@@ -6,7 +6,7 @@ import com.google.gson.Gson
 import com.nuvio.tv.core.logging.urlForLog
 import com.nuvio.tv.R
 import com.nuvio.tv.core.network.NetworkResult
-import com.nuvio.tv.core.network.safeApiCall
+import com.nuvio.tv.core.network.OriginCooldown
 import com.nuvio.tv.core.express.ExpressAddonAdapter
 import com.nuvio.tv.core.express.ExpressMediaRequest
 import com.nuvio.tv.core.debrid.NativeDebridLibraryRequest
@@ -32,6 +32,11 @@ import com.nuvio.tv.domain.model.ProxyHeaders
 import com.nuvio.tv.domain.model.ScraperInfo
 import com.nuvio.tv.domain.model.Stream
 import com.nuvio.tv.domain.model.StreamBehaviorHints
+import com.nuvio.tv.domain.model.SourceProviderOutcome
+import com.nuvio.tv.domain.model.SourceConfigurationChangedException
+import com.nuvio.tv.domain.model.SourceProviderStatus
+import com.nuvio.tv.domain.model.SourceSearchDiagnostics
+import com.nuvio.tv.domain.model.SourceSearchReason
 import com.nuvio.tv.core.streams.supportsStreamResource
 import com.nuvio.tv.domain.model.enabledAddons
 import com.nuvio.tv.domain.repository.AddonRepository
@@ -57,8 +62,8 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.sync.withPermit
+import okio.ByteString.Companion.encodeUtf8
 import java.net.URLEncoder
-import java.security.MessageDigest
 import javax.inject.Inject
 
 private const val TAG = "StreamRepositoryImpl"
@@ -74,9 +79,12 @@ class StreamRepositoryImpl @Inject constructor(
     private val debridStreamPresentation: DebridStreamPresentation,
     private val localDebridAvailabilityService: LocalDebridAvailabilityService,
     private val serverStreams: ServerStreams,
-    private val expressAdapter: ExpressAddonAdapter? = null
+    private val expressAdapter: ExpressAddonAdapter? = null,
+    addonOriginCooldown: OriginCooldown = OriginCooldown()
 ) : StreamRepository {
     private val streamSearchSessions = StreamSearchSessionCache()
+    private val addonRequestPolicy = StreamProviderRequestPolicy(cooldowns = addonOriginCooldown)
+    private val gson = Gson()
     private val localPluginSearchPaused = MutableStateFlow(false)
     private val availabilityPermits = Semaphore(2)
 
@@ -109,7 +117,10 @@ class StreamRepositoryImpl @Inject constructor(
         val groupPluginsByRepository: Boolean,
         val pluginRepositories: List<PluginRepository>,
         val debridSettings: DebridSettings,
-        val discoverySettings: DebridSettings
+        val discoverySettings: DebridSettings,
+        val serverRevision: Int,
+        val sourceIds: Map<Addon, String>,
+        val expressConfiguration: List<Pair<Addon, String?>>
     )
 
     override fun getStreamsFromAllAddons(
@@ -118,18 +129,20 @@ class StreamRepositoryImpl @Inject constructor(
         season: Int?,
         episode: Int?,
         forceRefresh: Boolean
-    ): Flow<NetworkResult<List<AddonStreams>>> = flow {
+    ): Flow<NetworkResult<List<AddonStreams>>> = observeStreams(type, videoId, season, episode, forceRefresh, retryOnly = false)
+
+    override fun retryFailedProviders(type: String, videoId: String, season: Int?, episode: Int?): Flow<NetworkResult<List<AddonStreams>>> =
+        observeStreams(type, videoId, season, episode, forceRefresh = false, retryOnly = true)
+
+    private fun observeStreams(type: String, videoId: String, season: Int?, episode: Int?,
+        forceRefresh: Boolean, retryOnly: Boolean): Flow<NetworkResult<List<AddonStreams>>> = flow {
         try {
             val sourceConfiguration = captureSourceConfiguration()
             val libraryRequest = NativeDebridLibraryRequest(type, videoId, season, episode)
             val isNativeServerRequest = serverStreams.isNativeRequest(videoId)
             val requestKey = buildStreamSearchRequestKey(sourceConfiguration, type, videoId, season, episode)
 
-            val rawResults = streamSearchSessions.observe(
-                key = requestKey,
-                forceRefresh = forceRefresh
-            ) {
-                fetchStreamsFromAllSources(
+            fun fetch(previousResults: List<AddonStreams>? = null) = fetchStreamsFromAllSources(
                     type = type,
                     videoId = videoId,
                     season = season,
@@ -139,9 +152,14 @@ class StreamRepositoryImpl @Inject constructor(
                     hasCompatiblePlugins = !isNativeServerRequest &&
                         sourceConfiguration.pluginsEnabled &&
                         sourceConfiguration.enabledScrapers.any { scraper -> scraper.supportsType(type) },
-                    serverSources = serverStreams.sources(type, videoId, season, episode, forceRefresh)
+                    serverSources = if (previousResults != null) emptyList() else
+                        serverStreams.sources(type, videoId, season, episode, forceRefresh),
+                    previousResults = previousResults
                 )
-            }
+            val rawResults = if (retryOnly) streamSearchSessions.retry(requestKey,
+                canRetry = { groups -> groups.any { it.searchDiagnostics?.retryableProviderCount()?.let { count -> count > 0 } == true } },
+                producer = { fetch(it) })
+            else streamSearchSessions.observe(requestKey, forceRefresh) { fetch() }
             val episodeRequest = com.nuvio.tv.core.debrid.EpisodeSourcePolicy.isEpisodeRequest(type, episode)
             emitAll(channelFlow {
                 val snapshotMutex = Mutex()
@@ -161,9 +179,9 @@ class StreamRepositoryImpl @Inject constructor(
                         }
                     } else groups
                     latestAnnotated = fresh
-                    val byAddon = fresh.associateBy { it.addonName }
+                    val byAddon = fresh.associateBy { it.sourceId ?: it.addonName }
                     val current = latestRaw.map { raw ->
-                        raw.copy(streams = byAddon[raw.addonName]?.streams ?: raw.streams)
+                        raw.copy(streams = byAddon[raw.sourceId ?: raw.addonName]?.streams ?: raw.streams)
                     }
                     val presented = presentStreams(current, sourceConfiguration.debridSettings, episodeRequest)
                     requireCurrentSourceConfiguration(sourceConfiguration)
@@ -223,7 +241,7 @@ class StreamRepositoryImpl @Inject constructor(
             })
             requireCurrentSourceConfiguration(sourceConfiguration)
         } catch (_: StaleSourceConfiguration) {
-            throw CancellationException("The active viewer or connected service changed.")
+            throw SourceConfigurationChangedException()
         }
     }
 
@@ -247,7 +265,7 @@ class StreamRepositoryImpl @Inject constructor(
             requireCurrentSourceConfiguration(sourceConfiguration)
             return presented
         } catch (_: StaleSourceConfiguration) {
-            throw CancellationException("The active viewer or connected service changed.")
+            throw SourceConfigurationChangedException()
         }
     }
 
@@ -276,7 +294,14 @@ class StreamRepositoryImpl @Inject constructor(
                     (!discoveryOnly || current.forStreamDiscovery() != snapshot.discoverySettings)
             } ||
             debridSettingsDataStore.activeProfileSelectionRevision != snapshot.profileSelectionRevision ||
-            debridSettingsDataStore.activeCredentialRevision != snapshot.credentialRevision) {
+            debridSettingsDataStore.activeCredentialRevision != snapshot.credentialRevision ||
+            addonRepository.getInstalledAddons().first().enabledAddons() != snapshot.addons ||
+            pluginManager.pluginsEnabled.first() != snapshot.pluginsEnabled ||
+            (snapshot.pluginsEnabled && (pluginManager.enabledScrapers.first() != snapshot.enabledScrapers ||
+                pluginManager.groupStreamsByRepository.first() != snapshot.groupPluginsByRepository)) ||
+            (snapshot.groupPluginsByRepository && pluginManager.repositories.first() != snapshot.pluginRepositories) ||
+            serverStreams.revision != snapshot.serverRevision ||
+            snapshot.expressConfiguration.any { (addon, revision) -> expressConfigurationIdentity(addon) != revision }) {
             throw StaleSourceConfiguration()
         }
     }
@@ -299,10 +324,12 @@ class StreamRepositoryImpl @Inject constructor(
             enabledScrapers = sourceConfiguration.enabledScrapers,
             groupPluginsByRepository = sourceConfiguration.groupPluginsByRepository,
             pluginRepositories = sourceConfiguration.pluginRepositories,
-            debridDiscoveryConfiguration = Gson().toJson(
+            debridDiscoveryConfiguration = gson.toJson(
                 sourceConfiguration.discoverySettings.withoutRawCredentials()
-            ),
-            serverRevision = serverStreams.revision,
+            ) + sourceConfiguration.expressConfiguration.joinToString { (addon, revision) ->
+                "${sourceConfiguration.sourceIds.getValue(addon)}:$revision"
+            },
+            serverRevision = sourceConfiguration.serverRevision,
             nativeScopeRevision = "${sourceConfiguration.profileSelectionRevision}:${sourceConfiguration.credentialRevision}"
         )
     )
@@ -335,7 +362,11 @@ class StreamRepositoryImpl @Inject constructor(
                 groupPluginsByRepository = groupPluginsByRepository,
                 pluginRepositories = pluginRepositories,
                 debridSettings = debridSettings,
-                discoverySettings = debridSettings.forStreamDiscovery()
+                discoverySettings = debridSettings.forStreamDiscovery(),
+                serverRevision = serverStreams.revision,
+                sourceIds = addons.associateWith(::addonIdentity),
+                expressConfiguration = addons.filter { expressAdapter?.isExpress(it) == true }
+                    .map { addon -> addon to expressConfigurationIdentity(addon) }
             )
         }
     }
@@ -349,16 +380,23 @@ class StreamRepositoryImpl @Inject constructor(
         sourceConfiguration: StreamSourceConfigurationSnapshot,
         addons: List<Addon>,
         hasCompatiblePlugins: Boolean,
-        serverSources: List<ServerStreamSource>
+        serverSources: List<ServerStreamSource>,
+        previousResults: List<AddonStreams>? = null
     ): Flow<NetworkResult<List<AddonStreams>>> = flow {
-        emit(NetworkResult.Loading)
+        val retryIds = previousResults.orEmpty().flatMap { it.searchDiagnostics?.providerOutcomes.orEmpty() }
+            .filter { it.canRetry() }.map { it.providerId }.toSet()
+        if (previousResults == null) emit(NetworkResult.Loading)
 
         try {
             requireCurrentDiscoveryConfiguration(sourceConfiguration)
             // Filter addons that support streams for this type and id
             val streamAddons = addons.filter { addon ->
-                addon.supportsStreamResource(type, videoId)
+                val addonId = sourceConfiguration.sourceIds.getValue(addon)
+                addon.supportsStreamResource(type, videoId) && (previousResults == null || previousResults.any { group ->
+                    group.sourceId == addonId && group.searchDiagnostics?.providerOutcomes.orEmpty().any { it.providerId in retryIds }
+                })
             }
+            val expressSourceIds = streamAddons.filter { expressAdapter?.isExpress(it) == true }.mapTo(mutableSetOf()) { sourceConfiguration.sourceIds.getValue(it) }
 
             val attemptedAddonNames = streamAddons.map { it.displayName } + serverSources.map { it.name }
             val attemptedFailures = java.util.Collections.synchronizedList(
@@ -366,7 +404,30 @@ class StreamRepositoryImpl @Inject constructor(
             )
 
             // Accumulate results as they arrive
-            val accumulatedResults = mutableListOf<AddonStreams>()
+            val accumulatedResults = if (previousResults == null) {
+                streamAddons.mapTo(mutableListOf()) { addon ->
+                    val addonId = sourceConfiguration.sourceIds.getValue(addon)
+                    AddonStreams(addon.displayName, addon.logo, emptyList(),
+                        SourceSearchDiagnostics(providers = 1, complete = false,
+                            providerOutcomes = if (expressAdapter?.isExpress(addon) == true) emptyList() else
+                                listOf(SourceProviderOutcome(addonId, SourceProviderStatus.RUNNING))),
+                        sourceId = addonId)
+                }.apply {
+                    serverSources.forEach { source -> add(AddonStreams(source.name, null, emptyList(),
+                        SourceSearchDiagnostics(providers = 1, complete = false), sourceId = "server:${source.name.sha256()}")) }
+                }
+            } else previousResults.mapTo(mutableListOf()) { group ->
+                val report = group.searchDiagnostics
+                if (report == null) group else {
+                    val selected = report.providerOutcomes.any { it.providerId in retryIds }
+                    if (!selected && report.complete) group else group.copy(searchDiagnostics = report.copy(
+                        complete = !selected,
+                        providerOutcomes = if (!selected) report.providerOutcomes else report.providerOutcomes.map { outcome ->
+                            if (outcome.providerId in retryIds) outcome.copy(status = SourceProviderStatus.RUNNING) else outcome
+                        }))
+                }
+            }
+            if (previousResults != null) emit(NetworkResult.Success(accumulatedResults.toList()))
 
             coroutineScope {
                 // Channel to receive results as they complete
@@ -378,19 +439,32 @@ class StreamRepositoryImpl @Inject constructor(
 
                 // Launch addon jobs
                 streamAddons.forEach { addon ->
+                    val addonId = sourceConfiguration.sourceIds.getValue(addon)
+                    val inlineProviderId = if (addon.resources.any { it.name == "meta" }) inlineMetaIdentity(addon) else null
                     launch {
                         try {
                             requireCurrentDiscoveryConfiguration(sourceConfiguration)
                             if (expressAdapter?.isExpress(addon) == true) {
-                                val seen = mutableSetOf<Pair<String, String?>>()
-                                expressAdapter.searchProgressively(addon, ExpressMediaRequest(type, videoId, season, episode))
-                                    .collect { update ->
+                                val seen = mutableSetOf<StreamCandidateIdentity>()
+                                val request = ExpressMediaRequest(type, videoId, season, episode)
+                                val selected = previousResults?.firstOrNull { it.sourceId == addonId }
+                                    ?.searchDiagnostics?.providerOutcomes.orEmpty().filter { it.providerId in retryIds }.map { it.providerId }.toSet()
+                                val search = if (previousResults == null) expressAdapter.searchProgressively(addon, request)
+                                    else expressAdapter.retryProgressively(addon, request, selected)
+                                search.collect { update ->
                                         requireCurrentDiscoveryConfiguration(sourceConfiguration)
                                         val fresh = update.streams.filter { seen.add(it.dedupKey()) }.map {
                                             it.copy(addonName = addon.displayName, addonLogo = addon.logo)
                                         }
+                                        var diagnostics = update.report.diagnostics()
+                                        if (previousResults != null && diagnostics.complete && diagnostics.providerOutcomes.isEmpty()) {
+                                            diagnostics = diagnostics.copy(providerOutcomes = selected.map {
+                                                SourceProviderOutcome(it, SourceProviderStatus.PERMANENT_FAILURE,
+                                                    counts = mapOf(SourceSearchReason.REQUEST_FAILED to 1))
+                                            })
+                                        }
                                         resultChannel.send(AddonStreams(addon.displayName, addon.logo, fresh,
-                                            searchDiagnostics = update.report.diagnostics()))
+                                            searchDiagnostics = diagnostics, sourceId = addonId))
                                         if (update.report.complete && update.error != null) {
                                             attemptedFailures += StreamAttemptFailure(addon.displayName,
                                                 StreamFailureKind.REQUEST_FAILED, update.error)
@@ -398,48 +472,42 @@ class StreamRepositoryImpl @Inject constructor(
                                     }
                                 return@launch
                             }
-                            val streamsResult = getStreamsFromAddon(addon, type, videoId)
-                            when (streamsResult) {
-                                is NetworkResult.Success -> {
-                                    if (streamsResult.data.isNotEmpty()) {
-                                        val namedStreams = streamsResult.data.map {
-                                            it.copy(addonName = addon.displayName, addonLogo = addon.logo)
-                                        }
-                                        resultChannel.send(
-                                            AddonStreams(
-                                                addonName = addon.displayName,
-                                                addonLogo = addon.logo,
-                                                streams = namedStreams
-                                            )
-                                        )
-                                    } else {
-                                        // Stream endpoint returned empty - try inline
-                                        // streams from meta response as fallback.
-                                        val inlineStreams = fetchInlineStreamsFromMeta(
-                                            addon, type, videoId
-                                        )
-                                        if (inlineStreams.isNotEmpty()) {
-                                            resultChannel.send(
-                                                AddonStreams(
-                                                    addonName = addon.displayName,
-                                                    addonLogo = addon.logo,
-                                                    streams = inlineStreams
-                                                )
-                                            )
-                                        } else {
-                                            attemptedFailures += buildMissingStreamFailure(addon)
-                                        }
-                                    }
+                            val retryInlineOnly = previousResults?.any { group -> group.sourceId == addonId &&
+                                group.searchDiagnostics?.providerOutcomes.orEmpty().any { it.providerId == inlineProviderId && it.providerId in retryIds } } == true
+                            var streams: List<Stream>
+                            var outcome: SourceProviderOutcome
+                            if (retryInlineOnly) {
+                                val inline = fetchInlineStreamsFromMeta(addon, type, videoId, inlineProviderId ?: addonId)
+                                streams = inline.first
+                                outcome = inline.second ?: SourceProviderOutcome(inlineProviderId ?: addonId, SourceProviderStatus.PERMANENT_FAILURE)
+                            } else {
+                                val attempt = getOrdinaryAddonStreams(addon, type, videoId, addonId)
+                                val streamsResult = attempt.result
+                                outcome = attempt.outcome
+                                streams = (streamsResult as? NetworkResult.Success)?.data.orEmpty()
+                                if (streamsResult is NetworkResult.Success && streams.isEmpty()) {
+                                    val inline = fetchInlineStreamsFromMeta(addon, type, videoId, inlineProviderId ?: addonId)
+                                    streams = inline.first
+                                    if (inline.second != null) outcome = inline.second!!
                                 }
-                                is NetworkResult.Error -> {
-                                    attemptedFailures += buildAddonFailure(addon, streamsResult)
-                                }
-                                NetworkResult.Loading -> Unit
+                                if (streamsResult is NetworkResult.Error) attemptedFailures += buildAddonFailure(addon, streamsResult)
                             }
+                            if (streams.isEmpty() && outcome.status == SourceProviderStatus.SUCCEEDED) outcome = outcome.copy(status = SourceProviderStatus.EMPTY)
+                            resultChannel.send(AddonStreams(addon.displayName, addon.logo,
+                                streams,
+                                diagnosticsForOutcomes(listOf(outcome), streams.size), sourceId = addonId))
                         } catch (e: Exception) {
                             if (e is StaleSourceConfiguration) throw e
+                            if (e is SourceConfigurationChangedException) throw StaleSourceConfiguration()
                             if (e is CancellationException) throw e
                             Log.e(TAG, "Addon ${addon.name} failed: ${e.javaClass.simpleName}")
+                            val failedIds = previousResults?.firstOrNull { it.sourceId == addonId }
+                                ?.searchDiagnostics?.providerOutcomes.orEmpty().map { it.providerId }.filter { it in retryIds }
+                                .ifEmpty { listOf(addonId) }
+                            resultChannel.send(AddonStreams(addon.displayName, addon.logo, emptyList(),
+                                diagnosticsForOutcomes(failedIds.map { SourceProviderOutcome(it,
+                                    SourceProviderStatus.PERMANENT_FAILURE, counts = mapOf(SourceSearchReason.REQUEST_FAILED to 1)) }, 0),
+                                sourceId = addonId))
                             attemptedFailures += StreamAttemptFailure(
                                 addonName = addon.displayName,
                                 kind = StreamFailureKind.REQUEST_FAILED,
@@ -459,9 +527,10 @@ class StreamRepositoryImpl @Inject constructor(
                             requireCurrentDiscoveryConfiguration(sourceConfiguration)
                             val streams = source.load()
                             requireCurrentDiscoveryConfiguration(sourceConfiguration)
-                            if (streams.isNotEmpty()) {
-                                resultChannel.send(AddonStreams(addonName = source.name, addonLogo = null, streams = streams))
-                            } else {
+                            resultChannel.send(AddonStreams(addonName = source.name, addonLogo = null, streams = streams,
+                                searchDiagnostics = SourceSearchDiagnostics(providers = 1, completed = 1,
+                                    sourceCount = streams.size, complete = true), sourceId = "server:${source.name.sha256()}"))
+                            if (streams.isEmpty()) {
                                 attemptedFailures += StreamAttemptFailure(
                                     addonName = source.name,
                                     kind = StreamFailureKind.MISSING,
@@ -471,6 +540,9 @@ class StreamRepositoryImpl @Inject constructor(
                         } catch (e: Exception) {
                             if (e is StaleSourceConfiguration) throw e
                             if (e is CancellationException) throw e
+                            resultChannel.send(AddonStreams(source.name, null, emptyList(),
+                                SourceSearchDiagnostics(providers = 1, failed = 1, complete = true,
+                                    counts = mapOf(SourceSearchReason.REQUEST_FAILED to 1)), sourceId = "server:${source.name.sha256()}"))
                             attemptedFailures += StreamAttemptFailure(
                                 addonName = source.name,
                                 kind = StreamFailureKind.REQUEST_FAILED,
@@ -487,7 +559,7 @@ class StreamRepositoryImpl @Inject constructor(
                 launch {
                     try {
                         requireCurrentDiscoveryConfiguration(sourceConfiguration)
-                        if (!hasCompatiblePlugins) return@launch
+                        if (!hasCompatiblePlugins || previousResults != null) return@launch
 
                         val tmdbId = tmdbService.ensureTmdbId(videoId, type)
                         Log.d(TAG, "Video ID: $videoId -> TMDB ID: $tmdbId (type: $type)")
@@ -517,6 +589,9 @@ class StreamRepositoryImpl @Inject constructor(
                         if (e is StaleSourceConfiguration) throw e
                         if (e is CancellationException) throw e
                         Log.e(TAG, "Plugin execution failed: ${e.javaClass.simpleName}")
+                        resultChannel.send(AddonStreams("Local plugins", null, emptyList(),
+                            SourceSearchDiagnostics(providers = 1, failed = 1, complete = true,
+                                counts = mapOf(SourceSearchReason.REQUEST_FAILED to 1)), sourceId = "local-plugin-search"))
                     } finally {
                         if (completedJobs.incrementAndGet() >= totalJobs) {
                             resultChannel.close()
@@ -528,7 +603,8 @@ class StreamRepositoryImpl @Inject constructor(
                 for (result in resultChannel) {
                     requireCurrentDiscoveryConfiguration(sourceConfiguration)
                     val admitted = result.copy(streams = com.nuvio.tv.core.debrid.EpisodeSourcePolicy.filter(result.streams, episodeRequest))
-                    mergeCandidateResult(accumulatedResults, admitted)
+                    mergeCandidateResult(accumulatedResults, admitted, admitted.sourceId in expressSourceIds,
+                        deduplicateFirstBatch = previousResults != null)
                     emit(NetworkResult.Success(accumulatedResults.toList()))
                 }
             }
@@ -552,7 +628,7 @@ class StreamRepositoryImpl @Inject constructor(
                 }
             }
         } catch (e: Exception) {
-            if (e is StaleSourceConfiguration) throw CancellationException("The active viewer or connected service changed.")
+            if (e is StaleSourceConfiguration) throw SourceConfigurationChangedException()
             if (e is CancellationException) throw e
             Log.e(TAG, "Failed to fetch streams: ${e.javaClass.simpleName}")
             emit(NetworkResult.Error(e.message ?: context.getString(com.nuvio.tv.R.string.stream_error_fetch_failed)))
@@ -611,10 +687,7 @@ class StreamRepositoryImpl @Inject constructor(
         allDebridApiKey = allDebridApiKey.sha256()
     )
 
-    private fun String.sha256(): String =
-        MessageDigest.getInstance("SHA-256")
-            .digest(toByteArray(Charsets.UTF_8))
-            .joinToString(separator = "") { byte -> "%02x".format(byte.toInt() and 0xff) }
+    private fun String.sha256(): String = encodeUtf8().sha256().hex()
 
     private data class PluginRequest(
         val id: String,
@@ -660,13 +733,48 @@ class StreamRepositoryImpl @Inject constructor(
         }
     }
 
-    private fun mergeCandidateResult(accumulatedResults: MutableList<AddonStreams>, result: AddonStreams) {
-        val existingIndex = accumulatedResults.indexOfFirst { it.addonName == result.addonName }
+    private fun addonIdentity(addon: Addon): String = "${addon.id}\n${addon.baseUrl}".sha256()
+    private fun inlineMetaIdentity(addon: Addon): String = "${addon.id}\n${addon.baseUrl}\nmeta".sha256()
+
+    private fun expressConfigurationIdentity(addon: Addon): String? {
+        val adapter = expressAdapter ?: return null
+        if (!adapter.isExpress(addon)) return null
+        return runCatching { adapter.cachedConfigurationIdentity(addon) }.getOrNull()
+    }
+
+    private fun diagnosticsForOutcomes(outcomes: List<SourceProviderOutcome>, sourceCount: Int): SourceSearchDiagnostics =
+        SourceSearchDiagnostics(providers = outcomes.size,
+            completed = outcomes.count { it.status == SourceProviderStatus.SUCCEEDED || it.status == SourceProviderStatus.EMPTY },
+            failed = outcomes.count { it.status != SourceProviderStatus.RUNNING && it.status != SourceProviderStatus.SUCCEEDED && it.status != SourceProviderStatus.EMPTY },
+            sourceCount = sourceCount, complete = outcomes.none { it.status == SourceProviderStatus.RUNNING },
+            counts = SourceSearchReason.entries.mapNotNull { reason ->
+                outcomes.sumOf { it.counts[reason] ?: 0 }.takeIf { it > 0 }?.let { reason to it }
+            }.toMap(), providerOutcomes = outcomes)
+
+    private fun mergeProviderDiagnostics(existing: SourceSearchDiagnostics?, incoming: SourceSearchDiagnostics?,
+        sourceCount: Int): SourceSearchDiagnostics? {
+        if (incoming == null) return existing
+        if (existing == null || existing.providerOutcomes.isEmpty() || incoming.providerOutcomes.isEmpty()) return incoming
+        val outcomes = existing.providerOutcomes.associateByTo(LinkedHashMap()) { it.providerId }
+        incoming.providerOutcomes.forEach { outcomes[it.providerId] = it }
+        return diagnosticsForOutcomes(outcomes.values.toList(), sourceCount)
+    }
+
+    private fun mergeCandidateResult(accumulatedResults: MutableList<AddonStreams>, result: AddonStreams,
+        mergeProviderOutcomes: Boolean, deduplicateFirstBatch: Boolean) {
+        val existingIndex = accumulatedResults.indexOfFirst { (it.sourceId ?: it.addonName) == (result.sourceId ?: result.addonName) }
         if (existingIndex >= 0) {
             val existing = accumulatedResults[existingIndex]
+            val streams = when {
+                result.streams.isEmpty() -> existing.streams
+                existing.streams.isEmpty() && !deduplicateFirstBatch -> result.streams
+                else -> mergeStreams(existing.streams, result.streams)
+            }
             accumulatedResults[existingIndex] = existing.copy(
-                streams = mergeStreams(existing.streams, result.streams),
-                searchDiagnostics = result.searchDiagnostics ?: existing.searchDiagnostics
+                streams = streams,
+                searchDiagnostics = if (mergeProviderOutcomes)
+                    mergeProviderDiagnostics(existing.searchDiagnostics, result.searchDiagnostics, streams.size)
+                else result.searchDiagnostics?.copy(sourceCount = streams.size) ?: existing.searchDiagnostics
             )
         } else accumulatedResults.add(result)
     }
@@ -677,9 +785,9 @@ class StreamRepositoryImpl @Inject constructor(
             episodeRequest = episodeRequest)
 
     private fun mergeStreams(existing: List<Stream>, incoming: List<Stream>): List<Stream> {
-        val streamsByKey = LinkedHashMap<Pair<String, String?>, Stream>()
-        existing.forEach { stream -> streamsByKey[stream.dedupKey()] = stream }
-        incoming.forEach { stream -> streamsByKey[stream.dedupKey()] = stream }
+        val streamsByKey = LinkedHashMap<StreamCandidateIdentity, Stream>()
+        existing.forEach { stream -> streamsByKey.putIfAbsent(stream.dedupKey(), stream) }
+        incoming.forEach { stream -> streamsByKey.putIfAbsent(stream.dedupKey(), stream) }
         return streamsByKey.values.toList()
     }
 
@@ -791,7 +899,14 @@ class StreamRepositoryImpl @Inject constructor(
         )
     }
 
-    private fun Stream.dedupKey(): Pair<String, String?> {
+    private data class StreamCandidateIdentity(
+        val source: String,
+        val fileIndex: Int?,
+        val filename: String?,
+        val proofKey: String?
+    )
+
+    private fun Stream.dedupKey(): StreamCandidateIdentity {
         val base = infoHash?.lowercase()?.let { hash -> "$hash:${fileIdx ?: ""}" }
             ?: clientResolve?.infoHash?.lowercase()?.let { hash -> "$hash:${clientResolve.fileIdx}" }
             ?: url
@@ -803,7 +918,9 @@ class StreamRepositoryImpl @Inject constructor(
             val discriminator = name?.takeIf { it.isNotBlank() }
             if (discriminator != null) "|$discriminator" else ""
         } else ""
-        return "$base$nameSuffix" to nativeSourceProofKey
+        return StreamCandidateIdentity("$base$nameSuffix", getEffectiveFileIdx(),
+            behaviorHints?.filename ?: clientResolve?.filename ?: clientResolve?.stream?.raw?.filename,
+            nativeSourceProofKey)
     }
 
     /**
@@ -837,39 +954,27 @@ class StreamRepositoryImpl @Inject constructor(
         videoId: String
     ): NetworkResult<List<Stream>> {
         if (expressAdapter?.isExpress(addon) == true) return getExpressStreams(addon, type, videoId)
+        return getOrdinaryAddonStreams(addon, type, videoId).result
+    }
+
+    private suspend fun getOrdinaryAddonStreams(addon: Addon, type: String, videoId: String,
+        providerId: String = addonIdentity(addon)): StreamProviderResponse<List<Stream>> {
+        val streamUrl = addonResourceUrl(addon, "stream", type, videoId)
+        val response = addonRequestPolicy.execute(streamUrl, providerId) { api.getStreams(streamUrl) }
+        val result = when (val result = response.result) {
+            is NetworkResult.Success -> NetworkResult.Success(result.data.streams.orEmpty().map { it.toDomain(addon.displayName, addon.logo) })
+            is NetworkResult.Error -> result
+            NetworkResult.Loading -> NetworkResult.Loading
+        }
+        return StreamProviderResponse(result, response.outcome)
+    }
+
+    private fun addonResourceUrl(addon: Addon, resource: String, type: String, videoId: String): String {
         val cleanBaseUrl = addon.baseUrl.trimEnd('/')
         val queryStart = cleanBaseUrl.indexOf('?')
         val basePath = if (queryStart >= 0) cleanBaseUrl.substring(0, queryStart).trimEnd('/') else cleanBaseUrl
         val baseQuery = if (queryStart >= 0) cleanBaseUrl.substring(queryStart) else ""
-        val encodedType = encodePathSegment(type)
-        val encodedVideoId = encodePathSegment(videoId)
-        val streamUrl = "$basePath/stream/$encodedType/$encodedVideoId.json$baseQuery"
-        Log.d(TAG, "Fetching streams type=$type videoId=$videoId host=${streamUrl.urlForLog()}")
-
-        // Display info comes from the installed addon the caller already holds. Calling
-        // addonRepository.fetchAddon() here caused an unconditional manifest GET ahead of every
-        // queried addon's stream request: fetchAddon is the low-level fetch that does not consult
-        // the cache, so this sidestepped the manifest-cache policy in AddonRepositoryImpl.
-        val addonName = addon.displayName
-        val addonLogo = addon.logo
-
-        return when (val result = safeApiCall(context) { api.getStreams(streamUrl) }) {
-            is NetworkResult.Success -> {
-                val streams = result.data.streams?.map { 
-                    it.toDomain(addonName, addonLogo) 
-                } ?: emptyList()
-                Log.d(TAG, "Streams success addon=$addonName count=${streams.size} host=${streamUrl.urlForLog()}")
-                NetworkResult.Success(streams)
-            }
-            is NetworkResult.Error -> {
-                Log.w(
-                    TAG,
-                    "Streams failed addon=$addonName code=${result.code} host=${streamUrl.urlForLog()}"
-                )
-                result
-            }
-            NetworkResult.Loading -> NetworkResult.Loading
-        }
+        return "$basePath/$resource/${encodePathSegment(type)}/${encodePathSegment(videoId)}.json$baseQuery"
     }
 
     private suspend fun getExpressStreams(addon: Addon, type: String, videoId: String, season: Int? = null, episode: Int? = null): NetworkResult<List<Stream>> {
@@ -885,8 +990,10 @@ class StreamRepositoryImpl @Inject constructor(
     private suspend fun fetchInlineStreamsFromMeta(
         addon: Addon,
         type: String,
-        videoId: String
-    ): List<Stream> {
+        videoId: String,
+        providerId: String
+    ): Pair<List<Stream>, SourceProviderOutcome?> {
+        if (addon.resources.none { it.name == "meta" }) return emptyList<Stream>() to null
         // For inline streams the meta is fetched using the content-level ID
         // (everything before the video-specific suffix).  For "other" type
         // the videoId IS the content ID; for series it is contentId:S:E.
@@ -912,31 +1019,15 @@ class StreamRepositoryImpl @Inject constructor(
                 videoId
             }
         }
-        val cleanBaseUrl = addon.baseUrl.trimEnd('/')
-        val queryStart = cleanBaseUrl.indexOf('?')
-        val basePath = if (queryStart >= 0) cleanBaseUrl.substring(0, queryStart).trimEnd('/') else cleanBaseUrl
-        val baseQuery = if (queryStart >= 0) cleanBaseUrl.substring(queryStart) else ""
-        val encodedType = encodePathSegment(type)
-        val encodedMetaId = encodePathSegment(metaId)
-        val metaUrl = "$basePath/meta/$encodedType/$encodedMetaId.json$baseQuery"
-        Log.d(TAG, "Fetching inline streams via meta type=$type metaId=$metaId videoId=$videoId host=${metaUrl.urlForLog()}")
-        return try {
-            when (val result = safeApiCall(context) { api.getMeta(metaUrl) }) {
-                is NetworkResult.Success -> {
-                    val metaDto = result.data.meta ?: return emptyList()
-                    val matchingVideo = metaDto.videos?.firstOrNull { it.id == videoId }
-                    val streams = matchingVideo?.streams
-                        ?.mapNotNull { it.toDomain(addon.displayName, addon.logo) }
-                        ?: emptyList()
-                    Log.d(TAG, "Inline streams from meta: addon=${addon.displayName} videoId=$videoId found=${streams.size}")
-                    streams
-                }
-                else -> emptyList()
+        val metaUrl = addonResourceUrl(addon, "meta", type, metaId)
+        val response = addonRequestPolicy.execute(metaUrl, providerId) { api.getInlineStreamMeta(metaUrl) }
+        return when (val result = response.result) {
+            is NetworkResult.Success -> {
+                val streams = result.data.meta?.videos?.firstOrNull { it.id == videoId }?.streams
+                    ?.mapNotNull { it.toDomain(addon.displayName, addon.logo) }.orEmpty()
+                streams to response.outcome.copy(status = if (streams.isEmpty()) SourceProviderStatus.EMPTY else SourceProviderStatus.SUCCEEDED)
             }
-        } catch (e: Exception) {
-            if (e is CancellationException) throw e
-            Log.w(TAG, "Failed to fetch inline streams from meta for ${addon.displayName}: ${e.javaClass.simpleName}")
-            emptyList()
+            else -> emptyList<Stream>() to response.outcome
         }
     }
 

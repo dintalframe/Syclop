@@ -28,6 +28,7 @@ import androidx.tv.material3.Text
 enum class SourceChipStatus {
     LOADING,
     SUCCESS,
+    EMPTY,
     ERROR
 }
 

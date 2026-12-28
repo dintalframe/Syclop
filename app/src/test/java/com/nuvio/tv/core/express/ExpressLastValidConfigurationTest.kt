@@ -7,6 +7,7 @@ import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
 import org.junit.Assert.*
 import org.junit.Test
+import java.security.MessageDigest
 
 class ExpressLastValidConfigurationTest {
     private class Memory:ExpressConfigurationStore {
@@ -37,6 +38,9 @@ class ExpressLastValidConfigurationTest {
             val store=Memory();val adapter=adapter(store);val url=server.url("/package").toString()
             server.enqueue(json(config(server.url("/search").toString(),1)))
             val before=(adapter.discover(url) as NetworkResult.Success).data
+            val legacyId = MessageDigest.getInstance("SHA-256").digest(url.toByteArray(Charsets.UTF_8))
+                .joinToString("") { "%02x".format(it.toInt() and 255) }.take(24)
+            assertEquals(ExpressAddonAdapter.ID_PREFIX + legacyId, before.id)
             server.enqueue(json(config(server.url("/search").toString(),2)))
             val after=(adapter.discover(url,true) as NetworkResult.Success).data
             assertEquals(before.id,after.id);assertEquals(before.baseUrl,after.baseUrl);assertEquals("2",after.version)

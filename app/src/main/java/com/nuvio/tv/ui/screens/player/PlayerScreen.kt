@@ -198,6 +198,7 @@ fun PlayerScreen(
     viewModel: PlayerViewModel = hiltViewModel(),
     onBackPress: (currentVideoId: String?, currentSeason: Int?, currentEpisode: Int?, autoPlayEnabled: Boolean, playbackCompleted: Boolean) -> Unit,
     onOpenSourceSettings: () -> Unit,
+    onReviewSourceFilters: () -> Unit = {},
     onPlaybackErrorBack: (contentId: String?, contentType: String?, videoId: String?, season: Int?, episode: Int?, profileId: Int?) -> Unit =
         { _, _, videoId, season, episode, _ -> onBackPress(videoId, season, episode, false, false) },
     onPlaybackEnded: ((nextVideoId: String?, nextSeason: Int?, nextEpisode: Int?, exitReason: PlayerExitReason?) -> Unit)? = null,
@@ -503,6 +504,7 @@ fun PlayerScreen(
                     // Re-create the MediaSession so media controls work in foreground.
                     // Don't auto-resume playback — let the user press play.
                     viewModel.resumeForLifecycle()
+                    viewModel.controller.resumeSourceFilterReview()
                 }
                 else -> {}
             }
@@ -1843,11 +1845,16 @@ fun PlayerScreen(
                     onClose = { viewModel.onEvent(PlayerEvent.OnDismissEpisodesPanel) },
                     onBackToEpisodes = { viewModel.onEvent(PlayerEvent.OnBackFromEpisodeStreams) },
                     onReloadEpisodeStreams = { viewModel.onEvent(PlayerEvent.OnReloadEpisodeStreams) },
+                    onRetryFailedProviders = { viewModel.onEvent(PlayerEvent.OnRetryFailedEpisodeProviders) },
                     onSeasonSelected = { viewModel.onEvent(PlayerEvent.OnEpisodeSeasonSelected(it)) },
                     onAddonFilterSelected = { viewModel.onEvent(PlayerEvent.OnEpisodeAddonFilterSelected(it)) },
                     onEpisodeSelected = { viewModel.onEvent(PlayerEvent.OnEpisodeSelected(it)) },
                     onStreamSelected = { viewModel.onEvent(PlayerEvent.OnEpisodeStreamSelected(it)) },
                     onOpenSettings = onOpenSourceSettings,
+                    onReviewFilters = {
+                        viewModel.controller.reviewSourceFilters()
+                        onReviewSourceFilters()
+                    },
                     modifier = Modifier.align(Alignment.CenterEnd)
                 )
             }
@@ -1891,9 +1898,14 @@ fun PlayerScreen(
                         }
                     },
                     onReload = { viewModel.onEvent(PlayerEvent.OnReloadSourceStreams) },
+                    onRetryFailedProviders = { viewModel.onEvent(PlayerEvent.OnRetryFailedSourceProviders) },
                     onAddonFilterSelected = { viewModel.onEvent(PlayerEvent.OnSourceAddonFilterSelected(it)) },
                     onStreamSelected = { viewModel.onEvent(PlayerEvent.OnSourceStreamSelected(it)) },
                     onOpenSettings = onOpenSourceSettings,
+                    onReviewFilters = {
+                        viewModel.controller.reviewSourceFilters()
+                        onReviewSourceFilters()
+                    },
                     onExpandStreams = { viewModel.controller.expandSourceFilteredStreamsIfNeeded() },
                     modifier = Modifier.align(Alignment.CenterEnd)
                 )

@@ -5,6 +5,7 @@ import com.nuvio.tv.domain.model.Addon
 import com.nuvio.tv.domain.model.AddonStreams
 import com.nuvio.tv.domain.model.Stream
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.flowOf
 
 interface StreamRepository {
     /** Suspends local plugin work while playback owns the device, then resumes the same search. */
@@ -25,6 +26,15 @@ interface StreamRepository {
         episode: Int? = null,
         forceRefresh: Boolean = false
     ): Flow<NetworkResult<List<AddonStreams>>>
+
+    /** Retries only eligible failures in the current memory-only search; never starts a full search. */
+    fun retryFailedProviders(
+        type: String,
+        videoId: String,
+        season: Int? = null,
+        episode: Int? = null
+    ): Flow<NetworkResult<List<AddonStreams>>> = flowOf(NetworkResult.Error(
+        "This source search expired. Refresh all to search again.", NetworkResult.SOURCE_SEARCH_SESSION_EXPIRED_CODE))
 
     /**
      * Returns the streams a recent [getStreamsFromAllAddons] search already holds for this video,

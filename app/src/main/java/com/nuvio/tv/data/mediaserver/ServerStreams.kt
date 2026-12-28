@@ -19,7 +19,10 @@ class ServerStreams @Inject constructor(
     private val matcher: ServerMatcher
 ) {
     val revision: Int
-        get() = repository.uiState.value.revision
+        get() {
+            repository.ensureLoaded()
+            return repository.uiState.value.revision
+        }
 
     fun isNativeRequest(videoId: String): Boolean = ServerItemRef.isServerId(videoId)
 

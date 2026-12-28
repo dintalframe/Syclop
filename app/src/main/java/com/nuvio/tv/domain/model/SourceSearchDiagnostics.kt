@@ -17,14 +17,38 @@ enum class SourceSearchReason(val label: String) {
     REQUEST_BUDGET("request limit reached")
 }
 
+enum class SourceProviderStatus {
+    RUNNING, SUCCEEDED, EMPTY, TEMPORARY_FAILURE, RATE_LIMITED, ACCOUNT_ERROR, PERMANENT_FAILURE
+}
+
+/** Request-scoped opaque identity only; never contains a URL, title, credential or response text. */
+data class SourceProviderOutcome(
+    val providerId: String,
+    val status: SourceProviderStatus,
+    val retryAfterEpochMs: Long? = null,
+    val counts: Map<SourceSearchReason, Int> = emptyMap()
+) {
+    fun canRetry(nowMs: Long = System.currentTimeMillis()): Boolean =
+        status == SourceProviderStatus.TEMPORARY_FAILURE ||
+            (status == SourceProviderStatus.RATE_LIMITED && retryAfterEpochMs != null && nowMs >= retryAfterEpochMs)
+}
+
 data class SourceSearchDiagnostics(
     val providers: Int = 0,
     val completed: Int = 0,
     val failed: Int = 0,
     val sourceCount: Int = 0,
     val complete: Boolean = false,
-    val counts: Map<SourceSearchReason, Int> = emptyMap()
+    val counts: Map<SourceSearchReason, Int> = emptyMap(),
+    val providerOutcomes: List<SourceProviderOutcome> = emptyList(),
+    val unidentifiedFailure: Boolean = false
 ) {
+    fun retryableProviderCount(nowMs: Long = System.currentTimeMillis()): Int =
+        providerOutcomes.count { it.canRetry(nowMs) }
+
+    val hasAccountError: Boolean get() = providerOutcomes.any { it.status == SourceProviderStatus.ACCOUNT_ERROR }
+    val hasUnidentifiedFailure: Boolean get() = unidentifiedFailure || (hasSearchFailure && providerOutcomes.isEmpty())
+
     val hasProviderSearchIssue: Boolean
         get() = failed > 0 || counts.any { (reason, count) ->
             count > 0 && when (reason) {
@@ -58,7 +82,9 @@ data class SourceSearchDiagnostics(
             complete = reports.all { it.complete },
             counts = SourceSearchReason.entries.mapNotNull { reason ->
                 reports.sumOf { it.counts[reason] ?: 0 }.takeIf { it > 0 }?.let { reason to it }
-            }.toMap()
+            }.toMap(),
+            providerOutcomes = reports.flatMap { it.providerOutcomes }.distinctBy { it.providerId },
+            unidentifiedFailure = reports.any { it.hasUnidentifiedFailure }
         )
     }
 }

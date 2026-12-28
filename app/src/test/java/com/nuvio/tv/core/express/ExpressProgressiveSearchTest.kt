@@ -4,9 +4,14 @@ import com.google.gson.JsonObject
 import com.nuvio.tv.core.anime.NativeAnimeTitleIdentity
 import com.nuvio.tv.core.network.NetworkResult
 import com.nuvio.tv.domain.model.SourceSearchReason
+import com.nuvio.tv.domain.model.SourceProviderStatus
 import java.io.IOException
 import java.util.concurrent.atomic.AtomicInteger
 import kotlinx.coroutines.async
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.runBlocking
@@ -325,6 +330,8 @@ class ExpressProgressiveSearchTest {
             assertEquals(1, updates.last().report.reasons[SourceSearchReason.TIMEOUT])
             assertEquals(1, updates.last().report.completed)
             assertEquals(0, updates.last().report.failed)
+            assertEquals(1, updates.last().report.diagnostics().retryableProviderCount())
+            assertEquals(1, updates.last().report.providerOutcomes.count { it.status == SourceProviderStatus.TEMPORARY_FAILURE })
             assertNull(updates.last().error)
         }
     }
@@ -385,6 +392,151 @@ class ExpressProgressiveSearchTest {
             assertTrue(b.await().streams.isEmpty())
             assertNull(a.await().report.reasons[SourceSearchReason.SEASON_PACK_HIDDEN])
             assertEquals(1, b.await().report.reasons[SourceSearchReason.SEASON_PACK_HIDDEN])
+        }
+    }
+
+    @Test fun `selective retry admits only transient provider and leaves empty parser and account outcomes alone`() = runBlocking {
+        MockWebServer().use { server ->
+            val paths = java.util.Collections.synchronizedList(mutableListOf<String>())
+            var failures = 0
+            server.dispatcher = object : Dispatcher() {
+                override fun dispatch(request: RecordedRequest): MockResponse {
+                    if (request.path == "/config") return json(config(server, listOf("healthy", "empty", "failed", "broken", "account")))
+                    val path = request.path!!.substringBefore("/search")
+                    paths += path
+                    return when (path) {
+                        "/failed" -> if (++failures == 1) MockResponse().setResponseCode(503) else json(rows("Show.S01E04.recovered.mkv"))
+                        "/empty" -> json("""{"streams":[]}""")
+                        "/broken" -> json("not JSON")
+                        "/account" -> MockResponse().setResponseCode(401)
+                        else -> json(rows("Show.S01E04.mkv"))
+                    }
+                }
+            }
+            val adapter = adapter()
+            val addon = (adapter.discover(server.url("/config").toString()) as NetworkResult.Success).data
+            val original = adapter.searchProgressively(addon, request()).toList().last()
+            assertEquals(5, original.report.providerOutcomes.size)
+            assertEquals(1, original.report.providerOutcomes.count { it.canRetry() })
+            assertEquals(1, original.report.providerOutcomes.count { it.status == SourceProviderStatus.EMPTY })
+            assertEquals(1, original.report.providerOutcomes.count { it.status == SourceProviderStatus.PERMANENT_FAILURE })
+            assertEquals(1, original.report.providerOutcomes.count { it.status == SourceProviderStatus.ACCOUNT_ERROR })
+            val selected = original.report.providerOutcomes.filter { it.canRetry() }.map { it.providerId }.toSet()
+            val recovered = adapter.retryProgressively(addon, request(), selected).toList().last()
+            assertEquals(1, recovered.report.providers)
+            assertEquals(SourceProviderStatus.SUCCEEDED, recovered.report.providerOutcomes.single().status)
+            assertEquals(selected.single(), recovered.report.providerOutcomes.single().providerId)
+            assertEquals(mapOf("/healthy" to 1, "/empty" to 1, "/failed" to 2, "/broken" to 1, "/account" to 1), paths.groupingBy { it }.eachCount())
+            assertEquals(7, server.requestCount)
+            assertTrue(original.report.providerOutcomes.all { it.providerId.matches(Regex("[a-f0-9]{24}")) })
+            assertFalse(original.report.diagnostics().summary().contains(server.url("/").toString()))
+        }
+    }
+
+    @Test fun `same provider key in two packages remains independently retryable`() = runBlocking {
+        MockWebServer().use { server ->
+            val paths = java.util.Collections.synchronizedList(mutableListOf<String>())
+            var attempts = 0
+            fun pkg(path: String) = parseExpressObject(config(server, listOf("same"))).apply {
+                getAsJsonObject("same").addProperty("base_url", server.url(path).toString())
+            }.toString()
+            server.dispatcher = object : Dispatcher() {
+                override fun dispatch(request: RecordedRequest): MockResponse = when (request.path) {
+                    "/vendor" -> json("""{"packages":[{"manifest":"/a"},{"manifest":"/b"}],"defaults":{"packages":["/a","/b"]}}""")
+                    "/a" -> json(pkg("/first"))
+                    "/b" -> json(pkg("/second"))
+                    else -> {
+                        paths += request.path!!.substringBefore("/search")
+                        if (request.path!!.startsWith("/first/")) json("""{"streams":[]}""")
+                        else if (++attempts == 1) MockResponse().setResponseCode(503)
+                        else json(rows("Show.S01E04.mkv"))
+                    }
+                }
+            }
+            val adapter = adapter()
+            val addon = (adapter.discover(server.url("/vendor").toString()) as NetworkResult.Success).data
+            val original = adapter.searchProgressively(addon, request()).toList().last()
+            assertEquals(2, original.report.providerOutcomes.map { it.providerId }.toSet().size)
+            val token = original.report.providerOutcomes.single { it.canRetry() }.providerId
+            adapter.retryProgressively(addon, request(), setOf(token)).toList()
+            assertEquals(mapOf("/first" to 1, "/second" to 2), paths.groupingBy { it }.eachCount())
+            assertEquals(6, server.requestCount)
+        }
+    }
+
+    @Test fun `changed definition cannot reuse a retry token or trigger metadata work`() = runBlocking {
+        MockWebServer().use { server ->
+            val metadataCalls = AtomicInteger()
+            val adapter = adapter(metadata = ExpressMetadataSource { metadataCalls.incrementAndGet(); media() })
+            server.enqueue(json(config(server, listOf("failed"))))
+            server.enqueue(MockResponse().setResponseCode(503))
+            val addon = (adapter.discover(server.url("/config").toString()) as NetworkResult.Success).data
+            val revision = adapter.cachedConfigurationIdentity(addon)
+            val original = adapter.searchProgressively(addon, request()).toList().last()
+            val changed = parseExpressObject(config(server, listOf("failed"))).apply {
+                getAsJsonObject("failed").addProperty("name", "Changed provider")
+            }
+            server.enqueue(json(changed.toString()))
+            adapter.discover(addon.baseUrl, forceRefresh = true)
+            assertNotEquals(revision, adapter.cachedConfigurationIdentity(addon))
+            val result = adapter.retryProgressively(addon, request(), original.report.providerOutcomes.map { it.providerId }.toSet()).toList().last()
+            assertTrue(result.streams.isEmpty())
+            assertEquals(SourceProviderStatus.PERMANENT_FAILURE, result.report.providerOutcomes.single().status)
+            assertEquals(1, metadataCalls.get())
+            assertEquals(3, server.requestCount)
+        }
+    }
+
+    @Test fun `provider with successful rows is not retried after a later alias temporarily fails`() = runBlocking {
+        MockWebServer().use { server ->
+            server.dispatcher = object : Dispatcher() {
+                override fun dispatch(request: RecordedRequest): MockResponse = when {
+                    request.path == "/config" -> json(parseExpressObject(config(server, listOf("partial"))).apply {
+                        getAsJsonObject("partial").getAsJsonObject("episode").add("keywords", com.google.gson.JsonArray().apply {
+                            add("{imdbId}"); add("{title}")
+                        })
+                    }.toString())
+                    request.requestUrl?.queryParameter("q") == "tt1" -> json(rows("Show.S01E04.mkv"))
+                    else -> MockResponse().setResponseCode(503)
+                }
+            }
+            val adapter = adapter()
+            val addon = (adapter.discover(server.url("/config").toString()) as NetworkResult.Success).data
+            val result = adapter.searchProgressively(addon, request()).toList().last()
+            assertEquals(1, result.streams.size)
+            assertEquals(SourceProviderStatus.SUCCEEDED, result.report.providerOutcomes.single().status)
+            assertEquals(1, result.report.reasons[SourceSearchReason.REQUEST_FAILED])
+            assertEquals(0, result.report.diagnostics().retryableProviderCount())
+            val selected = result.report.providerOutcomes.filter { it.canRetry() }.map { it.providerId }.toSet()
+            adapter.retryProgressively(addon, request(), selected).toList()
+            assertEquals(3, server.requestCount)
+        }
+    }
+
+    @Test fun `identical configuration refresh does not interrupt an in-flight provider`() = runBlocking {
+        MockWebServer().use { server ->
+            val entered = CountDownLatch(1)
+            val release = CountDownLatch(1)
+            server.dispatcher = object : Dispatcher() {
+                override fun dispatch(request: RecordedRequest): MockResponse {
+                    if (request.path == "/config") return json(config(server, listOf("example")))
+                    entered.countDown()
+                    check(release.await(5, TimeUnit.SECONDS))
+                    return json(rows("Show.S01E04.mkv"))
+                }
+            }
+            val adapter = adapter()
+            val addon = (adapter.discover(server.url("/config").toString()) as NetworkResult.Success).data
+            val revision = adapter.cachedConfigurationIdentity(addon)
+            val searching = async { adapter.searchProgressively(addon, request()).toList().last() }
+            try {
+                withContext(Dispatchers.IO) { assertTrue(entered.await(3, TimeUnit.SECONDS)) }
+                assertTrue(adapter.discover(addon.baseUrl, forceRefresh = true) is NetworkResult.Success)
+                assertEquals(revision, adapter.cachedConfigurationIdentity(addon))
+                release.countDown()
+                assertEquals(1, withTimeout(3_000) { searching.await() }.streams.size)
+                assertEquals(3, server.requestCount)
+            } finally { release.countDown() }
         }
     }
 

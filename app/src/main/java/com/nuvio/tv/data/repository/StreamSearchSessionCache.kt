@@ -2,6 +2,7 @@ package com.nuvio.tv.data.repository
 
 import com.nuvio.tv.core.network.NetworkResult
 import com.nuvio.tv.domain.model.AddonStreams
+import com.nuvio.tv.domain.model.SourceConfigurationChangedException
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
@@ -42,7 +43,8 @@ internal class StreamSearchSessionCache(
     private data class Snapshot(
         val result: NetworkResult<List<AddonStreams>>,
         val version: Long,
-        val isComplete: Boolean
+        val isComplete: Boolean,
+        val invalidation: SourceConfigurationChangedException? = null
     )
 
     private class Session(
@@ -51,6 +53,7 @@ internal class StreamSearchSessionCache(
         lateinit var job: Job
         @Volatile var invalidated: Boolean = false
         var completedAtMs: Long? = null
+        var reusableByNormalSearch = true
         var lastSuccessfulResult: NetworkResult.Success<List<AddonStreams>>? = null
     }
 
@@ -63,9 +66,40 @@ internal class StreamSearchSessionCache(
         producer: () -> Flow<NetworkResult<List<AddonStreams>>>
     ): Flow<NetworkResult<List<AddonStreams>>> = flow {
         val session = acquireSession(key, forceRefresh, producer)
+        emitAll(observeSession(session))
+    }
+
+    /** Atomically coalesces retries and keeps the existing snapshot while selected providers run. */
+    fun retry(
+        key: StreamSearchRequestKey,
+        canRetry: (List<AddonStreams>) -> Boolean,
+        producer: (List<AddonStreams>) -> Flow<NetworkResult<List<AddonStreams>>>
+    ): Flow<NetworkResult<List<AddonStreams>>> = flow {
+        var created: Session? = null
+        val session = mutex.withLock {
+            val obsoleteSearch = removeObsoleteSessionsLocked(key)
+            removeExpiredLocked()
+            val previous = sessions[key] ?: if (obsoleteSearch) throw SourceConfigurationChangedException() else return@withLock null
+            if (!previous.state.value.isComplete) return@withLock previous
+            val result = previous.state.value.result as? NetworkResult.Success ?: return@withLock previous
+            if (!canRetry(result.data)) return@withLock previous
+            createSession(key, { producer(result.data) }, result).also {
+                // Earlier signed URLs keep their original search lifetime during repeated retries.
+                it.completedAtMs = previous.completedAtMs
+                sessions[key] = it
+                created = it
+            }
+        }
+        withContext(NonCancellable) { created?.job?.start() }
+        if (session == null) emit(NetworkResult.Error("This source search expired. Refresh all to search again.",
+            NetworkResult.SOURCE_SEARCH_SESSION_EXPIRED_CODE)) else emitAll(observeSession(session))
+    }
+
+    private fun observeSession(session: Session): Flow<NetworkResult<List<AddonStreams>>> = flow {
         var emittedVersion = -1L
         emitAll(
             session.state.transformWhile { snapshot ->
+                snapshot.invalidation?.let { throw it }
                 if (snapshot.version != emittedVersion) {
                     emittedVersion = snapshot.version
                     emit(snapshot.result)
@@ -79,6 +113,7 @@ internal class StreamSearchSessionCache(
     suspend fun peek(key: StreamSearchRequestKey): List<AddonStreams>? = mutex.withLock {
         removeExpiredLocked()
         val session = sessions[key] ?: return@withLock null
+        if (session.state.value.isComplete && !session.reusableByNormalSearch) return@withLock null
         (session.state.value.result as? NetworkResult.Success)?.data
             ?: session.lastSuccessfulResult?.data
     }
@@ -96,7 +131,8 @@ internal class StreamSearchSessionCache(
             if (forceRefresh) {
                 sessions.remove(key)?.cancelAndComplete()
             } else {
-                sessions[key]?.let { return@withLock it }
+                sessions[key]?.let { if (!it.state.value.isComplete || it.reusableByNormalSearch) return@withLock it }
+                sessions.remove(key)?.cancelAndComplete()
             }
 
             createSession(key, producer).also { session ->
@@ -113,19 +149,22 @@ internal class StreamSearchSessionCache(
 
     private fun createSession(
         key: StreamSearchRequestKey,
-        producer: () -> Flow<NetworkResult<List<AddonStreams>>>
+        producer: () -> Flow<NetworkResult<List<AddonStreams>>>,
+        initialResult: NetworkResult<List<AddonStreams>> = NetworkResult.Loading
     ): Session {
         val session = Session(
             MutableStateFlow(
                 Snapshot(
-                    result = NetworkResult.Loading,
+                    result = initialResult,
                     version = 0L,
                     isComplete = false
                 )
             )
         )
+        session.lastSuccessfulResult = initialResult as? NetworkResult.Success
         session.job = scope.launch(start = CoroutineStart.LAZY) {
             var producerCancelled = false
+            var invalidation: SourceConfigurationChangedException? = null
             try {
                 producer().collect { result ->
                     if (result is NetworkResult.Success && result.data.any { it.streams.isNotEmpty() }) {
@@ -141,6 +180,7 @@ internal class StreamSearchSessionCache(
                 }
             } catch (error: CancellationException) {
                 producerCancelled = true
+                invalidation = error as? SourceConfigurationChangedException
                 throw error
             } catch (error: Throwable) {
                 session.state.update { current ->
@@ -151,20 +191,21 @@ internal class StreamSearchSessionCache(
                     )
                 }
             } finally {
-                completeSession(key, session, producerCancelled || session.job.isCancelled)
+                completeSession(key, session, producerCancelled || session.job.isCancelled, invalidation)
             }
         }
         return session
     }
 
-    private suspend fun completeSession(key: StreamSearchRequestKey, session: Session, producerCancelled: Boolean) = withContext(NonCancellable) {
+    private suspend fun completeSession(key: StreamSearchRequestKey, session: Session, producerCancelled: Boolean,
+        invalidation: SourceConfigurationChangedException?) = withContext(NonCancellable) {
         mutex.withLock {
             if (session.invalidated) return@withLock
             val current = session.state.value
             val lastSuccess = session.lastSuccessfulResult
             val completed = if (!producerCancelled && lastSuccess != null && current.result is NetworkResult.Error) {
                 Snapshot(lastSuccess, current.version + 1, isComplete = true)
-            } else current.copy(isComplete = true)
+            } else current.copy(isComplete = true, invalidation = invalidation)
             if (sessions[key] === session) {
                 val result = completed.result
                 val reusable = !producerCancelled && result is NetworkResult.Success &&
@@ -172,14 +213,20 @@ internal class StreamSearchSessionCache(
                         (result.data.isNotEmpty() && result.data.all { group ->
                             group.searchDiagnostics?.let { it.complete && !it.hasSearchFailure } != false
                         }))
-                if (reusable) session.completedAtMs = nowMs() else sessions.remove(key)
+                session.reusableByNormalSearch = reusable
+                val hasRetryState = !producerCancelled && result is NetworkResult.Success &&
+                    result.data.any { it.searchDiagnostics?.let { report -> report.complete && report.providerOutcomes.isNotEmpty() } == true }
+                if (reusable || hasRetryState) {
+                    if (session.completedAtMs == null) session.completedAtMs = nowMs()
+                } else sessions.remove(key)
             }
             // Retire failures before completion can wake a newly arriving observer.
             session.state.value = completed
         }
     }
 
-    private fun removeObsoleteSessionsLocked(requestedKey: StreamSearchRequestKey) {
+    private fun removeObsoleteSessionsLocked(requestedKey: StreamSearchRequestKey): Boolean {
+        var obsoleteRequestedSearch = false
         val iterator = sessions.entries.iterator()
         while (iterator.hasNext()) {
             val (existingKey, session) = iterator.next()
@@ -187,10 +234,13 @@ internal class StreamSearchSessionCache(
             val sourceConfigurationChanged = existingKey.matchesMediaRequest(requestedKey) &&
                 existingKey.sourceConfiguration != requestedKey.sourceConfiguration
             if (belongsToAnotherProfile || sourceConfigurationChanged) {
+                if (existingKey.type == requestedKey.type && existingKey.videoId == requestedKey.videoId &&
+                    existingKey.season == requestedKey.season && existingKey.episode == requestedKey.episode) obsoleteRequestedSearch = true
                 iterator.remove()
-                session.cancelAndComplete()
+                session.cancelAndComplete(SourceConfigurationChangedException())
             }
         }
+        return obsoleteRequestedSearch
     }
 
     private fun removeExpiredLocked() {
@@ -216,9 +266,10 @@ internal class StreamSearchSessionCache(
         }
     }
 
-    private fun Session.cancelAndComplete() {
+    private fun Session.cancelAndComplete(invalidation: SourceConfigurationChangedException? = null) {
         invalidated = true
-        state.update { current -> current.copy(isComplete = true) }
+        state.update { current -> current.copy(isComplete = true, invalidation = invalidation,
+            version = current.version + if (invalidation == null) 0 else 1) }
         job.cancel()
     }
 

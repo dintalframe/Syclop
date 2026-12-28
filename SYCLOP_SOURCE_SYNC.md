@@ -4,7 +4,19 @@ These changes are development work. They do not promote an APK to stable, add an
 
 ## Progressive source searches
 
-Express discovery emits admitted results as requests finish rather than waiting for every provider. The selected card retains its stable identity when later results sort above it. The search carries its own immutable diagnostics, including provider completion, mapping/coordinate failures, rate limits, timeouts, parser failures, title mismatches, hidden packs, invalid hashes and duplicates. An empty list can explain these reasons without exposing request URLs or account data. Retry currently starts a new search; retrying only failed providers remains future work.
+Express discovery emits admitted results as requests finish rather than waiting for every provider. The selected card retains its stable identity when later results sort above it. The search carries its own immutable diagnostics, including provider completion, mapping/coordinate failures, rate limits, timeouts, parser failures, title mismatches, hidden packs, invalid hashes and duplicates. An empty list can explain these reasons without exposing request URLs or account data.
+
+### Recovering part of a search
+
+In the title picker or the player's source menu, **Retry failed providers** runs only the Express providers and stream add-ons that reported a temporary failure. A timeout or a temporary service error can qualify. A provider that responded with no matches has finished successfully. Syclop keeps those responses, leaves usable results on screen and merges new matches without starting playback. **Refresh all** starts a new search.
+
+- If a provider sets a cooldown, Syclop waits until it ends before allowing another request to that origin.
+- If an account needs attention, open Settings. When preferences hide matches, use **Review filters**.
+- If the search has expired or the failed provider cannot be identified, use **Refresh all**. An attempt to retry a single provider never silently starts a new search.
+
+The retry list lives in memory. The search belongs to one title or episode, viewer, account revision and source configuration. Switching any of these invalidates the old results. A failed search with no rows can be retried from the open menu. Reopening the title can start a new search.
+
+### Availability and matching
 
 Requests have bounded provider, origin and overall budgets. HTTP concurrency is limited globally and per origin, including redirect hops. HTTP 429 responses establish an origin cooldown using Retry-After; no retry loop bypasses it. Changing admitted candidate content or verification inputs cancels its availability enrichment; provider-only progress keeps the current check and publishes the latest diagnostics with fresh availability verdicts. Retained verdicts belong to that collector and request, and expired observations are reprojected from memory without starting another lookup for progress alone. The existing memory-only discovery session can outlive a UI collector for navigation reuse; configuration/scope checks reject its obsolete output, and a replacement request invalidates the old session.
 
@@ -41,5 +53,7 @@ The durable local overlay currently covers native internal playback with a known
 Equivalent provider-list updates are filtered before category loading can be cancelled. A partially loaded category keeps its visible rows and in-flight catalog requests when an unrelated native catalog emits an update. Real profile, catalog-query or configuration changes still invalidate the request and reset its scoped presentation.
 
 ## Verification boundaries
+
+The [source discovery benchmark](tools/SOURCE_DISCOVERY.md) measures the first selectable source, the authorized link and the first rendered video frame separately. It also verifies which providers received calls and whether results stayed available while a provider recovered.
 
 The JVM regressions use synthetic account storage, mappings and service responses. The fixed `progressive-sources` and `continue-watching` emulator suites use production card/section presentation with synthetic data and real D-pad events. They create no account, media URL or playback. These checks do not prove live provider availability, actual cloud update latency or picture/sound on a Shield. See the [bench guide](tools/ANDROID_BENCH.md) for commands and retained results.

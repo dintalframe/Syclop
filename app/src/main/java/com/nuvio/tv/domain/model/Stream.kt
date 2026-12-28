@@ -363,7 +363,9 @@ data class AddonStreams(
     val streams: List<Stream>,
     val searchDiagnostics: SourceSearchDiagnostics? = null,
     /** Admitted native candidates excluded by user stream preferences, not discovery failures. */
-    val hiddenByPreferencesCount: Int = 0
+    val hiddenByPreferencesCount: Int = 0,
+    /** Opaque configured source identity, independent of its presentation name. */
+    val sourceId: String? = null
 )
 
 private fun String?.isMagnetLink(): Boolean =

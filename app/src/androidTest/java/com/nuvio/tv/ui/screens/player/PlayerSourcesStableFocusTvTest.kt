@@ -100,7 +100,7 @@ class PlayerSourcesStableFocusTvTest {
     @Test fun completedEmptyPlayerSearchFocusesARemoteRetryAction() {
         var reloads = 0
         show(mutableStateOf(state(emptyList())), onReload = { reloads++ })
-        val retry = instrumentation.targetContext.getString(R.string.stream_retry)
+        val retry = instrumentation.targetContext.getString(R.string.source_refresh_all)
         compose.onNodeWithText(retry).assertIsDisplayed().assertIsFocused()
         instrumentation.sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_CENTER)
         compose.runOnIdle { assertEquals(1, reloads) }

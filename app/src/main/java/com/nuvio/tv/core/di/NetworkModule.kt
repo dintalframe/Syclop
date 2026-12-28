@@ -6,6 +6,8 @@ import com.nuvio.tv.BuildConfig
 import com.nuvio.tv.core.trakt.TraktAppRegistrationStore
 import com.nuvio.tv.core.logging.urlForLog
 import com.nuvio.tv.core.network.NoDelaySocketFactory
+import com.nuvio.tv.core.network.OriginCooldown
+import com.nuvio.tv.core.network.SourceDiscoveryCooldownInterceptor
 import com.nuvio.tv.core.network.SyclopCloudGuardInterceptor
 import com.nuvio.tv.core.network.SYCLOP_DISABLED_CLOUD_URL
 import com.nuvio.tv.data.remote.api.AddonApi
@@ -148,10 +150,12 @@ object NetworkModule {
     @Named("addons")
     fun provideAddonOkHttpClient(
         @ApplicationContext context: Context,
-        okHttpClient: OkHttpClient
+        okHttpClient: OkHttpClient,
+        originCooldown: OriginCooldown = OriginCooldown()
     ): OkHttpClient = okHttpClient.newBuilder()
             // Retire responses cached before certificate and redirect validation.
             .cache(Cache(File(context.cacheDir, "addon_http_cache_v3"), 50L * 1024 * 1024))
+            .addNetworkInterceptor(SourceDiscoveryCooldownInterceptor(originCooldown))
             .addNetworkInterceptor { chain ->
                 val request = chain.request()
                 val response = chain.proceed(request)

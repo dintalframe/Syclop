@@ -181,7 +181,12 @@ if [ "$run_tests" -eq 1 ]; then
     --tests 'com.nuvio.tv.data.local.MDBListRatingCredentialStorage*' \
     --tests 'com.nuvio.tv.ui.screens.settings.MDBListSettingsViewModel*' \
     --tests 'com.nuvio.tv.data.repository.MDBListRepository*' \
-    --tests 'com.nuvio.tv.data.repository.StreamRepositoryPluginIsolationTest'
+    --tests 'com.nuvio.tv.data.repository.StreamRepositoryPluginIsolationTest' \
+    --tests 'com.nuvio.tv.data.repository.StreamSearchSessionCacheTest' \
+    --tests 'com.nuvio.tv.data.repository.StreamProviderRequestPolicyTest' \
+    --tests 'com.nuvio.tv.core.network.SourceDiscoveryCooldownInterceptorTest' \
+    --tests 'com.nuvio.tv.ui.screens.player.PlayerSourceDiscoveryPagingTest' \
+    --tests 'com.nuvio.tv.ui.components.SourceSearchChipUpdatesTest'
 fi
 assemble_tasks=(":app:assembleFull${variant}")
 if [ "$ui_tests" -eq 1 ]; then assemble_tasks+=(:app:assembleFullDebugAndroidTest); fi

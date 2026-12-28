@@ -6,6 +6,9 @@ sealed class NetworkResult<out T> {
     data object Loading : NetworkResult<Nothing>()
 
     companion object {
+        /** Explicit selective retry cannot silently fall back to a fresh provider search. */
+        const val SOURCE_SEARCH_SESSION_EXPIRED_CODE = -9997
+
         /**
          * Sentinel error code used by MetaRepository to signal that the requested
          * metadata is already available from the catalog source addon, so no

@@ -1,5 +1,7 @@
 package com.nuvio.tv.ui.screens.player
 
+import com.nuvio.tv.data.local.DebridSettingsDataStore
+
 import com.nuvio.tv.domain.model.Stream
 import com.nuvio.tv.domain.model.Video
 import io.mockk.Runs
@@ -277,6 +279,13 @@ class PlayerSourceResolutionCancellationTest {
         listOf("Streams", "Scrobble", "Lifecycle", "Initialization", "Metadata", "Torrent", "PlaybackEvents", "Observers")
             .forEach { mockkStatic("com.nuvio.tv.ui.screens.player.PlayerRuntimeController${it}Kt") }
         val controller = mockk<PlayerRuntimeController>(relaxed = true)
+        val sourceOwner = mockk<DebridSettingsDataStore> {
+            every { activeProfileId } returns MutableStateFlow(1)
+            every { activeProfileSelectionRevision } returns 1L
+            every { activeCredentialRevision } returns 1L
+        }
+        every { controller.debridSettingsDataStore } returns sourceOwner
+        every { controller.profileId } returns 1
         val ui = MutableStateFlow(PlayerUiState(currentVideoId = "fixture:1:1", currentSeason = 1,
             currentEpisode = 1, episodeStreamsForVideoId = "fixture:1:2", episodeStreamsSeason = 1,
             episodeStreamsEpisode = 2))

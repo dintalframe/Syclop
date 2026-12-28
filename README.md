@@ -45,7 +45,7 @@ Under **Sources & Accounts**, use **Debrid services** for a supported provider o
 
 - Select a title in **Continue Watching** on Home to resume it, or choose **Start from beginning** on its details page.
 - To switch streams, open **Sources** in the player. The current source is marked **Playing**.
-- If a source search stops early, play an available result or press **Up** from the first result to retry.
+- If a provider times out, press **Up** from the first result. Choose **Retry failed providers** when available to keep browsing your results, or **Refresh all** to start a new search.
 - For a shared TV, create a profile for each viewer under **Settings → App → Profiles**. Each profile keeps its own library and watch progress. See [local backups](LOCAL_BACKUPS.md) before moving to another device.
 
 ## Support and development
@@ -60,7 +60,7 @@ cd Syclop
 ./build-syclop.sh --test
 ```
 
-Read the [contributing guide](CONTRIBUTING.md) before opening a pull request. For integration work, see [service registration](SYCLOP_APP_REGISTRATION.md), [source discovery and sync](SYCLOP_SOURCE_SYNC.md), and the [project audit](SYCLOP_FEATURE_AUDIT.md).
+Read the [contributing guide](CONTRIBUTING.md) before opening a pull request. For integration work, see [service registration](SYCLOP_APP_REGISTRATION.md), [source discovery and sync](SYCLOP_SOURCE_SYNC.md), the [Android TV discovery benchmark](tools/SOURCE_DISCOVERY.md), and the [project audit](SYCLOP_FEATURE_AUDIT.md).
 
 ## Credits and licensing
 

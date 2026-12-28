@@ -101,6 +101,36 @@ class ExpressHttpCooldownTest {
         assertEquals(Long.MAX_VALUE, http.retryAfterMillis(Long.MAX_VALUE.toString(), 1_000L))
     }
 
+    @Test fun `timeout after successful response headers remains transient`() = runBlocking {
+        MockWebServer().use { server ->
+            server.enqueue(MockResponse().setBody("body").setBodyDelay(300, TimeUnit.MILLISECONDS))
+            val http = ExpressHttpClient(OkHttpClient.Builder().readTimeout(50, TimeUnit.MILLISECONDS).build(), true)
+            try { http.get(server.url("/delayed-body").toString()); fail("Expected timeout") }
+            catch (error: ExpressHttpException) { assertEquals(ExpressHttpFailure.TIMEOUT, error.failure) }
+            assertEquals(1, server.requestCount)
+        }
+    }
+
+    @Test fun `503 Retry-After date applies to every provider origin`() = runBlocking {
+        MockWebServer().use { server ->
+            val now = AtomicLong(1_000L)
+            val http = ExpressHttpClient(OkHttpClient(), true, now::get)
+            server.enqueue(MockResponse().setResponseCode(503).setHeader("Retry-After", "Thu, 01 Jan 1970 00:02:00 GMT"))
+            server.enqueue(MockResponse().setBody("recovered"))
+            repeat(2) {
+                try { http.get(server.url("/source").toString()); fail("Expected cooldown") }
+                catch (error: ExpressHttpException) {
+                    assertEquals(ExpressHttpFailure.RATE_LIMITED, error.failure)
+                    assertEquals(119_000L, error.retryAfterMillis)
+                }
+            }
+            assertEquals(1, server.requestCount)
+            now.set(120_000L)
+            assertEquals("recovered", http.get(server.url("/source").toString()).text)
+            assertEquals(2, server.requestCount)
+        }
+    }
+
     @Test fun `one saturated origin leaves a global slot for another origin`() = runBlocking {
         MockWebServer().use { slow -> MockWebServer().use { healthy ->
             val firstTwo = CountDownLatch(2)
