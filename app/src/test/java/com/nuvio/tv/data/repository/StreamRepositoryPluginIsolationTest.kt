@@ -18,6 +18,7 @@ import com.nuvio.tv.core.profile.ProfileManager
 import com.nuvio.tv.core.tmdb.TmdbService
 import com.nuvio.tv.data.local.DebridSettingsDataStore
 import com.nuvio.tv.data.local.StreamBadgeSettingsDataStore
+import com.nuvio.tv.data.mapper.toDomain
 import com.nuvio.tv.data.mediaserver.ServerStreams
 import com.nuvio.tv.data.mediaserver.ServerRepository
 import com.nuvio.tv.data.mediaserver.MemoryServerPersistence
@@ -28,6 +29,7 @@ import com.nuvio.tv.data.remote.dto.BehaviorHintsDto
 import com.nuvio.tv.data.remote.dto.MetaDto
 import com.nuvio.tv.data.remote.dto.MetaResponseDto
 import com.nuvio.tv.data.remote.dto.VideoDto
+import com.nuvio.tv.data.remote.dto.StreamClientResolveDto
 import com.nuvio.tv.data.remote.dto.StreamDto
 import com.nuvio.tv.data.remote.dto.StreamResponseDto
 import com.nuvio.tv.domain.model.Addon
@@ -45,6 +47,7 @@ import com.nuvio.tv.domain.model.PluginRepository
 import com.nuvio.tv.domain.model.RepositoryType
 import com.nuvio.tv.domain.model.ScraperInfo
 import com.nuvio.tv.domain.model.Stream
+import com.nuvio.tv.domain.model.StreamBehaviorHints
 import com.nuvio.tv.domain.model.SourceProviderOutcome
 import com.nuvio.tv.domain.model.SourceProviderStatus
 import com.nuvio.tv.domain.model.SourceSearchReason
@@ -58,9 +61,11 @@ import io.mockk.coEvery
 import io.mockk.coVerify
 import io.mockk.every
 import io.mockk.mockk
+import io.mockk.spyk
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.async
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.flow.first
@@ -468,6 +473,8 @@ class StreamRepositoryPluginIsolationTest {
         }
         val h = newHarness(emptyList(), express)
         every { h.addonRepository.getInstalledAddons() } returns flowOf(listOf(compatibleAddon(), emptyAddon))
+        coEvery { h.api.getStreams(any()) } returns Response.success(StreamResponseDto(streams = listOf(
+            StreamDto(name = "Native candidate", infoHash = HASH))))
         val entered = CompletableDeferred<Unit>()
         val release = CompletableDeferred<Unit>()
         val passes = AtomicInteger()
@@ -699,6 +706,8 @@ class StreamRepositoryPluginIsolationTest {
         val harness = newHarness(emptyList())
         val second = compatibleAddon().copy(id = "second", name = "Second Addon", displayName = "Second Addon", baseUrl = "https://second.example")
         every { harness.addonRepository.getInstalledAddons() } returns flowOf(listOf(compatibleAddon(), second))
+        coEvery { harness.api.getStreams(any()) } returns Response.success(StreamResponseDto(streams = listOf(
+            StreamDto(name = "Native candidate", infoHash = HASH))))
         val cacheCheck = CompletableDeferred<Unit>()
         coEvery { harness.availability.annotateCachedAvailability(any(), any(), any(), any()) } coAnswers {
             cacheCheck.await()
@@ -1230,6 +1239,145 @@ class StreamRepositoryPluginIsolationTest {
         coVerify(exactly = 2) { h.api.getStreams(any()) }
     }
 
+    @Test fun `ineligible direct hoster and invalid hash rows publish once per progress after clearing every native availability claim`() = runBlocking {
+        val express = mockk<ExpressAddonAdapter>()
+        every { express.isExpress(any()) } returns true
+        every { express.cachedConfigurationIdentity(any()) } returns "fixed"
+        val nativeClaim = StreamDebridCacheStatus(DebridProviders.TORBOX_ID, "TorBox", StreamDebridCacheState.CACHED,
+            cachedName = "untrusted.mkv", cachedSize = 999L, nativeScope = StreamAvailabilityScope(99, 5L, 12L),
+            infoHash = HASH, checkedAtMs = 1_000L, expiresAtMs = 31_000L)
+        val providerClaim = nativeClaim.copy(nativeScope = null, infoHash = null, checkedAtMs = null, expiresAtMs = null)
+        val rows = listOf(
+            syntheticStream("Direct", 'a').copy(url = "https://video.example/direct", debridCacheStatus = nativeClaim,
+                nativeDebridAvailability = listOf(nativeClaim), quality = "1080p", sources = listOf("synthetic-source"),
+                behaviorHints = StreamBehaviorHints(null, "direct-group", null, null, videoSize = 123L, filename = "direct.mkv")),
+            syntheticStream("Provider report", 'b').copy(url = "https://video.example/reported", debridCacheStatus = providerClaim,
+                nativeDebridAvailability = listOf(nativeClaim.copy(nativeScope = null))),
+            syntheticStream("Hoster", 'c').copy(url = "https://video.example/hoster", debridCacheStatus = nativeClaim,
+                nativeDebridAvailability = listOf(nativeClaim), clientResolve = StreamClientResolveDto(type = "hoster",
+                    infoHash = "c".repeat(40), service = DebridProviders.TORBOX_ID, filename = "hoster.mkv").toDomain()),
+            syntheticStream("Already resolved", 'd').copy(debridCacheStatus = nativeClaim, nativeDebridAvailability = listOf(nativeClaim),
+                clientResolve = StreamClientResolveDto(type = "debrid", service = DebridProviders.TORBOX_ID,
+                    isCached = true, infoHash = "d".repeat(40)).toDomain()),
+            syntheticStream("Invalid hash", 'e').copy(infoHash = "not-a-btih", debridCacheStatus = nativeClaim,
+                nativeDebridAvailability = listOf(nativeClaim)))
+        val release = CompletableDeferred<Unit>()
+        every { express.searchProgressively(any(), any()) } returns flow {
+            emit(ExpressSearchUpdate(rows, ExpressSearchReport(2, 1, 0, 0, 0, rows.size, false, complete = false)))
+            release.await()
+            emit(ExpressSearchUpdate(rows, ExpressSearchReport(2, 2, 0, 0, 0, rows.size, false, complete = true)))
+        }
+        val h = newHarness(emptyList(), express, nativeAvailability = true, spyAvailability = true)
+        val firstPublished = CompletableDeferred<Unit>()
+        val seen = mutableListOf<List<AddonStreams>>()
+        val observed = async {
+            h.repository.getStreamsFromAllAddons("movie", "tt1341338").collect { result ->
+                if (result is NetworkResult.Success) { seen += result.data; firstPublished.complete(Unit) }
+            }
+        }
+        try {
+            withTimeout(2_000) { firstPublished.await() }
+            release.complete(Unit)
+            withTimeout(2_000) { observed.await() }
+            val expected = rows.map { row -> row.copy(addonName = "Fast Addon", addonLogo = ADDON_LOGO,
+                nativeDebridAvailability = emptyList(), debridCacheStatus = row.debridCacheStatus?.takeIf { it.nativeScope == null }) }
+            assertTrue(seen.isNotEmpty())
+            assertTrue("No native availability can escape even in the first selectable rows", seen.all { it.single().streams == expected })
+            assertEquals(listOf(1, 2), seen.map { it.single().searchDiagnostics!!.completed })
+            assertEquals(false, seen.first().single().searchDiagnostics!!.complete)
+            assertEquals(true, seen.last().single().searchDiagnostics!!.complete)
+            assertEquals(expected, h.completedStreams().single().streams)
+            coVerify(exactly = 0) { h.availability.markChecking(any(), any(), any()) }
+            coVerify(exactly = 0) { h.availability.annotateCachedAvailability(any(), any(), any(), any()) }
+            coVerify(exactly = 0) { h.availability.refreshRetainedAvailability(any(), any(), any(), any()) }
+            coVerify(exactly = 0) { h.debridSettingsDataStore.credentialForProfile(any(), any()) }
+            coVerify(exactly = 0) { h.backend.checkCached(any(), any()) }
+            io.mockk.verify(exactly = 1) { express.searchProgressively(any(), any()) }
+        } finally { release.complete(Unit); observed.cancel() }
+    }
+
+    @Test fun `empty source outcomes keep diagnostics without entering native checking`() = runBlocking {
+        val h = newHarness(emptyList(), nativeAvailability = true, spyAvailability = true)
+        coEvery { h.api.getStreams(any()) } returns Response.success(StreamResponseDto(streams = emptyList()))
+        val successes = h.repository.getStreamsFromAllAddons("movie", "tt1341338").toList()
+            .filterIsInstance<NetworkResult.Success<List<AddonStreams>>>()
+        assertEquals(1, successes.size)
+        assertTrue(successes.single().data.single().streams.isEmpty())
+        assertSettledOrdinaryOutcome(successes.single().data, SourceProviderStatus.EMPTY)
+        coVerify(exactly = 0) { h.availability.markChecking(any(), any(), any()) }
+        coVerify(exactly = 0) { h.availability.annotateCachedAvailability(any(), any(), any(), any()) }
+        coVerify(exactly = 0) { h.debridSettingsDataStore.credentialForProfile(any(), any()) }
+        coVerify(exactly = 0) { h.backend.checkCached(any(), any()) }
+    }
+
+    @Test fun `mixed direct and native hash rows retain checking and one real availability lookup`() = runBlocking {
+        val h = newHarness(emptyList(), nativeAvailability = true, spyAvailability = true)
+        coEvery { h.api.getStreams(any()) } returns Response.success(StreamResponseDto(streams = listOf(
+            StreamDto(name = "Direct", url = "https://video.example/direct"),
+            StreamDto(name = "Native", infoHash = HASH))))
+        coEvery { h.backend.checkCached(any(), any()) } returns mapOf(HASH to LocalDebridCachedItem("native.mkv", 456L))
+        val successes = h.repository.getStreamsFromAllAddons("movie", "tt1341338").toList()
+            .filterIsInstance<NetworkResult.Success<List<AddonStreams>>>()
+        assertTrue(successes.all { result -> result.data.single().streams.single { it.name == "Direct" }
+            .let { it.debridCacheStatus == null && it.nativeDebridAvailability.isEmpty() } })
+        assertEquals(StreamDebridCacheState.CHECKING, successes.first().data.single().streams.single { it.name == "Native" }.debridCacheStatus?.state)
+        assertEquals(StreamDebridCacheState.CACHED, successes.last().data.single().streams.single { it.name == "Native" }.debridCacheStatus?.state)
+        assertEquals(true, successes.last().data.single().searchDiagnostics?.complete)
+        coVerify(exactly = 1) { h.availability.markChecking(any(), any(), any()) }
+        coVerify(exactly = 1) { h.availability.annotateCachedAvailability(any(), any(), any(), any()) }
+        coVerify(exactly = 1) { h.backend.checkCached(any(), listOf(HASH)) }
+    }
+
+    @Test fun `ineligible row publication still rejects profile and account changes before first success`() = runBlocking {
+        for (switchProfile in listOf(false, true)) {
+            val h = newHarness(emptyList(), nativeAvailability = true, spyAvailability = true)
+            every { h.presentation.apply(any(), any<DebridSettings>(), any(), any()) } answers {
+                if (switchProfile) h.profile.value = 2 else h.credentialRevision.incrementAndGet()
+                firstArg<List<AddonStreams>>()
+            }
+            val seen = mutableListOf<NetworkResult<List<AddonStreams>>>()
+            try {
+                h.repository.getStreamsFromAllAddons("movie", "tt1341338").toList(seen)
+                fail("Expected changed-owner cancellation")
+            } catch (_: SourceConfigurationChangedException) { }
+            assertTrue(seen.none { it is NetworkResult.Success })
+            coVerify(exactly = 0) { h.availability.markChecking(any(), any(), any()) }
+            coVerify(exactly = 0) { h.availability.annotateCachedAvailability(any(), any(), any(), any()) }
+            coVerify(exactly = 0) { h.backend.checkCached(any(), any()) }
+        }
+    }
+
+    @Test fun `cancelling native enrichment cannot publish its rows into the next direct-only search`() = runBlocking {
+        val h = newHarness(emptyList(), nativeAvailability = true, spyAvailability = true)
+        val requests = AtomicInteger()
+        coEvery { h.api.getStreams(any()) } coAnswers {
+            Response.success(StreamResponseDto(streams = if (requests.incrementAndGet() == 1)
+                listOf(StreamDto(name = "Native", infoHash = HASH)) else
+                listOf(StreamDto(name = "Direct", url = "https://video.example/direct"))))
+        }
+        val entered = CompletableDeferred<Unit>()
+        val cancelled = CompletableDeferred<Unit>()
+        val neverFinish = CompletableDeferred<Unit>()
+        coEvery { h.backend.checkCached(any(), any()) } coAnswers {
+            entered.complete(Unit)
+            try { neverFinish.await(); emptyMap() } finally { cancelled.complete(Unit) }
+        }
+        val original = async { h.repository.getStreamsFromAllAddons("movie", "tt1341338").toList() }
+        try {
+            withTimeout(2_000) { entered.await() }
+            original.cancelAndJoin()
+            withTimeout(2_000) { cancelled.await() }
+            val direct = h.repository.getStreamsFromAllAddons("movie", "tt1341338", forceRefresh = true).toList()
+                .filterIsInstance<NetworkResult.Success<List<AddonStreams>>>()
+            assertEquals(1, direct.size)
+            assertEquals(listOf("Direct"), direct.single().data.single().streams.map { it.name })
+            assertTrue(direct.single().data.single().streams.single().nativeDebridAvailability.isEmpty())
+            coVerify(exactly = 1) { h.availability.markChecking(any(), any(), any()) }
+            coVerify(exactly = 1) { h.availability.annotateCachedAvailability(any(), any(), any(), any()) }
+            coVerify(exactly = 1) { h.backend.checkCached(any(), any()) }
+        } finally { original.cancel(); neverFinish.complete(Unit) }
+    }
+
     private fun assertSettledOrdinaryOutcome(groups: List<AddonStreams>, status: SourceProviderStatus) {
         val diagnostics = groups.single().searchDiagnostics!!
         assertTrue(diagnostics.complete)
@@ -1241,7 +1389,8 @@ class StreamRepositoryPluginIsolationTest {
 
     private fun newHarness(enabledScrapers: List<ScraperInfo>, express: ExpressAddonAdapter? = null,
         nativeAvailability: Boolean = false, realPresentation: Boolean = false,
-        context: Context = mockk(relaxed = true), serverOverride: ServerStreams? = null): Harness {
+        context: Context = mockk(relaxed = true), serverOverride: ServerStreams? = null,
+        spyAvailability: Boolean = false): Harness {
         val addon = compatibleAddon()
         val api = mockk<AddonApi>()
         coEvery { api.getStreams(any()) } returns Response.success(
@@ -1292,13 +1441,13 @@ class StreamRepositoryPluginIsolationTest {
             }
         }
         val backend = mockk<LocalDebridService>()
-        val availability = if (nativeAvailability) LocalDebridAvailabilityService(debridSettingsDataStore, backend, now::get)
+        val availability = (if (nativeAvailability) LocalDebridAvailabilityService(debridSettingsDataStore, backend, now::get)
         else mockk<LocalDebridAvailabilityService>().also { mock ->
             every { mock.hasExpiredNativeAvailability(any()) } returns false
             coEvery { mock.annotateFromMemory(any(), any(), any()) } coAnswers { firstArg<List<AddonStreams>>() }
             coEvery { mock.markChecking(any(), any(), any()) } coAnswers { firstArg<List<AddonStreams>>() }
             coEvery { mock.annotateCachedAvailability(any(), any(), any(), any()) } coAnswers { firstArg<List<AddonStreams>>() }
-        }
+        }).let { if (spyAvailability) spyk(it) else it }
 
         return Harness(
             repository = StreamRepositoryImpl(

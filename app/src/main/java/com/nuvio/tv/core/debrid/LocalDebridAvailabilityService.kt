@@ -326,7 +326,26 @@ class LocalDebridAvailabilityService internal constructor(
 fun Stream.localAvailabilityHash(): String? =
     getEffectiveInfoHash()?.takeIf { needsLocalDebridResolve() }?.let(::canonicalAvailabilityHash)
 
+/** Null keeps the scoped lookup path. Mixed/native batches are never copied here. */
+internal fun clearNativeAvailabilityIfIneligible(groups: List<AddonStreams>): List<AddonStreams>? {
+    var hasNativeEvidence = false
+    for (group in groups) {
+        for (stream in group.streams) {
+            if (stream.localAvailabilityHash() != null) return null
+            hasNativeEvidence = hasNativeEvidence || stream.hasNativeAvailabilityEvidence()
+        }
+    }
+    return if (hasNativeEvidence) groups.clearNativeAvailability() else groups
+}
+
+private fun Stream.hasNativeAvailabilityEvidence(): Boolean =
+    nativeDebridAvailability.isNotEmpty() || debridCacheStatus?.nativeScope != null
+
 private fun List<AddonStreams>.clearNativeAvailability(): List<AddonStreams> = map { group ->
-    group.copy(streams = group.streams.map { stream -> stream.copy(nativeDebridAvailability = emptyList(),
-        debridCacheStatus = stream.debridCacheStatus?.takeIf { it.nativeScope == null }) })
+    if (group.streams.none { it.hasNativeAvailabilityEvidence() }) group else {
+        group.copy(streams = group.streams.map { stream ->
+            if (!stream.hasNativeAvailabilityEvidence()) stream else stream.copy(nativeDebridAvailability = emptyList(),
+                debridCacheStatus = stream.debridCacheStatus?.takeIf { it.nativeScope == null })
+        })
+    }
 }

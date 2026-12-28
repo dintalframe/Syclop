@@ -88,8 +88,8 @@ internal class ServicePlaybackGrantRegistry(
     }
 
     @Synchronized fun clear() { revision += 1L; current = null; grants.clear(); _invalidations.value += 1L }
-    private fun digest(value: String) = MessageDigest.getInstance("SHA-256").digest(value.toByteArray(Charsets.UTF_8))
-        .joinToString("") { "%02x".format(it) }
+    private fun digest(value: String) =
+        MessageDigest.getInstance("SHA-256").digest(value.toByteArray(Charsets.UTF_8)).toHexString()
 }
 
 internal object ConnectedServicePlaybackGrants {

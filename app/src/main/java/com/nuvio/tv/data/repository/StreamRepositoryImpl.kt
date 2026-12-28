@@ -12,6 +12,7 @@ import com.nuvio.tv.core.express.ExpressMediaRequest
 import com.nuvio.tv.core.debrid.NativeDebridLibraryRequest
 import com.nuvio.tv.core.debrid.DebridStreamPresentation
 import com.nuvio.tv.core.debrid.LocalDebridAvailabilityService
+import com.nuvio.tv.core.debrid.clearNativeAvailabilityIfIneligible
 import com.nuvio.tv.core.plugin.PluginManager
 import com.nuvio.tv.core.plugin.resolvePluginSeasonEpisode
 import com.nuvio.tv.core.profile.ProfileManager
@@ -204,15 +205,16 @@ class StreamRepositoryImpl @Inject constructor(
                             } else {
                                 availabilityJob?.cancelAndJoin()
                                 candidateGroups = candidates
+                                val ineligible = clearNativeAvailabilityIfIneligible(result.data)
                                 val checking = snapshotMutex.withLock {
                                     latestRaw = result.data
-                                    hasAvailabilityResult = false
-                                    scopedAvailability {
+                                    hasAvailabilityResult = ineligible != null
+                                    (ineligible ?: scopedAvailability {
                                         localDebridAvailabilityService.markChecking(latestRaw,
                                             sourceConfiguration.debridSettings, libraryRequest)
-                                    }.also { publish(it) }
+                                    }).also { publish(it) }
                                 }
-                                availabilityJob = if (candidates.isEmpty()) null else launch {
+                                availabilityJob = if (ineligible != null || candidates.isEmpty()) null else launch {
                                     val annotated = availabilityPermits.withPermit {
                                         scopedAvailability {
                                             localDebridAvailabilityService.annotateCachedAvailability(checking,

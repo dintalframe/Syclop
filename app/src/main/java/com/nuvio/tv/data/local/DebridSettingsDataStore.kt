@@ -37,7 +37,9 @@ import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.withContext
 import javax.inject.Inject
 import javax.inject.Singleton
 
@@ -245,6 +247,12 @@ class DebridSettingsDataStore @Inject constructor(
 
     suspend fun credentialForProfile(profileId: Int, providerId: String): String =
         readCredential(store(profileId).data.first(), profileId, providerId)
+
+    /** One playback decision's complete account values; never retained across calls. */
+    internal suspend fun playbackCredentialsForProfile(profileId: Int): Map<String, String> = withContext(Dispatchers.IO) {
+        val preferences = store(profileId).data.first()
+        DebridProviders.all().associate { it.id to readCredential(preferences, profileId, it.id) }
+    }
 
     suspend fun realDebridOAuth(profileId: Int): RealDebridOAuthState? {
         val prefs = store(profileId).data.first()

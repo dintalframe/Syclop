@@ -8,6 +8,7 @@ import com.nuvio.tv.domain.model.StreamAvailabilityScope
 import com.nuvio.tv.domain.model.StreamBehaviorHints
 import com.nuvio.tv.domain.model.StreamDebridCacheState
 import com.nuvio.tv.domain.model.StreamDebridCacheStatus
+import com.nuvio.tv.domain.model.SourceSearchDiagnostics
 import io.mockk.coEvery
 import io.mockk.coVerify
 import io.mockk.every
@@ -26,6 +27,58 @@ import org.junit.Test
 
 /** Actual scoped service with mocked account storage and cache APIs; no real credentials or network. */
 class LocalDebridAvailabilityServiceTest {
+    @Test fun `ineligible fast path keeps clean rows groups and empty progress by identity`() {
+        val providerClaim = StreamDebridCacheStatus("provider", "Provider", StreamDebridCacheState.CACHED)
+        val direct = stream(url = "https://example.com/direct.mkv", infoHash = HASH_A).copy(debridCacheStatus = providerClaim)
+        val emptyProgress = AddonStreams("Pending", null, emptyList(), SourceSearchDiagnostics(providers = 1))
+        val groups = listOf(group(listOf(direct)), emptyProgress)
+        assertSame(groups, clearNativeAvailabilityIfIneligible(groups))
+        val empty = emptyList<AddonStreams>()
+        assertSame(empty, clearNativeAvailabilityIfIneligible(empty))
+    }
+
+    @Test fun `ineligible fast path copies only contaminated rows and keeps raw diagnostics and provider facts`() {
+        val native = StreamDebridCacheStatus(DebridProviders.TORBOX_ID, "TorBox", StreamDebridCacheState.CACHED,
+            nativeScope = StreamAvailabilityScope(9, 9L, 9L), infoHash = HASH_A, checkedAtMs = 1L, expiresAtMs = 2L)
+        val providerClaim = native.copy(nativeScope = null)
+        val clean = stream("Clean", url = "https://example.com/clean.mkv", infoHash = null)
+        val dirtyNative = stream("Stale", url = "https://example.com/stale.mkv", infoHash = HASH_A)
+            .copy(debridCacheStatus = native, nativeDebridAvailability = listOf(native))
+        val dirtyUnscoped = stream("Provider", url = "https://example.com/provider.mkv", infoHash = null)
+            .copy(debridCacheStatus = providerClaim, nativeDebridAvailability = listOf(providerClaim))
+        val diagnostics = SourceSearchDiagnostics(providers = 2, completed = 1)
+        val contaminated = AddonStreams("Mixed evidence", "logo", listOf(clean, dirtyNative, dirtyUnscoped),
+            diagnostics, hiddenByPreferencesCount = 3, sourceId = "scoped-source")
+        val untouched = group(listOf(clean))
+        val empty = AddonStreams("Pending", null, emptyList(), diagnostics)
+        val groups = listOf(untouched, contaminated, empty)
+        val cleared = requireNotNull(clearNativeAvailabilityIfIneligible(groups))
+        assertSame(untouched, cleared[0])
+        assertSame(empty, cleared[2])
+        assertSame(clean, cleared[1].streams[0])
+        assertEquals(dirtyNative.copy(debridCacheStatus = null, nativeDebridAvailability = emptyList()), cleared[1].streams[1])
+        assertEquals(dirtyUnscoped.copy(nativeDebridAvailability = emptyList()), cleared[1].streams[2])
+        assertSame(providerClaim, cleared[1].streams[2].debridCacheStatus)
+        assertSame(diagnostics, cleared[1].searchDiagnostics)
+        assertEquals(3, cleared[1].hiddenByPreferencesCount)
+        assertEquals("scoped-source", cleared[1].sourceId)
+        assertEquals(listOf(native), dirtyNative.nativeDebridAvailability)
+        assertEquals(listOf(providerClaim), dirtyUnscoped.nativeDebridAvailability)
+    }
+
+    @Test fun `ineligible fast path leaves mixed native base32 and magnet batches on scoped lookup path`() {
+        val native = StreamDebridCacheStatus(DebridProviders.TORBOX_ID, "TorBox", StreamDebridCacheState.CACHED,
+            nativeScope = StreamAvailabilityScope(9, 9L, 9L), infoHash = HASH_A)
+        val dirty = stream("Direct", url = "https://example.com/direct.mkv", infoHash = null)
+            .copy(debridCacheStatus = native, nativeDebridAvailability = listOf(native))
+        for (eligible in listOf(stream(), stream(infoHash = "A".repeat(32)),
+            stream(infoHash = null, url = "magnet:?xt=urn:btih:$HASH_A"))) {
+            assertNull(clearNativeAvailabilityIfIneligible(listOf(group(listOf(dirty, eligible)))))
+            assertSame(native, dirty.debridCacheStatus)
+            assertEquals(listOf(native), dirty.nativeDebridAvailability)
+        }
+    }
+
     @Test fun `markChecking marks valid local hash with account provenance and leaves direct URL alone`() = runTest {
         val h = harness()
         val result = h.service.markChecking(listOf(group(listOf(

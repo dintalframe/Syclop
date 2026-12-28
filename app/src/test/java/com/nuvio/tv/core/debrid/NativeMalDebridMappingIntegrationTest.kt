@@ -459,6 +459,9 @@ class NativeMalDebridMappingIntegrationTest {
             every { store.activeCredentialRevision } answers { credentials.get() }
             every { store.settings } returns settings
             coEvery { store.credentialForProfile(any(), any()) } answers { settings.value.apiKeyFor(secondArg()) }
+            coEvery { store.playbackCredentialsForProfile(any()) } answers {
+                DebridProviders.all().associate { it.id to settings.value.apiKeyFor(it.id) }
+            }
             grants.bindLiveOrigin { ServicePlaybackOrigin(profile.value, selection.get(), credentials.get()) }
             coEvery { mappings.proof(any(), any()) } answers { proof(firstArg<String>().split(':')[1].toLong()) }
             every { mappings.cachedProof(any()) } answers { proof(firstArg<String>().split(':')[1].toLong()) }

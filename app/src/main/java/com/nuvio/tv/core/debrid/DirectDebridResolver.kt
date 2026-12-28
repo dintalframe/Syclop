@@ -7,6 +7,7 @@ import com.nuvio.tv.core.cloud.CloudLibraryRepository
 import com.nuvio.tv.core.cloud.CloudPlaybackCleanupScope
 
 import com.nuvio.tv.data.local.DebridSettingsDataStore
+import com.nuvio.tv.domain.model.DebridSettings
 import com.nuvio.tv.domain.model.StreamBehaviorHints
 import com.nuvio.tv.domain.model.Stream
 import com.nuvio.tv.domain.model.StreamClientResolve
@@ -75,24 +76,33 @@ class DirectDebridResolver internal constructor(
         }
     }
 
-    private suspend fun playbackScope(): ServicePlaybackGrantRegistry.Scope? {
+    // Use the exact settings checked against the viewer's credentials for this decision.
+    // Never retain this snapshot across requests. A grant still requires a fresh check.
+    private class PlaybackSnapshot(val binding: ServicePlaybackGrantRegistry.Scope, val settings: DebridSettings)
+
+    private suspend fun playbackScope() = playbackSnapshot()?.binding
+
+    private suspend fun playbackSnapshot(): PlaybackSnapshot? {
         val profile = dataStore.activeProfileId.value
         val selectionRevision = dataStore.activeProfileSelectionRevision
         val accountRevision = dataStore.activeCredentialRevision
         if (accountRevision < 0L) return null
-        val credentials = DebridProviders.all().associate { it.id to dataStore.credentialForProfile(profile, it.id).trim() }
+        val credentials = dataStore.playbackCredentialsForProfile(profile).mapValues { it.value.trim() }
         if (dataStore.activeProfileId.value != profile) return null
         val settings = dataStore.settings.first()
         if (credentials.any { (id, key) -> settings.apiKeyFor(id).trim() != key }) return null
         if (dataStore.activeProfileId.value != profile || dataStore.activeProfileSelectionRevision != selectionRevision ||
             dataStore.activeCredentialRevision != accountRevision) return null
-        return grants.observe(profile, credentials, selectionRevision, accountRevision)
+        return PlaybackSnapshot(grants.observe(profile, credentials, selectionRevision, accountRevision), settings)
     }
 
     private fun bindingIsCurrent(binding: ServicePlaybackGrantRegistry.Scope): Boolean =
         binding.accountRevision >= 0L && dataStore.activeProfileId.value == binding.profileId &&
             dataStore.activeProfileSelectionRevision == binding.selectionRevision &&
             dataStore.activeCredentialRevision == binding.accountRevision && grants.scopeIsCurrent(binding)
+
+    /** Recheck a previously authorized URL inside a queued preference edit. Playback still needs the episode check. */
+    internal fun preparePlaybackPermitCheck(url: String): () -> Boolean = grants.preparePermitCheck(url)
 
     suspend fun isPlaybackAuthorized(url: String, expectedProfileId: Int? = null,
         nativeVideoId: String? = null, season: Int? = null, episode: Int? = null, nativeMediaType: String? = null): Boolean {
@@ -126,9 +136,10 @@ class DirectDebridResolver internal constructor(
     private suspend fun resolveWithinBudget(stream: Stream, season: Int?, episode: Int?, allowFallback: Boolean,
         nativeVideoId: String?, allowAnimeMappingFetch: Boolean,
         nativeMediaType: String?, onProviderAttempt: (String) -> Unit): DirectDebridResolveResult {
-        val binding = playbackScope() ?: return DirectDebridResolveResult.MissingApiKey
-        val settings = dataStore.settings.first()
-        if (playbackScope() != binding) throw kotlinx.coroutines.CancellationException("The connected service changed.")
+        val snapshot = playbackSnapshot() ?: return DirectDebridResolveResult.MissingApiKey
+        val binding = snapshot.binding
+        val settings = snapshot.settings
+        if (!bindingIsCurrent(binding)) throw kotlinx.coroutines.CancellationException("The connected service changed.")
         val broadcast = stream.nativeTurkishBroadcastEpisode
         if (broadcast != null && (!broadcast.matchesContext(nativeVideoId, season, episode, nativeMediaType) ||
                 !NativeDebridFallbackRouter.neutralHashSource(stream))) return DirectDebridResolveResult.Stale
@@ -172,7 +183,7 @@ class DirectDebridResolver internal constructor(
         return result
     }
 
-    private fun resolutionAccounts(stream: Stream, settings: com.nuvio.tv.domain.model.DebridSettings,
+    private fun resolutionAccounts(stream: Stream, settings: DebridSettings,
         allowFallback: Boolean): List<DebridServiceCredential> {
         if (!settings.canResolvePlayableLinks) return emptyList()
         if (NativeDebridFallbackRouter.neutralHashSource(stream)) return NativeDebridFallbackRouter.accounts(settings, allowFallback)
@@ -271,9 +282,10 @@ class DirectDebridResolver internal constructor(
 
     suspend fun cachedPlayableStream(stream: Stream, season: Int?, episode: Int?, nativeVideoId: String? = null, nativeMediaType: String? = null): Stream? {
         if (stream.hasAccountLibraryEvidence()) return null
-        val binding = playbackScope() ?: return null
-        val settings = dataStore.settings.first()
-        if (playbackScope() != binding) return null
+        val snapshot = playbackSnapshot() ?: return null
+        val binding = snapshot.binding
+        val settings = snapshot.settings
+        if (!bindingIsCurrent(binding)) return null
         val broadcast = stream.nativeTurkishBroadcastEpisode
         if (broadcast != null && (!broadcast.matchesContext(nativeVideoId, season, episode, nativeMediaType) ||
                 !NativeDebridFallbackRouter.neutralHashSource(stream))) return null
@@ -446,8 +458,7 @@ class DirectDebridResolver internal constructor(
         // provider strings into a different explicit filename's cache identity.
         val bytes = java.nio.ByteBuffer.allocate(encoded.length * 2)
         for (character in encoded) bytes.putChar(character)
-        return java.security.MessageDigest.getInstance("SHA-256").digest(bytes.array())
-            .joinToString("") { "%02x".format(it) }
+        return java.security.MessageDigest.getInstance("SHA-256").digest(bytes.array()).toHexString()
     }
 
     private fun AnimeOrigin?.requiresKitsuOwner(videoId: String?): Boolean = this != null &&

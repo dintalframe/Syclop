@@ -432,6 +432,9 @@ class NativeDebridFallbackIntegrationTest {
             every { store.activeCredentialRevision } answers { credentials.get() }
             every { store.settings } returns settings
             coEvery { store.credentialForProfile(any(), any()) } answers { settings.value.apiKeyFor(secondArg()) }
+            coEvery { store.playbackCredentialsForProfile(any()) } answers {
+                DebridProviders.all().associate { it.id to settings.value.apiKeyFor(it.id) }
+            }
             grants.bindLiveOrigin { ServicePlaybackOrigin(profile.value, selection.get(), credentials.get()) }
             val moshi = Moshi.Builder().add(AllDebridMagnetCollectionAdapterFactory).addLast(KotlinJsonAdapterFactory()).build()
             fun retrofit(server: MockWebServer) = Retrofit.Builder().baseUrl(server.url("/"))

@@ -19,6 +19,7 @@ import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.onStart
 import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.runCurrent
@@ -27,6 +28,93 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class DirectDebridResolutionBudgetTest {
+    @Test fun `resolution and cached playback each use one verified settings read before dispatch and one before grant`() = runTest {
+        val h = Harness(this, fallback = false)
+        runCurrent() // The long-lived account observer has already subscribed.
+        var reads = 0
+        every { h.store.settings } returns h.settings.onStart { reads++ }
+        coEvery { h.ad.resolve(any(), any(), any(), any()) } coAnswers {
+            assertEquals(1, reads)
+            h.success
+        }
+
+        assertTrue(h.resolver.resolve(source(), null, null) is DirectDebridResolveResult.Success)
+        assertEquals(2, reads)
+        coVerify(exactly = 2) { h.store.playbackCredentialsForProfile(1) }
+        reads = 0
+        assertNotNull(h.resolver.cachedPlayableStream(source(), null, null))
+        assertEquals(2, reads)
+        coVerify(exactly = 4) { h.store.playbackCredentialsForProfile(1) }
+        coVerify(exactly = 0) { h.store.credentialForProfile(any(), any()) }
+        coVerify(exactly = 1) { h.ad.resolve(any(), any(), any(), any()) }
+    }
+
+    @Test fun `queued save checks the exact granted URL and the live viewer without another settings read`() = runTest {
+        val h = Harness(this, fallback = false)
+        coEvery { h.ad.resolve(any(), any(), any(), any()) } returns h.success
+        assertTrue(h.resolver.resolve(source(), null, null) is DirectDebridResolveResult.Success)
+        val permitted = h.resolver.preparePlaybackPermitCheck(h.success.url)
+
+        assertTrue(permitted())
+        assertFalse(h.resolver.preparePlaybackPermitCheck(h.success.url + "?different")())
+        h.selection.incrementAndGet()
+        assertFalse(permitted())
+        coVerify(exactly = 2) { h.store.playbackCredentialsForProfile(1) }
+    }
+
+    @Test fun `a mismatched account snapshot never dispatches to a service`() = runTest {
+        val h = Harness(this)
+        coEvery { h.store.playbackCredentialsForProfile(1) } answers { h.keys() + (DebridProviders.ALL_DEBRID_ID to "other-fixture") }
+        assertEquals(DirectDebridResolveResult.MissingApiKey, h.resolver.resolve(source(), null, null))
+        assertNull(h.resolver.cachedPlayableStream(source(), null, null))
+        coVerify(exactly = 0) { h.ad.resolve(any(), any(), any(), any()) }
+        coVerify(exactly = 0) { h.rd.resolve(any(), any(), any(), any()) }
+    }
+
+    @Test fun `an account snapshot mismatch after the provider reply still blocks the grant`() = runTest {
+        val h = Harness(this, fallback = false)
+        coEvery { h.ad.resolve(any(), any(), any(), any()) } coAnswers {
+            coEvery { h.store.playbackCredentialsForProfile(1) } answers { h.keys() + (DebridProviders.ALL_DEBRID_ID to "other-fixture") }
+            h.success
+        }
+        assertEquals(DirectDebridResolveResult.Error, h.resolver.resolve(source(), null, null))
+        assertFalse(h.resolver.isPlaybackAuthorized(h.success.url))
+    }
+
+    @Test fun `blank provider credentials remain part of account mismatch verification`() = runTest {
+        for (provider in listOf(DebridProviders.TORBOX_ID, DebridProviders.PREMIUMIZE_ID)) {
+            val h = Harness(this)
+            coEvery { h.store.playbackCredentialsForProfile(1) } answers { h.keys() + (provider to "unexpected-owned-key") }
+            assertEquals(DirectDebridResolveResult.MissingApiKey, h.resolver.resolve(source(), null, null))
+            assertFalse(h.resolver.isPlaybackAuthorized(h.success.url))
+            coVerify(exactly = 0) { h.ad.resolve(any(), any(), any(), any()) }
+            coVerify(exactly = 0) { h.rd.resolve(any(), any(), any(), any()) }
+        }
+    }
+
+    @Test fun `profile selection and credential changes during the bulk read prevent service dispatch`() = runTest {
+        for (change in listOf("profile", "selection", "credentials")) {
+            val h = Harness(this)
+            val entered = CompletableDeferred<Unit>()
+            val release = CompletableDeferred<Map<String, String>>()
+            coEvery { h.store.playbackCredentialsForProfile(1) } coAnswers {
+                entered.complete(Unit)
+                release.await()
+            }
+            val request = async { h.resolver.resolve(source(), null, null) }
+            entered.await()
+            when (change) {
+                "profile" -> h.profile.value = 2
+                "selection" -> h.selection.incrementAndGet()
+                "credentials" -> h.credentials.incrementAndGet()
+            }
+            release.complete(h.keys())
+            assertEquals(change, DirectDebridResolveResult.MissingApiKey, request.await())
+            coVerify(exactly = 0) { h.ad.resolve(any(), any(), any(), any()) }
+            coVerify(exactly = 0) { h.rd.resolve(any(), any(), any(), any()) }
+        }
+    }
+
     @Test fun `earlier valid parallel service wins without waiting for the stalled service deadline`() = runTest {
         val h = Harness(this)
         var stalledCancelled = false
@@ -257,25 +345,28 @@ class DirectDebridResolutionBudgetTest {
             allDebridApiKey = "synthetic-ad", realDebridApiKey = "synthetic-rd")) {
         val settings = MutableStateFlow(initialSettings.copy(connectedServiceFallbackEnabled = fallback))
         val profile = MutableStateFlow(1)
+        val selection = AtomicLong(1L)
         val credentials = AtomicLong(1L)
         val ad = mockk<AllDebridDirectDebridResolver>()
         val rd = mockk<RealDebridDirectDebridResolver>()
         val tb = mockk<TorboxDirectDebridResolver>()
         val local = mockk<LocalDebridService>()
         val success = DirectDebridResolveResult.Success("https://cdn.example.test/video.mkv", "video.mkv", 123L)
+        val store = mockk<DebridSettingsDataStore>()
         val resolver: DirectDebridResolver
         init {
-            val store = mockk<DebridSettingsDataStore>()
             every { store.activeProfileId } returns profile
-            every { store.activeProfileSelectionRevision } returns 1L
+            every { store.activeProfileSelectionRevision } answers { selection.get() }
             every { store.activeCredentialRevision } answers { credentials.get() }
             every { store.settings } returns settings
             coEvery { store.credentialForProfile(any(), any()) } answers { settings.value.apiKeyFor(secondArg()) }
+            coEvery { store.playbackCredentialsForProfile(any()) } answers { keys() }
             val grants = ServicePlaybackGrantRegistry({ scope.testScheduler.currentTime }, requireLiveOrigin = true)
-            grants.bindLiveOrigin { ServicePlaybackOrigin(profile.value, 1L, credentials.get()) }
+            grants.bindLiveOrigin { ServicePlaybackOrigin(profile.value, selection.get(), credentials.get()) }
             resolver = DirectDebridResolver(store, tb, rd, ad, mockk(), local, scope.backgroundScope, grants,
                 overallBudgetMillis = overall, serviceBudgetMillis = service, clock = { scope.testScheduler.currentTime })
         }
+        fun keys() = DebridProviders.all().associate { it.id to settings.value.apiKeyFor(it.id) }
     }
 
     private fun failure(reason: DirectDebridFailureReason, seconds: Long? = null) =

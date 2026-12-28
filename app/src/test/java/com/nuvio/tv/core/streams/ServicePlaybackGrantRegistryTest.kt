@@ -9,6 +9,13 @@ class ServicePlaybackGrantRegistryTest {
     private val registry = ServicePlaybackGrantRegistry({ now }, 600L)
     private fun scope(profile: Int = 1, key: String = "synthetic-account-key") = registry.observe(profile, mapOf("alldebrid" to key))
 
+    @Test fun `account fingerprints keep the existing UTF-8 bytes and lowercase two-digit hex`() {
+        val value = "synthetic-音声-🎬"
+        val previous = java.security.MessageDigest.getInstance("SHA-256").digest(value.toByteArray(Charsets.UTF_8))
+            .joinToString("") { "%02x".format(it) }
+        assertEquals(previous, scope(key = value).credentials["alldebrid"])
+    }
+
     @Test fun `addon URLs and forged service names cannot mint authorization`() {
         val binding = scope()
         assertFalse(registry.permits(url, binding))
