@@ -172,6 +172,7 @@ class OwnedPlaybackControllerAndroidTest {
         } else null
         val source = OwnedBytes(bytes, nextBytes, faultOnlyUrl = if (failedSourceSwitchMode) URL_B else null)
         val images = AtomicInteger()
+        val firstImageNs = AtomicLong()
         val soakImages = if (soakMode) OwnedSoakImages(images) else null
         val soakReport = if (soakMode) JSONObject().put("passed", false).put("status", "preparing")
             .put("nativeGraphicsBuffersEnumerated", false).also { report.put("soak", it) } else null
@@ -182,6 +183,7 @@ class OwnedPlaybackControllerAndroidTest {
             if (soakImages == null) {
                 while (true) {
                     val image = available.acquireNextImage() ?: break
+                    if (images.get() == 0) firstImageNs.compareAndSet(0L, SystemClock.elapsedRealtimeNanos())
                     image.close()
                     images.incrementAndGet()
                 }
@@ -299,12 +301,20 @@ class OwnedPlaybackControllerAndroidTest {
                         catalog, sourceRetryRepository) }
                     var target = requireNotNull(controller)
                     scenario.onActivity { target.attachHostActivity(it) }
-                    onMain {
+                    // Start inside the main-thread dispatch, after the fixture has resolved its
+                    // link. The first image is timed on the reader thread, outside await's polling.
+                    val startNs = onMain {
                         target.progressWriteCoordinator.activateForeground(target.currentProgressWriteOwner())
-                        target.startInitialPlaybackIfNeeded()
+                        SystemClock.elapsedRealtimeNanos().also { target.startInitialPlaybackIfNeeded() }
                     }
-                    await(target, "real Exo creation") { target.exoPlayer != null }
-                    onMain { requireNotNull(target.exoPlayer).apply { volume = 0f; setVideoSurface(reader.surface) } }
+                    var playerObservedNs = 0L
+                    await(target, "real Exo creation") {
+                        val player = target.exoPlayer ?: return@await false
+                        playerObservedNs = SystemClock.elapsedRealtimeNanos()
+                        player.volume = 0f
+                        player.setVideoSurface(reader.surface)
+                        true
+                    }
                     val began = SystemClock.elapsedRealtime()
                     await(target, "real video and audio output") {
                         val player = target.exoPlayer ?: return@await false
@@ -315,6 +325,13 @@ class OwnedPlaybackControllerAndroidTest {
                             (player.audioDecoderCounters?.renderedOutputBufferCount ?: 0) > 0
                     }
                     val outputObservedAfterSurfaceMs = SystemClock.elapsedRealtime() - began
+                    // The soak uses its own image accounting instead of this reader's timestamps.
+                    if (!soakMode) {
+                        val imageNs = firstImageNs.get()
+                        check(startNs <= playerObservedNs && playerObservedNs <= imageNs)
+                        report.put("startToPlayerObservedMs", (playerObservedNs - startNs) / 1_000_000.0)
+                            .put("startToFirstSurfaceImageMs", (imageNs - startNs) / 1_000_000.0)
+                    }
                     onMain {
                         val player = requireNotNull(target.exoPlayer)
                         assertEquals(MimeTypes.VIDEO_H264, player.videoFormat?.sampleMimeType)

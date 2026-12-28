@@ -55,8 +55,9 @@ class SourceDiscoveryBenchmark {
             args.getString("source_discovery_benchmark") == "1")
         val revision = requireNotNull(args.getString("source_discovery_revision"))
         val retry = requireNotNull(args.getString("source_discovery_retry"))
-        require(revision == "baseline" && retry == "full" || revision == "candidate" && retry == "selective") {
-            "Use explicit baseline/full or candidate/selective expectations."
+        require(revision == "baseline" && retry in setOf("full", "selective") ||
+            revision == "candidate" && retry == "selective") {
+            "Choose a full or selective baseline, or a selective candidate."
         }
         fun bounded(name: String, default: Int, range: IntRange) =
             (args.getString(name)?.toIntOrNull() ?: default).also { require(it in range) }

@@ -126,8 +126,8 @@ def expected_keys(header):
     return keys
 
 
-def expected_meta_calls(revision, phase):
-    if revision == "candidate" or phase in ("warm", "control_provider_error"):
+def expected_meta_calls(retry, phase):
+    if retry == "selective" or phase in ("warm", "control_provider_error"):
         return [0, 0, 0, 0]
     if phase == "control_no_matches":
         return [1, 1, 1, 1]
@@ -161,7 +161,7 @@ def validate_header(header):
             header["schema"] == SCHEMA, "invalid_header")
     revision = header.get("revision")
     require(revision in ("baseline", "candidate"), "invalid_revision")
-    require(header.get("retry") == {"baseline": "full", "candidate": "selective"}[revision],
+    require(header.get("retry") == "selective" or (revision == "baseline" and header.get("retry") == "full"),
             "invalid_retry_expectation")
     require(integer(header.get("repeats"), 1, 50) and integer(header.get("warmups"), 0, 5),
             "invalid_repeat_count")
@@ -195,7 +195,7 @@ def validate_sample(row, header, line):
                 math.isfinite(value),
                 "invalid_sample_timing", line)
     require(row["duplicates"] == 0, "unexpected_source_counts", line)
-    require(row["meta_calls"] == expected_meta_calls(header["revision"], phase),
+    require(row["meta_calls"] == expected_meta_calls(header["retry"], phase),
             "metadata_call_expectation_failed", line)
     require(row["search_complete_ms"] >= 0, "missing_completion", line)
     recovery = phase == "recovery"
@@ -307,13 +307,22 @@ def distribution(values):
 
 
 def aggregate(rows):
+    timings = {name: distribution(row[name] for row in rows if row[name] >= 0) for name in TIMINGS}
+    # Compute paired intervals before taking percentiles. Recovery deliberately
+    # plays the new source, even when a retained result was usable much earlier.
+    played = [row for row in rows if row["phase"] in PHASES]
+    timings["selection_to_link_ms"] = distribution(
+        row["resolution_ms"] - (row["first_recovered_ms"] if row["phase"] == "recovery"
+                                else row["first_selectable_ms"]) for row in played)
+    timings["link_to_frame_ms"] = distribution(
+        row["first_frame_ms"] - row["resolution_ms"] for row in played)
     return {
         "samples": len(rows),
         "status_counts": dict(sorted(Counter(row["status"] for row in rows).items())),
         "selection_calls": {"first_result": sum(row["first_selector_calls"] for row in rows),
                             "recovered_result": sum(row["recovery_selector_calls"] for row in rows)},
         "search_error_events": sum(row["search_error_events"] for row in rows),
-        "timings": {name: distribution(row[name] for row in rows if row[name] >= 0) for name in TIMINGS},
+        "timings": timings,
         "calls": {
             "streams": sum(sum(row["stream_calls"]) for row in rows),
             "streams_by_provider": [sum(row["stream_calls"][i] for row in rows) for i in range(4)],
@@ -330,6 +339,7 @@ def aggregate(rows):
 def summarize(paths):
     runs, errors, fingerprints, failed_inputs = [], [], set(), []
     matching = None
+    retry_modes = {}
     for index, path in enumerate(paths, 1):
         try:
             header, rows, fingerprint = load_run(path)
@@ -338,6 +348,8 @@ def summarize(paths):
             configuration = tuple(header[key] for key in ("repeats", "warmups", "controls", "sample_timeout_ms", "media_bytes", "media_sha256"))
             require(matching is None or configuration[-1] == matching[-1], "mismatched_media_sha256")
             require(matching is None or configuration == matching, "mismatched_run_configuration")
+            require(retry_modes.setdefault(header["revision"], header["retry"]) == header["retry"],
+                    "mixed_retry_modes")
             matching = configuration
             runs.append((header, rows))
         except InvalidReport as error:

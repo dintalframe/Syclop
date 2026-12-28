@@ -32,7 +32,7 @@ def run_records(revision="baseline", repeats=20, warmups=1, controls=True):
                    validated=True, status=status, search_status=status if control else "sources",
                    resolution_status="not_attempted" if control else "ok",
                    playback_status="not_attempted" if control else "first_frame",
-                   stream_calls=calls, meta_calls=report.expected_meta_calls(revision, phase),
+                   stream_calls=calls, meta_calls=report.expected_meta_calls(header["retry"], phase),
                    native_calls=0 if control or phase == "warm" else 1,
                    provider_error_responses=0, provider_empty_responses=1 if sum(calls) == 4 else 0,
                    raw_streams_returned=0 if phase == "warm" else 1 if sum(calls) == 1 else 3,
@@ -98,6 +98,54 @@ class DiscoveryReportTest(unittest.TestCase):
         self.assertEqual(baseline["successful_source_branches"]["selection_calls"],
                          candidate["successful_source_branches"]["selection_calls"])
         self.assertEqual("milliseconds", summary["units"]["timings"])
+
+    def test_compare_two_selective_revisions_without_relaxing_baseline_checks(self):
+        before = run_records("candidate", repeats=1, warmups=0)
+        before[0]["revision"] = "baseline"
+        first = self.write(before, "merged.jsonl")
+        second = self.write(run_records("candidate", repeats=1, warmups=0), "new.jsonl")
+        result = report.summarize([first, second])
+        self.assertTrue(result["valid"])
+        for revision in ("baseline", "candidate"):
+            data = result["revisions"][revision]
+            self.assertEqual("selective", data["retry"])
+            recovery = next(row for row in data["aggregate_across_fixtures"] if row["phase"] == "recovery")
+            self.assertEqual([0, 0, 0, 3], recovery["calls"]["streams_by_provider"])
+            self.assertEqual(0, recovery["calls"]["metadata"])
+        recovery = next(row for row in before if row.get("phase") == "recovery")
+        recovery["retained_min_count"] = 0
+        self.assert_invalid(before, "retained_sources_lost")
+        recovery["retained_min_count"] = 2
+        recovery["meta_calls"] = [0, 0, 1, 0]
+        self.assert_invalid(before, "metadata_call_expectation_failed")
+
+    def test_cannot_pool_full_and_selective_baselines(self):
+        old = self.write(run_records(repeats=1, warmups=0), "release.jsonl")
+        merged = run_records("candidate", repeats=1, warmups=0)
+        merged[0]["revision"] = "baseline"
+        current = self.write(merged, "merged.jsonl")
+        for paths in ([old, current], [current, old]):
+            summary = report.summarize(paths)
+            self.assertFalse(summary["valid"])
+            self.assertEqual("mixed_retry_modes", summary["errors"][0]["code"])
+
+    def test_stage_distributions_pair_events_and_time_the_source_actually_played(self):
+        rows = run_records("candidate", repeats=2, warmups=1)
+        recoveries = [row for row in rows if row.get("phase") == "recovery" and
+                      row["fixture"] == "movie" and not row["warmup"]]
+        recoveries[0].update(first_recovered_ms=60, resolution_ms=70, first_frame_ms=130,
+                             search_complete_ms=90)
+        recoveries[1].update(first_recovered_ms=20, resolution_ms=40, first_frame_ms=200,
+                             search_complete_ms=60)
+        data = report.summarize([self.write(rows)])["revisions"]["candidate"]
+        movie = next(row for row in data["groups"] if row["fixture"] == "movie" and row["phase"] == "recovery")
+        self.assertEqual({"samples": 2, "median": 15, "p95": 20}, movie["timings"]["selection_to_link_ms"])
+        self.assertEqual({"samples": 2, "median": 110, "p95": 160}, movie["timings"]["link_to_frame_ms"])
+        fresh = next(row for row in data["groups"] if row["phase"] == "fresh")
+        self.assertEqual(1, fresh["timings"]["selection_to_link_ms"]["median"])
+        for control in data["controls"].values():
+            self.assertEqual(0, control["timings"]["link_to_frame_ms"]["samples"])
+            self.assertEqual(0, control["timings"]["selection_to_link_ms"]["samples"])
 
     def test_controls_remain_separate_from_successful_startup(self):
         summary = report.summarize([self.write(run_records(repeats=1, warmups=0))])
