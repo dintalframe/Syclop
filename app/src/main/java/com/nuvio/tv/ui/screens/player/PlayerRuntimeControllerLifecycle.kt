@@ -14,6 +14,7 @@ internal fun PlayerRuntimeController.releasePlayer(
     flushPlaybackState: Boolean,
     keepTorrentStream: Boolean = false
 ) {
+    playerStartupSettleState.onPlayerReleased()
     logScrobbleDiagnostic("release_player", "flushPlaybackState=$flushPlaybackState")
     isReleasingPlayer = true
     pendingInitializationResume = null
@@ -115,6 +116,7 @@ internal fun PlayerRuntimeController.releaseExoEngine() {
     runCatching { player.clearVideoSurface() }
     runCatching { player.releaseAssHandlerCompat() }
     runCatching { player.release() }
+    playerStartupSettleState.onEngineReleased()
 }
 
 internal fun PlayerRuntimeController.notifyAudioSessionUpdate(active: Boolean) {

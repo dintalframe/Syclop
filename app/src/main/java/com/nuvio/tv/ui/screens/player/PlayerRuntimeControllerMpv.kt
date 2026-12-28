@@ -219,7 +219,11 @@ internal fun PlayerRuntimeController.initializeMpvPlayer(
 
 internal fun PlayerRuntimeController.releaseMpvPlayer() {
     unregisterMpvEventRelay()
-    runCatching { mpvView?.releasePlayer() }
+    runCatching { mpvView?.let { releaseMpvViewIfInitialized(it) } }
+}
+
+private fun PlayerRuntimeController.releaseMpvViewIfInitialized(view: NuvioMpvSurfaceView) {
+    if (view.releaseIfInitialized()) playerStartupSettleState.onEngineReleased()
 }
 
 private fun String.safeMpvTraceHost(): String {
@@ -498,12 +502,12 @@ private fun PlayerRuntimeController.applyMpvTrackSnapshot(snapshot: MpvTrackSnap
     )
 }
 
-private fun PlayerRuntimeController.performPendingMpvHardRestartIfNeeded(view: NuvioMpvSurfaceView): Boolean {
+internal fun PlayerRuntimeController.performPendingMpvHardRestartIfNeeded(view: NuvioMpvSurfaceView): Boolean {
     if (!pendingMpvHardRestartOnNextAttach) return false
     pendingMpvHardRestartOnNextAttach = false
     runCatching {
         Log.d(PlayerRuntimeController.TAG, "Applying MPV hard restart for startup engine failover")
-        view.releasePlayer()
+        releaseMpvViewIfInitialized(view)
     }.onFailure {
         Log.w(PlayerRuntimeController.TAG, "MPV hard restart release failed: ${it.message}")
     }

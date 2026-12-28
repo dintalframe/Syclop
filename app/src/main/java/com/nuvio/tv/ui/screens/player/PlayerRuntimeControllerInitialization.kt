@@ -84,7 +84,9 @@ import com.nuvio.tv.data.repository.PlaybackIssueErrorInput
 import com.nuvio.tv.domain.model.Subtitle
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.async
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
@@ -97,7 +99,6 @@ import androidx.media3.common.Tracks
 private const val MPV_AFR_SETTLE_DELAY_MS = 2_000L
 private const val AUDIO_DELAY_REFRESH_DEBOUNCE_MS = 120L
 private const val PLAYER_RELEASE_TIMEOUT_MS = 3000L
-private const val PLAYER_REBUILD_SETTLE_DELAY_MS = 120L
 private const val ADAPTIVE_QUALITY_INCREASE_MIN_DURATION_MS = 2_000
 private const val ADAPTIVE_INITIAL_BITRATE_ESTIMATE_BPS = 25_000_000L
 
@@ -141,6 +142,26 @@ private fun PlayerRuntimeController.disposeExoPlayerBeforeRebuild() {
     playbackSpeedAwareAudioSink = null
 }
 
+private fun PlayerRuntimeController.hasCleanPlayerEngineState(): Boolean =
+    _exoPlayer == null && currentMediaSession == null && mpvView == null &&
+        !mpvMediaLoadPrepared && !mpvInitializationInProgress && !isReleasingPlayer &&
+        currentInternalPlayerEngine == InternalPlayerEngine.EXOPLAYER
+
+internal fun PlayerRuntimeController.beginPlayerInitializationAttempt(): PlayerInitializationAttempt =
+    playerStartupSettleState.beginInitialization(hasCleanPlayerEngineState())
+
+internal suspend fun PlayerRuntimeController.prepareExoPlayerBuild(
+    attempt: PlayerInitializationAttempt,
+    initializationIsCurrent: () -> Boolean
+): Boolean {
+    // A superseded request must leave its replacement's session and surface intact.
+    currentCoroutineContext().ensureActive()
+    if (!initializationIsCurrent()) return false
+    val cleanAtBuild = hasCleanPlayerEngineState()
+    disposeExoPlayerBeforeRebuild()
+    return playerStartupSettleState.awaitBeforeExoBuild(attempt, cleanAtBuild, initializationIsCurrent)
+}
+
 @androidx.annotation.OptIn(UnstableApi::class)
 internal fun PlayerRuntimeController.initializePlayer(
     url: String,
@@ -154,6 +175,7 @@ internal fun PlayerRuntimeController.initializePlayer(
         _uiState.update { it.copy(error = context.getString(R.string.player_error_no_stream_url), showLoadingOverlay = false) }
         return
     }
+    val initializationAttempt = beginPlayerInitializationAttempt()
     val firstWatchStart = captureFirstWatchPlayback(url)
     firstWatchCapture = firstWatchStart
     mpvMediaLoadPrepared = false
@@ -1035,9 +1057,7 @@ internal fun PlayerRuntimeController.initializePlayer(
                     .build()
             }
 
-            disposeExoPlayerBeforeRebuild()
-            delay(PLAYER_REBUILD_SETTLE_DELAY_MS)
-            if (!initializationIsCurrent()) return@launch
+            if (!prepareExoPlayerBuild(initializationAttempt, ::initializationIsCurrent)) return@launch
 
             _exoPlayer = if (useLibass) {
                 // Set libass render scale before building the player - this controls

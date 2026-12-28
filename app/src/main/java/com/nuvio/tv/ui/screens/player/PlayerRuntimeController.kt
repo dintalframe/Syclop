@@ -430,6 +430,7 @@ class PlayerRuntimeController internal constructor(
         _playbackTimeline.value = PlaybackTimelineState()
     }
 
+    internal val playerStartupSettleState = PlayerStartupSettleState()
     internal var _exoPlayer: ExoPlayer? = null
     val exoPlayer: ExoPlayer?
         get() = _exoPlayer

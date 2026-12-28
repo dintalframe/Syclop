@@ -752,7 +752,11 @@ class NuvioMpvSurfaceView @JvmOverloads constructor(
     }
 
     fun releasePlayer() {
-        if (!initialized) return
+        releaseIfInitialized()
+    }
+
+    internal fun releaseIfInitialized(): Boolean {
+        if (!initialized) return false
         removeCallbacks(aspectReapplyRunnable)
         runCatching { destroy() }
             .onFailure { Log.w(TAG, "Failed to destroy libmpv view cleanly: ${it.message}") }
@@ -766,6 +770,7 @@ class NuvioMpvSurfaceView @JvmOverloads constructor(
         pathAtMediaRequest = null
         appliedHi10pGnextSoftwareFallback = null
         cachedTrackList = null
+        return true
     }
 
     override fun initOptions() {
